@@ -267,7 +267,12 @@ fn _sandhi_http_try_h2_promote_a(a, url, opts, host, port, pool, seed): i64 {
             sandhi_conn_close(conn);
             return 0;
         }
-        sandhi_http_pool_put_h2(pool, host, port, 1, h2c);
+        # A route the pool cannot key (no DNS name is that long) is not
+        # promoted: the 1.1 path below opens its own conn.
+        if (sandhi_http_pool_put_h2(pool, host, port, 1, h2c) != 0) {
+            sandhi_conn_close(conn);
+            return 0;
+        }
         return h2c;
     }
 

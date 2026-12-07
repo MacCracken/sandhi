@@ -362,7 +362,11 @@ fn sandhi_http_stream_opts(url, method, user_headers, body, body_len, cb, ctx, o
 fn _sandhi_stream_run_a(a, conn, req, body, body_len, cb, ctx, cap, deadline_ms, opts): i64 {
     var req_data = str_data(req);
     var req_len = strlen(req_data);
-    var sw = sandhi_conn_send_all(conn, req_data, req_len);
+    # 1.14.0 — the writes are bounded by the deadline too.
+    var write_ms = sandhi_http_options_get_write_ms(opts);
+    var sent[8];
+    store64(&sent, 0);
+    var sw = _sandhi_conn_send_all_dl(conn, req_data, req_len, write_ms, deadline_ms, &sent);
     if (sw == 0 - _SANDHI_EAGAIN) {
         sandhi_conn_close(conn);
         return _sandhi_stream_result_a(a, 0, 0, SANDHI_ERR_TIMEOUT, 0);
@@ -372,7 +376,7 @@ fn _sandhi_stream_run_a(a, conn, req, body, body_len, cb, ctx, cap, deadline_ms,
         return _sandhi_stream_result_a(a, 0, 0, SANDHI_ERR_CONNECT, 0);
     }
     if (body_len > 0 && body != 0) {
-        var sb = sandhi_conn_send_all(conn, body, body_len);
+        var sb = _sandhi_conn_send_all_dl(conn, body, body_len, write_ms, deadline_ms, &sent);
         if (sb == 0 - _SANDHI_EAGAIN) {
             sandhi_conn_close(conn);
             return _sandhi_stream_result_a(a, 0, 0, SANDHI_ERR_TIMEOUT, 0);
@@ -401,9 +405,13 @@ fn _sandhi_stream_read_loop_a(a, conn, cb, ctx, cap, deadline_ms, opts): i64 {
     }
 
     # Drain header block.
+    # 1.14.0 — each read here and in the body loop is bounded by the deadline
+    # (`_sandhi_conn_recv_dl`); through 1.13.7 the header drain never looked at
+    # it, and the body loop only between reads.
     var header_end = 0 - 1;
+    var read_ms = sandhi_http_options_get_read_ms(opts);
     while (header_end < 0) {
-        var n = sandhi_conn_recv(conn, scratch, _SANDHI_STREAM_READ_CHUNK);
+        var n = _sandhi_conn_recv_dl(conn, scratch, _SANDHI_STREAM_READ_CHUNK, read_ms, deadline_ms);
         if (n == 0 - _SANDHI_EAGAIN) { return _sandhi_stream_result_a(a, 0, 0, SANDHI_ERR_TIMEOUT, 0); }
         if (n < 0) { return _sandhi_stream_result_a(a, 0, 0, SANDHI_ERR_CONNECT, 0); }
         if (n == 0) { return _sandhi_stream_result_a(a, 0, 0, SANDHI_ERR_PROTOCOL, 0); }
@@ -558,7 +566,8 @@ fn _sandhi_stream_body_loop_a(a, conn, body_sb, scratch, chunked, status, cb, ct
             store64(stop_cell, 1);
             break;
         }
-        var n = sandhi_conn_recv(conn, scratch, _SANDHI_STREAM_READ_CHUNK);
+        var n = _sandhi_conn_recv_dl(conn, scratch, _SANDHI_STREAM_READ_CHUNK,
+          sandhi_http_options_get_read_ms(opts), deadline_ms);
         if (n == 0 - _SANDHI_EAGAIN) {
             return _sandhi_stream_result_a(a, status, load64(total_events_cell), SANDHI_ERR_TIMEOUT, 0);
         }

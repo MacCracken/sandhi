@@ -182,7 +182,10 @@ fn _sandhi_dl_open_drain_a(a, url, headers, opts): i64 {
     if (hs == 0) { hs = sandhi_headers_new_a(a); }
     var req = _sandhi_client_build_request_a(a, "GET", full_path, host_hdr, hs, 0);
     var req_data = str_data(req);
-    var sw = sandhi_conn_send_all(conn, req_data, strlen(req_data));
+    # 1.14.0 — the write and the header reads are bounded by the deadline.
+    var sent[8];
+    store64(&sent, 0);
+    var sw = _sandhi_conn_send_all_dl(conn, req_data, strlen(req_data), write_ms, deadline_ms, &sent);
     if (sw == 0 - _SANDHI_EAGAIN) {
         sandhi_conn_close(conn);
         store64(hop + SANDHI_DL_HOP_ERR, SANDHI_ERR_TIMEOUT);
@@ -194,12 +197,17 @@ fn _sandhi_dl_open_drain_a(a, url, headers, opts): i64 {
         return hop;
     }
 
-    return _sandhi_dl_drain_headers_a(a, hop, conn);
+    return _sandhi_dl_drain_headers_dl_a(a, hop, conn, read_ms, deadline_ms);
 }
 
 # Drain the header block off an open conn into the hop struct. Split out
 # to keep _sandhi_dl_open_drain_a under the Cyrius local-count threshold.
 fn _sandhi_dl_drain_headers_a(a, hop, conn): i64 {
+    return _sandhi_dl_drain_headers_dl_a(a, hop, conn, 0, 0);
+}
+
+# The same, each read bounded by `deadline_ms` (0 = none) or `read_ms`.
+fn _sandhi_dl_drain_headers_dl_a(a, hop, conn, read_ms, deadline_ms): i64 {
     var header_sb = _sandhi_sb_new_a(a, _SANDHI_DL_WORK_CAP);
     var scratch = alloc_via(a, _SANDHI_DL_READ_CHUNK);
     if (header_sb == 0 || scratch == 0) {
@@ -209,7 +217,7 @@ fn _sandhi_dl_drain_headers_a(a, hop, conn): i64 {
     }
     var header_end = 0 - 1;
     while (header_end < 0) {
-        var n = sandhi_conn_recv(conn, scratch, _SANDHI_DL_READ_CHUNK);
+        var n = _sandhi_conn_recv_dl(conn, scratch, _SANDHI_DL_READ_CHUNK, read_ms, deadline_ms);
         if (n == 0 - _SANDHI_EAGAIN) {
             sandhi_conn_close(conn);
             store64(hop + SANDHI_DL_HOP_ERR, SANDHI_ERR_TIMEOUT);
@@ -284,7 +292,7 @@ fn _sandhi_dl_emit(cb, ctx, ptr, len, written_cell): i64 {
 # Chunked body → sink. Reuses the stream.cyr chunked decoder, flushing
 # (and resetting) a fixed-size work buffer each pass so resident memory
 # stays bounded regardless of body size.
-fn _sandhi_dl_stream_chunked_a(a, conn, body_sb, scratch, status, cb, ctx, deadline_ms): i64 {
+fn _sandhi_dl_stream_chunked_a(a, conn, body_sb, scratch, status, cb, ctx, deadline_ms, read_ms): i64 {
     var written = alloc_via(a, 8);
     var decoded = _sandhi_sb_new_a(a, _SANDHI_DL_WORK_CAP);
     var chunk_state = _sandhi_chunk_state_new_a(a);
@@ -310,7 +318,7 @@ fn _sandhi_dl_stream_chunked_a(a, conn, body_sb, scratch, status, cb, ctx, deadl
         if (deadline_ms > 0 && clock_now_ms() >= deadline_ms) {
             return _sandhi_dl_result_a(a, status, load64(written), SANDHI_ERR_TIMEOUT, 0);
         }
-        var n = sandhi_conn_recv(conn, scratch, _SANDHI_DL_READ_CHUNK);
+        var n = _sandhi_conn_recv_dl(conn, scratch, _SANDHI_DL_READ_CHUNK, read_ms, deadline_ms);
         if (n == 0 - _SANDHI_EAGAIN) { return _sandhi_dl_result_a(a, status, load64(written), SANDHI_ERR_TIMEOUT, 0); }
         if (n < 0) { return _sandhi_dl_result_a(a, status, load64(written), SANDHI_ERR_CONNECT, 0); }
         if (n == 0) {
@@ -327,7 +335,7 @@ fn _sandhi_dl_stream_chunked_a(a, conn, body_sb, scratch, status, cb, ctx, deadl
 # Plain (Content-Length / close-delimited) body → sink. clen > 0 acts as
 # an early stop (so a keep-alive server that ignores Connection: close
 # doesn't hang); otherwise the loop drains until EOF.
-fn _sandhi_dl_stream_plain_a(a, conn, body_sb, scratch, status, cb, ctx, deadline_ms, clen): i64 {
+fn _sandhi_dl_stream_plain_a(a, conn, body_sb, scratch, status, cb, ctx, deadline_ms, clen, read_ms): i64 {
     var written = alloc_via(a, 8);
     if (written == 0) { return _sandhi_dl_result_a(a, status, 0, SANDHI_ERR_INTERNAL, 0); }
     store64(written, 0);
@@ -346,7 +354,7 @@ fn _sandhi_dl_stream_plain_a(a, conn, body_sb, scratch, status, cb, ctx, deadlin
         if (deadline_ms > 0 && clock_now_ms() >= deadline_ms) {
             return _sandhi_dl_result_a(a, status, load64(written), SANDHI_ERR_TIMEOUT, 0);
         }
-        var n = sandhi_conn_recv(conn, scratch, _SANDHI_DL_READ_CHUNK);
+        var n = _sandhi_conn_recv_dl(conn, scratch, _SANDHI_DL_READ_CHUNK, read_ms, deadline_ms);
         if (n == 0 - _SANDHI_EAGAIN) { return _sandhi_dl_result_a(a, status, load64(written), SANDHI_ERR_TIMEOUT, 0); }
         if (n < 0) { return _sandhi_dl_result_a(a, status, load64(written), SANDHI_ERR_CONNECT, 0); }
         if (n == 0) {
@@ -396,10 +404,11 @@ fn _sandhi_dl_stream_body_a(a, hop, cb, ctx, opts): i64 {
     var scratch = alloc_via(a, _SANDHI_DL_READ_CHUNK);
     if (scratch == 0) { return _sandhi_dl_result_a(a, status, 0, SANDHI_ERR_INTERNAL, 0); }
 
+    var read_ms = sandhi_http_options_get_read_ms(opts);
     if (chunked == 1) {
-        return _sandhi_dl_stream_chunked_a(a, conn, body_sb, scratch, status, cb, ctx, deadline_ms);
+        return _sandhi_dl_stream_chunked_a(a, conn, body_sb, scratch, status, cb, ctx, deadline_ms, read_ms);
     }
-    return _sandhi_dl_stream_plain_a(a, conn, body_sb, scratch, status, cb, ctx, deadline_ms, clen);
+    return _sandhi_dl_stream_plain_a(a, conn, body_sb, scratch, status, cb, ctx, deadline_ms, clen, read_ms);
 }
 
 # ----------------------------------------------------------------

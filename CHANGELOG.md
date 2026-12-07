@@ -4,6 +4,183 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.14.0] — 2026-12-07
+
+**Pin → cyrius 6.7.18, and the eight sandhi defects consumers filed between 2026-11-02 and
+2026-11-17: an HTTPS request no longer keeps its TLS connection on the global heap, a pooled
+connection no longer lives in the request's arena, `total_ms` bounds a request whose server
+stays silent, the buffered client no longer reserves its whole response cap, `_a` requests
+keep nothing on the global heap, and the server frees workers from idle and non-reading
+peers, caps connections per peer and reads chunked request bodies.** The ninth filing
+(pramana's static-data advisory) is not sandhi's to fix: the static data is the stdlib's,
+measured below and routed to cyrius. Opens the 1.14.x line; JSON-RPC batch, which the line
+listed first, moves to 1.14.1.
+
+Every one of these was filed by a consumer (bote, hoosh, agnostic, agnosai, ushma, selah,
+pramana), and post-fold none of it reaches them until a cyrius release re-vendors
+`lib/sandhi.cyr` from this `dist/sandhi.cyr`. Bumping a consumer's cyrius pin is not enough
+until that release exists.
+
+**Visible to a consumer:**
+- **An `https://` request keeps nothing on the global heap.** Each TLS connection lives in a
+  connection arena of sandhi's own (the ctx, the handshake, the record buffers, a policy's
+  trust store, the ALPN copy and the conn struct), reset and reused when the connection
+  closes. A process holds as many arenas as it ever had TLS connections open at once (each
+  keeps its high-water chunks, about 192 KB). Through 1.13.7 about 175 KB stayed on the
+  heap for every request, whatever allocator was given (bote: a gigabyte every ~6,000
+  `web_fetch` calls; hoosh: ~6 GB an hour at 10 remote inferences a second).
+- **A conn owns its memory, and `sandhi_conn_close` gives it back.** A plaintext conn's
+  struct is a `lib/freelist.cyr` block; `a` on the `sandhi_conn_open*_a` verbs no longer
+  holds the conn. A conn must not be used after it is closed.
+- **A pooled conn outlives the request that opened it.** Through 1.13.7 a conn pooled by an
+  `_a` request lived in that request's arena, so resetting the arena (the documented
+  pattern) left the pool a dangling pointer (agnosai). The h2 promotion's pooled conns had
+  the same fault.
+- **`total_ms` bounds the whole request: the DNS lookup, the TLS handshake and every read
+  and write, with `read_ms` / `write_ms` unset.** It was checked only between reads, so a
+  server that accepted and said nothing held the request as long as it stayed silent (ushma:
+  3,001 ms under a 1,000 ms `total_ms`; agnosai: still blocked at 300 s; selah: the silence
+  ended as PROTOCOL, not TIMEOUT). Each read and write is now armed with what is left of the
+  deadline, or `read_ms` / `write_ms` when sooner; the buffered, streaming and download
+  verbs alike. A TLS read that fails having waited out its timeout is now
+  `SANDHI_ERR_TIMEOUT` (it was CONNECT).
+- **A DNS lookup waits at most 5 s for its reply** (glibc's default), or what is left of
+  `total_ms`. Through 1.13.7 a lost reply held the request for good, deadline or not (bote).
+- **The buffered client's receive buffer starts at 16 KiB and grows** to the response, up
+  to `max_response_bytes`; a declared Content-Length goes straight to its size. Through
+  1.13.7 all of `max_response_bytes` was reserved before the first byte: a 256 MiB cap took
+  256 MiB a request (selah).
+- **A response over `max_response_bytes` says so:** still `SANDHI_ERR_PROTOCOL`, now with
+  the message `http: the response exceeds max_response_bytes (<max>)`, or `http: the
+  response declares Content-Length <n>, over max_response_bytes (<max>)`, and a declared
+  length over the cap is refused at the header block without reading the body.
+- **An `_a` request over plain HTTP keeps nothing on the global heap,** pooled or not: the
+  Host header for a non-default port (~120 B), the framing read's parse of the response
+  headers (~40 B a header), the connect's `sockaddr_in` (16 B, and 16 B per DNS lookup), and
+  with a pool the route key of each take and put (128 B each) and each put's 16-byte idle
+  record (agnostic, agnosai, selah, pramana).
+- **The pool:** it is asked before the host is resolved, so a reused conn costs no DNS
+  round trip (agnosai); a reused conn gets this request's `read_ms` / `write_ms`; a
+  plaintext conn its peer closed while idle is discarded at take; and a reused conn that
+  fails before any of the response arrives is retried once on a fresh conn when the method
+  is idempotent or none of the request was written. The pool's note had promised that
+  fallback, and nothing did it (hoosh).
+- **Server: `idle_ms` bounds the wait for a request,** answered 408 when a peer is silent
+  that long. Through 1.13.7 the wait ran to the end of `request_ms` (60 s by default), so as
+  many idle connections as workers held a pooled server (agnostic: `/health` waited 59.6 s
+  with 16 workers).
+- **Server: `idle_ms` is also each accepted socket's send timeout,** so a client that stops
+  reading no longer holds a worker in a blocked write; the send verbs report the failure to
+  the handler.
+- **Server: chunked request bodies are read,** under `max_request` and the request budget,
+  decoded in place, and handed to the handler as a request with `Content-Length` (the
+  `Transfer-Encoding` line rewritten, trailers dropped). Through 1.13.7 every serve loop
+  answered 501 (agnosai). Another coding is still 501; CL + TE is still 400; a malformed
+  chunked body is 400 (`SANDHI_SERVER_ERR_MALFORMED`, -5, from the request reads).
+
+### Added
+
+- **server: `sandhi_server_options_max_conns_per_peer(opts, n)`** and its getter: the most
+  connections one IPv4 peer may hold in `run_pooled` / `run_pooled_tls` (and in each batch
+  of `run_async`). Past it a connection is refused at accept, 503 on plaintext, closed on
+  TLS. 0, the default, is no cap. Asked by agnostic as what closes the idle-socket hold.
+  `SANDHI_SERVER_OPT_STRUCT_SIZE` 112 → 120 (`+112 max_per_peer`).
+- **conn: `sandhi_conn_arena_count()`**: how many connection arenas the process has made,
+  the most TLS connections it has had open at once.
+- **server: `SANDHI_SERVER_ERR_MALFORMED`** (-5), a request read's answer for a malformed
+  chunked body; every serve loop answers it 400 and drains.
+
+### Fixed
+
+- **conn: the TLS connect used the global heap** (`tls_connect_alloc`) — bote 3.6.5, hoosh
+  2.9.3, High. It is `tls_connect_alloc_in` over the conn's arena now. lib/tls.cyr's native
+  client needs a real `arena_allocator` (sigil's X.509 parse takes the raw arena behind it),
+  which a caller's allocator need not be, so the arenas are sandhi's: growable, 64 KiB first
+  chunk, on a mutex-guarded free list. hoosh's three constraints hold: the arenas are per
+  connection, so per thread; a cached TLS session never points into one (the native backend
+  gives no session, and libssl's live in libssl's memory); and a pooled conn keeps its
+  arena until it is closed. Gate: `programs/_tls_client_heap_gate.cyr` (CI) — 60 HTTPS
+  requests through a reset arena, with and without a trust-store policy, keep 0 B on the
+  global heap and use one arena; four threads use four. With the old call it measures
+  4,784,880 B over 30 requests.
+- **conn / pool: a pooled conn lived in the request's allocator** — agnosai 2.3.6.
+- **pool: each take and put built its route key on the global heap** (128 B each) — agnosai,
+  pramana. The lookups build it in their frame; a new route's map entry copies it from the
+  pool's allocator. A put no longer allocates an idle record: a conn's put time is its
+  `SANDHI_CONN_OFF_LAST_USED`.
+- **client: a pooled request resolved its host first** — agnosai.
+- **client: `total_ms` did not bound a blocked read** — ushma 2.0.0, selah, agnosai. Repro
+  `issues/repros/2026-11-11-total-ms-does-not-bound-a-blocked-first-read.cyr` now prints
+  all three rows at ~1,030 ms, `err_kind` 4, and exits 0 (3,001 / 3,000 / 1,010 ms and exit
+  1 on 1.13.7).
+- **client: the stale pooled-conn fallback the pool's note promised did not exist** — hoosh.
+- **client: the Host header for a non-default port was built on the global heap** —
+  agnostic, agnosai, selah, pramana.
+- **client: the framing read parsed the response headers on the global heap** — agnostic,
+  agnosai. `_sandhi_http_recv_framed` became `_sandhi_http_recv_framed_a(a, conn, x, max,
+  read_ms, deadline_ms, no_body)` over an exchange record (`_SANDHI_XCHG_*`), shared by
+  both exchanges.
+- **conn / resolve: every connect without `connect_ms`, and every DNS lookup, kept its
+  `sockaddr` on the global heap** (`sock_connect`, `sockaddr_in6`) — agnosai's two
+  unattributed 16-byte blocks. Both go through the stdlib's stack-built `net_connect_nb` /
+  `net_connect_nb6`, a negative timeout being poll's "no limit".
+- **client: the receive buffer reserved the whole cap, and an over-cap response carried no
+  message** — selah.
+- **resolve: a DNS reply had no timeout** — bote (noted in its TLS filing, not filed alone).
+- **server: idle connections held pooled workers; `idle_ms` did not bound the wait; a
+  non-reading client held a worker in a send** — agnostic 0.2.2, High.
+- **server: chunked request bodies were answered 501** — agnosai, Low. Both request reads
+  share one framing step (`_hsv_request_step`), whose chunk scan resumes where it stopped,
+  so a body read a byte at a time is scanned once.
+
+### Changed
+
+- **`SANDHI_CONN_STRUCT_SIZE` 40 → 64:** `+40 OWNER`, `+48 OWNER_CHECK` (OWNER ^ a magic,
+  so a record built by hand is never taken for an owned one), `+56 LAST_USED`. A record
+  built with `alloc(SANDHI_CONN_STRUCT_SIZE)` reads as owning nothing, as before.
+- **pool:** the idle record (`SandhiIdleConnOff`, `SANDHI_IDLE_CONN_STRUCT_SIZE`,
+  `_sandhi_pool_idle_conn_new*`) is gone; the per-route vectors hold conns.
+  `sandhi_http_pool_put_h2` returns -1 when a route cannot be keyed (a host longer than any
+  DNS name), and the promotion then leaves the route to HTTP/1.1.
+- **server:** the pooled workers' args grow by the peer table (`SANDHI_POOL_WORKER_ARG_SIZE`
+  40 → 48, `SANDHI_POOL_TLS_WORKER_ARG_SIZE` 72 → 80) and `run_async`'s per-connection
+  arg by `idle_ms` (32 → 40 bytes, its arena budget `max_request + 72` a connection).
+- **`_SANDHI_RESOLVE_TIMEOUT_MS`** 2000, reserved and unused, → 5000, used.
+- **Pin 6.7.16 → 6.7.18.** `lib/` re-resolved from empty, **82 files**, the same set;
+  sigil 3.13.13 → **3.13.15**, bayan 1.9.0 → **1.11.1**, sakshi 2.5.10 unchanged;
+  `cyrius.lock` re-resolved. No source change was needed for the pin.
+- **The `-tls`, `-server`, `-rpc` and `-discovery` `.deps` gain `freelist`** (conn.cyr
+  frees plaintext conn blocks).
+
+### Not fixed here
+
+- **pramana: sandhi's static data nearly fills cyrius's 128 KiB advisory.** Measured on
+  6.7.18 (`size`, x86_64): an empty program built with this project's stdlib leaves has
+  123,872 B of `.bss`, and one `sandhi_http_post` call adds 3,120 B. Per module,
+  `include "lib/tls.cyr"` alone brings 114,176 B (sigil 108,416 B of it) and sakshi
+  11,408 B, and unreferenced static data survives DCE. sandhi owns no large static buffer
+  (its fn-local arrays are on the stack), so its half of the proposal has nothing to move;
+  the fix is cyrius's (DCE of unreferenced `.bss`, or sigil's per-lane scratch at first
+  use, or a per-project advisory threshold). The issue stays open, routed upstream.
+
+### Verification
+
+- **Suites:** `sandhi` 1,113 · `h2` 1,716 · `alloc` 501 · `rpc` 63 · raw include 1 —
+  3,394 assertions, all passing on Linux, and as aarch64 under qemu (same counts); under
+  wine 1,097 / 1,714 / 500 / 63, all passing.
+- **New rows:** `alloc/1140/*` (28: the heap-flat requests with and without a pool, the
+  pooled conn surviving an overwritten arena, the growing buffer, the over-cap messages,
+  `total_ms` against a silent plaintext and TLS server, the stale-conn retry) and
+  `server/1140/*` (36: the idle worker, the send timeout, the per-peer cap, chunked bodies
+  end to end and fed a byte at a time). Mutation-checked: the idle wait and the send
+  timeout (each fails its row), the TLS connect (the gate above).
+- **Fuzz:** 9/9 plain and under `--poison=ab`.
+- **CI's other gates, run locally:** lint (src strict), fmt, vet, version sync, the dist
+  drift check (`cyrius distlib --all` twice — idempotent), `programs-compile-check.sh`
+  (36 programs), `surface-link-check.sh` (972 fns), the DCE, libssl and aarch64 smoke
+  builds, and the live gates `_tls_client_heap_gate`, `_server_tls_probe`,
+  `_stream_idle_gate` and `_ssrf_resolver_gate`.
+
 ## [1.13.7] — 2026-10-23
 
 **Security patch for cyrius 6.7.18's audit: the HPACK decoder bounds a peer's

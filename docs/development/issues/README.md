@@ -43,7 +43,13 @@ put on its roadmap.
 
 **Open:** none.
 
-The last one closed at **1.10.10**: [`archive/2026-10-15-bote-server-run-failures-return-bare-1.md`](archive/2026-10-15-bote-server-run-failures-return-bare-1.md)
+The last eight closed together at **1.14.0**, all consumer-filed between 2026-11-02 and 2026-11-17
+(bote, hoosh, agnostic, agnosai, ushma, selah, pramana): see the top of the [Archived](#archived-resolved)
+table. None reaches those consumers until a cyrius release re-vendors `lib/sandhi.cyr` from the 1.14.0
+`dist/sandhi.cyr`; a ninth filing from the same sweep (pramana's static-data advisory) is not a sandhi
+defect and is listed under [Upstream dependencies](#upstream-dependencies-sandhi-is-blocked-on-stdlib--toolchain).
+
+Before them, the last one closed at **1.10.10**: [`archive/2026-10-15-bote-server-run-failures-return-bare-1.md`](archive/2026-10-15-bote-server-run-failures-return-bare-1.md)
 (bote 3.4.0; every serve entry point returned a bare `1`, and two leaked the listen socket on a
 failed bind or listen). It reaches bote only once a cyrius release re-vendors `lib/sandhi.cyr` from
 the 1.10.10 `dist/sandhi.cyr`.
@@ -93,9 +99,13 @@ as `YYYY-MM-DD-kebab-case.md` and move to `archive/` when fully closed.
 
 ## Upstream dependencies (sandhi is blocked on stdlib / toolchain)
 
-**Open:** none.
+**Open:**
 
-All filed upstream dependencies to date are **resolved and archived** — most recently
+| Doc | Reporter | State |
+|-----|----------|-------|
+| [`2026-11-17-static-data-fills-the-compilers-advisory.md`](2026-11-17-static-data-fills-the-compilers-advisory.md) | pramana 2.0.1 | **Open, routed to cyrius.** A consumer with a few KB of tables crosses cyrius's 128 KiB static-data advisory beside one sandhi call. Measured at 1.14.0: the `.bss` is the stdlib's (`lib/tls.cyr` 114,176 B, sigil 108,416 B of it; sakshi 11,408 B), kept under DCE; sandhi adds 3,120 B and owns no large static buffer. Needs a cyrius-side filing (DCE of unreferenced `.bss`, sigil scratch at first use, or a per-project threshold). |
+
+Every other upstream dependency filed to date is **resolved and archived** — most recently
 the three closed at 1.10.9 (the libssl smoke link, the macOS serial channel and the per-accept
 PEM decode), and before them the `lib/tls.cyr` native-TLS swap off the fdlopen-libssl bridge (✅ cyrius 6.2.8 /
 sandhi 1.6.0) and the daimon `serve_async` max-conns enforcement (sandhi-side
@@ -109,6 +119,14 @@ stdlib primitive are tracked in [`../roadmap.md`](../roadmap.md)
 
 | Doc | Closed at | Summary |
 |-----|-----------|---------|
+| [`archive/2026-11-02-bote-tls-connect-keeps-each-connection-on-the-heap.md`](archive/2026-11-02-bote-tls-connect-keeps-each-connection-on-the-heap.md) | sandhi 1.14.0 | bote 3.6.5, hoosh 2.9.3, **High**: the client's TLS connect used `tls_connect_alloc`, the global heap, whatever allocator it was given: ~175 KB kept per `https://` request. **Fixed**: each TLS connection lives in a connection arena of sandhi's own (`tls_connect_alloc_in`), reset and reused at close; hoosh's per-thread / session-cache / pooled-conn constraints hold. CI gate `programs/_tls_client_heap_gate.cyr`: 60 HTTPS requests, 0 B on the global heap (4.78 MB over 30 with the old call). The DNS lookup got a deadline, and the pool's promised stale-conn fallback now exists. |
+| [`archive/2026-11-08-agnosai-a-pooled-connection-lives-in-the-requests-allocator.md`](archive/2026-11-08-agnosai-a-pooled-connection-lives-in-the-requests-allocator.md) | sandhi 1.14.0 | agnosai 2.3.6: a conn pooled by an `_a` request lived in that request's arena (a dangling pool entry after the documented reset); the route key cost 128 B per take and per put on the global heap; a pooled request resolved its host first; `total_ms` could not end a blocked read. **Fixed**, all four: conns own their memory, keys are built in the caller's frame, the pool is asked first, reads are armed from the deadline. |
+| [`archive/2026-11-11-total-ms-does-not-bound-a-blocked-first-read.md`](archive/2026-11-11-total-ms-does-not-bound-a-blocked-first-read.md) | sandhi 1.14.0 | ushma 2.0.0, selah: `total_ms` was checked only between reads, so a silent server held the request (3,001 ms under a 1,000 ms deadline; selah's ended as PROTOCOL). **Fixed**: every read and write (buffered, stream, download), the TLS handshake and the DNS lookup are bounded by what is left of the deadline; the repro prints ~1,030 ms / TIMEOUT on all three rows. |
+| [`archive/2026-11-14-buffered-client-reserves-the-whole-response-cap.md`](archive/2026-11-14-buffered-client-reserves-the-whole-response-cap.md) | sandhi 1.14.0 | selah: the buffered client reserved all of `max_response_bytes` up front, and an over-cap response was a bare PROTOCOL. **Fixed**: the buffer grows from 16 KiB; an over-cap response carries a message naming the limit (and the declared length), refused at the header block. |
+| [`archive/2026-11-17-arena-post-still-allocates-host-header-on-the-default-heap.md`](archive/2026-11-17-arena-post-still-allocates-host-header-on-the-default-heap.md) | sandhi 1.14.0 | pramana 2.0.1: the Host header for a non-default port and the pool's route key were built on the global heap. **Fixed**: both built in `a` / the caller's frame. |
+| [`archive/2026-11-05-agnostic-outbound-calls-keep-bytes-on-the-global-heap.md`](archive/2026-11-05-agnostic-outbound-calls-keep-bytes-on-the-global-heap.md) | sandhi 1.14.0 | agnostic 0.1.14, agnosai: an `_a` call kept ~480 B on the global heap (the framing parse, the Host header, the connect's `sockaddr_in`). **Fixed**: 0 B a request, pooled or not. |
+| [`archive/2026-11-05-agnostic-idle-sockets-hold-the-worker-pool.md`](archive/2026-11-05-agnostic-idle-sockets-hold-the-worker-pool.md) | sandhi 1.14.0 | agnostic 0.2.2, **High**: idle connections held every pooled worker for the whole request budget (`idle_ms` never reached), and a non-reading client held one in a send. **Fixed**, all three asks: the wait honours `idle_ms` (408), `idle_ms` is the send timeout, and `sandhi_server_options_max_conns_per_peer` caps a peer's connections. |
+| [`archive/2026-11-05-agnosai-server-cannot-receive-a-chunked-request-body.md`](archive/2026-11-05-agnosai-server-cannot-receive-a-chunked-request-body.md) | sandhi 1.14.0 | agnosai: every serve loop answered a chunked request body 501. **Fixed**: read under `max_request` and the budget, decoded in place, handed over as Content-Length; other codings stay 501, a malformed body is 400. |
 | [`archive/2026-10-15-bote-server-run-failures-return-bare-1.md`](archive/2026-10-15-bote-server-run-failures-return-bare-1.md) | sandhi 1.10.10 | bote 3.4.0: the five serve entry points returned a bare `1` for every failure, discarding the errno (a port in use looked like a failed allocation), and `run_opts` / `run_async` leaked the listen socket on a failed bind or listen (next fd 4 → 9 over five starts). **Fixed**: both close it; new `sandhi_server_last_failure(opts, out_step, out_errno)` records the step (`SANDHI_SERVER_FAIL_*`) and errno, per server handle in the options struct rather than per thread (the Linux main thread may have no thread-local block). The optional sakshi line declined. Also fixed: the pooled loops left spawned workers parked when a worker argument failed to allocate. |
 | [`archive/2026-10-05-adopt-cyrius-6616.md`](archive/2026-10-05-adopt-cyrius-6616.md) | sandhi 1.10.9 | cyrius 6.6.16's five adoption items, recorded by cyrius 2026-10-05: the SIGPIPE comments, `_sandhi_server_conn_blocking` dropped, `CHAN_BLOCKING` for the pool, the PEM-key caveats (guide + probe [8] `== 0`) taken; the libssl end-to-end resumption test declined (the backend retires at 2.0). The cass run for item 4 also found that a stop-enabled blocking serve loop never left `accept` on Windows; fixed in the same release. |
 | [`archive/2026-10-04-cyrius-macos-chan-serial-under-real-threads.md`](archive/2026-10-04-cyrius-macos-chan-serial-under-real-threads.md) | cyrius 6.6.16 / sandhi 1.10.9 | Upstream: arm64 macOS started real threads but kept the serial channel, so pooled workers exited and `run_pooled` / `run_pooled_tls` never served there (1.10.7 served inline off Linux). 6.6.16 gave macOS and Windows the blocking channel and exported `CHAN_BLOCKING`; 1.10.9 keys the pool on it. |

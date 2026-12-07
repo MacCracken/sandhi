@@ -12,6 +12,7 @@ str
 sync
 atomic
 hashmap
+freelist
 syscalls
 result
 sigil

@@ -334,6 +334,19 @@ jobs:
           cyrius build programs/_server_tls_probe.cyr build/_server_tls_probe
           build/_server_tls_probe
 
+      - name: TLS client heap gate (1.14.0)
+        # 1.14.0: an https:// request keeps nothing on the client's global
+        # heap. Through 1.13.7 every TLS connection was made on it whatever
+        # allocator the caller gave, ~175 KB a request (bote, hoosh). Forks a
+        # pooled TLS server (the fixtures) and makes 60 sequential requests
+        # through a reset arena, with and without a trust-store policy: the
+        # global heap must not move, one connection arena must serve them all,
+        # and four threads at once must use no more than one arena each.
+        # Pure loopback; skips cleanly if TLS is unavailable or fixtures absent.
+        run: |
+          cyrius build programs/_tls_client_heap_gate.cyr build/_tls_client_heap_gate
+          build/_tls_client_heap_gate
+
       - name: Stream idle-turn gate (1.10.5)
         # 1.10.5: `sandhi_http_options_idle_ms` / `_idle_cb` give a stream
         # consumer a turn while the upstream is silent (hoosh's SSE keep-alive).

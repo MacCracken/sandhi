@@ -852,13 +852,27 @@ fn test_total_ms_blackhole_returns_timeout() {
 # Connection pool tests (Bite 1 of 0.8.0)
 # ================================================================
 #
-# Fake-conn fixture: an unconnected socket, so sandhi_conn_close is real but
-# harmless. Pool API runs end-to-end with no actual network. (Through 1.11.2 a
-# raw open of /dev/null, which Windows does not have.)
+# Fake-conn fixture: a socket connected to a loopback listener that never
+# accepts or writes, so sandhi_conn_close is real but harmless and the pool's
+# idle check sees a live peer. (Through 1.11.2 a raw open of /dev/null, which
+# Windows does not have; through 1.13.7 an unconnected socket, which poll(2)
+# reports hung up, so 1.14.0's take discards it.)
+var _t_pool_lfd = 0 - 1;
 
 fn _test_pool_fake_conn() {
+    if (_t_pool_lfd < 0) {
+        var lt, lfd = tcp_socket();
+        if (is_err_result(lt) == 0) {
+            sock_reuse(lfd);
+            if (is_err_result(sock_bind(lfd, INADDR_LOOPBACK(), 38619)) == 0
+              && is_err_result(sock_listen(lfd, 64)) == 0) {
+                _t_pool_lfd = lfd;
+            }
+        }
+    }
     var ft, fd = tcp_socket();
     if (is_err_result(ft) == 1) { fd = 0 - 1; }
+    if (fd >= 0 && _t_pool_lfd >= 0) { sock_connect(fd, INADDR_LOOPBACK(), 38619); }
     var c = alloc(SANDHI_CONN_STRUCT_SIZE);
     store64(c + SANDHI_CONN_OFF_KIND, SANDHI_CONN_PLAIN);
     store64(c + SANDHI_CONN_OFF_FD, fd);
@@ -3383,7 +3397,7 @@ fn test_download_truncated_body_is_not_ok() {
     var body_sb = _sandhi_sb_new_a(a, 4096);
     var scratch = alloc_via(a, 4096);
     var r = _sandhi_dl_stream_plain_a(a, conn, body_sb, scratch, 200,
-      &_t_dl_count_sink, 0, 0, 100);
+      &_t_dl_count_sink, 0, 0, 100, 0);
     assert_eq(sandhi_download_err(r), SANDHI_ERR_PROTOCOL,
       "dl trunc: short body vs declared Content-Length reports PROTOCOL");
     assert_eq(sandhi_download_bytes(r), 5, "dl trunc: and reports the bytes actually delivered");
@@ -3430,7 +3444,7 @@ fn test_download_close_delimited_eof_is_ok() {
     var body_sb = _sandhi_sb_new_a(a, 4096);
     var scratch = alloc_via(a, 4096);
     var r = _sandhi_dl_stream_plain_a(a, conn, body_sb, scratch, 200,
-      &_t_dl_count_sink, 0, 0, 0);
+      &_t_dl_count_sink, 0, 0, 0, 0);
     assert_eq(sandhi_download_err(r), SANDHI_OK,
       "dl close-delim: clean EOF with no Content-Length stays OK");
     assert_eq(sandhi_download_bytes(r), 5, "dl close-delim: full body delivered");
@@ -6004,6 +6018,283 @@ fn test_download_redirect_target() {
     return 0;
 }
 
+# ================================================================
+# 1.14.0 — server: idle connections, send timeout, per-peer cap, chunked bodies
+# ================================================================
+
+var _t_s14_stop = 0;
+var _t_s14_opts = 0;
+var _t_s14_port = 0;
+var _t_s14_flood = 0;
+
+# 200 with the request's body length, its Content-Length and whether it still
+# carries Transfer-Encoding ("len=11 cl=11 te=0"); GET /flood instead writes
+# 1 MiB chunks, up to 64 MiB, until a write fails.
+fn _t_s14_handler(ctx, cfd, buf, blen): i64 {
+    if (memeq(buf, "GET /flood ", 11) == 1) {
+        sandhi_server_send_chunked_start(cfd, 200, "text/plain", 0);
+        var i = 0;
+        while (i < 64) {
+            if (sandhi_server_send_chunk(cfd, _t_s14_flood, 1048576) != 0) { return 0; }
+            i = i + 1;
+        }
+        sandhi_server_send_chunked_end(cfd);
+        return 0;
+    }
+    var off = sandhi_server_body_offset(buf, blen);
+    var te = 0;
+    if (_hsv_has_header(buf, blen, "Transfer-Encoding") == 1) { te = 1; }
+    var out[96];
+    var n = 0;
+    memcpy(&out, "len=", 4); n = 4;
+    n = n + fmt_int_buf(blen - off, &out + n);
+    memcpy(&out + n, " cl=", 4); n = n + 4;
+    n = n + fmt_int_buf(sandhi_server_content_length(buf, blen), &out + n);
+    memcpy(&out + n, " te=", 4); n = n + 4;
+    n = n + fmt_int_buf(te, &out + n);
+    sandhi_server_send_response(cfd, 200, "OK", "text/plain", &out, n, 0);
+    return 0;
+}
+
+fn _t_s14_server(arg) {
+    sandhi_server_run_pooled(INADDR_LOOPBACK(), _t_s14_port, &_t_s14_handler, 0, _t_s14_opts);
+    return 0;
+}
+
+# Start a pooled server on `port` with options `o` (a stop flag is added): its
+# thread, or 0.
+fn _t_s14_start(port, o): i64 {
+    if (_t_threads_concurrent() == 0) { return 0; }
+    if (_t_s14_flood == 0) {
+        _t_s14_flood = alloc(1048576);
+        memset(_t_s14_flood, 102, 1048576);
+    }
+    _t_s14_stop = 0;
+    _t_s14_port = port;
+    sandhi_server_options_stop_flag(o, &_t_s14_stop);
+    _t_s14_opts = o;
+    var t = thread_create(&_t_s14_server, 0);
+    if (t != 0) { sleep_ms(200); }
+    return t;
+}
+
+fn _t_s14_end(t): i64 {
+    _t_s14_stop = 1;
+    thread_join(t);
+    return 0;
+}
+
+# A socket connected to the server on `port`, or -1.
+fn _t_s14_connect(port): i64 {
+    var ct, c = tcp_socket();
+    if (is_err_result(ct) == 1) { return 0 - 1; }
+    if (is_err_result(sock_connect(c, INADDR_LOOPBACK(), port)) == 1) { sock_close(c); return 0 - 1; }
+    return c;
+}
+
+# Send `req` on a new connection and read the answer (3 s read timeout) into
+# `buf` (512 bytes): the bytes read, or -1 when it could not connect.
+fn _t_s14_ask(port, req, rlen, buf): i64 {
+    var c = _t_s14_connect(port);
+    if (c < 0) { return 0 - 1; }
+    _sandhi_conn_set_timeout_ms(c, 3000, _SANDHI_SO_RCVTIMEO);
+    sock_send_all(c, req, rlen);
+    var have = 0;
+    while (have < 511) {
+        var rt, n = sock_recv(c, buf + have, 511 - have);
+        if (is_err_result(rt) == 1 || n <= 0) { break; }
+        have = have + n;
+    }
+    store8(buf + have, 0);
+    sock_close(c);
+    return have;
+}
+
+# agnostic: idle connections held every pooled worker for the whole request
+# budget, because the wait before each read ran to the budget's end and the
+# per-read `idle_ms` was never reached. One worker, one idle connection, and a
+# real request behind it: it is now answered once `idle_ms` has passed.
+# Mutation: waiting for `left` again in `_sandhi_server_wait_request_i` makes
+# the request wait out the 60 s budget (the row reads it under a 3 s timeout).
+fn test_server_idle_conn_frees_worker() {
+    var o = sandhi_server_options_new();
+    sandhi_server_options_max_conns(o, 1);
+    sandhi_server_options_idle_ms(o, 300);
+    var t = _t_s14_start(39890, o);
+    if (t == 0) { assert_eq(1, 1, "idle worker: no concurrent threads — skipped"); return 0; }
+    var idle = _t_s14_connect(39890);
+    sleep_ms(50);
+    var buf = alloc(512);
+    var t0 = clock_now_ms();
+    var n = _t_s14_ask(39890, "GET / HTTP/1.1\r\nHost: a\r\n\r\n", 28, buf);
+    var ms = clock_now_ms() - t0;
+    assert_gte(n, 12, "idle worker: the request behind an idle connection is answered");
+    assert_eq(memeq(buf, "HTTP/1.1 200", 12), 1, "idle worker: with 200");
+    assert_lt(ms, 2000, "idle worker: once idle_ms has passed, not at the 60 s budget");
+    if (idle >= 0) {
+        _sandhi_conn_set_timeout_ms(idle, 2000, _SANDHI_SO_RCVTIMEO);
+        var rt, rn = sock_recv(idle, buf, 511);
+        if (is_err_result(rt) == 1 || rn < 0) { rn = 0; }
+        store8(buf + rn, 0);
+        assert_eq(memeq(buf, "HTTP/1.1 408", 12), 1, "idle worker: the idle connection is answered 408");
+        sock_close(idle);
+    }
+    _t_s14_end(t);
+    return 0;
+}
+
+# agnostic: a client that stopped reading held a worker in a blocked send for
+# good. `idle_ms` is the accepted socket's send timeout too, so the handler's
+# write fails and the worker is free. Mutation: arming only SO_RCVTIMEO in
+# `_sandhi_server_arm_idle` leaves the second request unanswered.
+fn test_server_send_timeout_frees_worker() {
+    var o = sandhi_server_options_new();
+    sandhi_server_options_max_conns(o, 1);
+    sandhi_server_options_idle_ms(o, 300);
+    var t = _t_s14_start(39891, o);
+    if (t == 0) { assert_eq(1, 1, "send timeout: no concurrent threads — skipped"); return 0; }
+    var stuck = _t_s14_connect(39891);
+    if (stuck >= 0) { sock_send_all(stuck, "GET /flood HTTP/1.1\r\nHost: a\r\n\r\n", 33); }
+    sleep_ms(100);
+    var buf = alloc(512);
+    var t0 = clock_now_ms();
+    var n = _t_s14_ask(39891, "GET / HTTP/1.1\r\nHost: a\r\n\r\n", 28, buf);
+    var ms = clock_now_ms() - t0;
+    assert_eq(memeq(buf, "HTTP/1.1 200", 12), 1, "send timeout: a request behind a reader that stopped is answered");
+    assert_lt(ms, 3000, "send timeout: once the blocked write has timed out");
+    if (stuck >= 0) { sock_close(stuck); }
+    _t_s14_end(t);
+    return 0;
+}
+
+# agnostic: with no per-peer cap one address could hold every worker. Past
+# `max_conns_per_peer` a connection is answered 503 at accept; a released one
+# frees its place.
+fn test_server_per_peer_cap() {
+    var o0 = sandhi_server_options_new();
+    assert_eq(sandhi_server_options_get_max_conns_per_peer(o0), 0, "peer cap: off by default");
+    assert_eq(sandhi_server_options_get_max_conns_per_peer(0), 0, "peer cap: a null options struct reads 0");
+    sandhi_server_options_max_conns_per_peer(o0, 3);
+    assert_eq(sandhi_server_options_get_max_conns_per_peer(o0), 3, "peer cap: round-trips");
+    assert_eq(SANDHI_SERVER_OPT_STRUCT_SIZE, 120, "peer cap: the options struct is 120 bytes");
+
+    var tb = _sandhi_peer_table_new(4);
+    assert_eq(_sandhi_peer_admit(tb, 10, 0x0100007F, 2), 1, "peer table: a first conn is admitted");
+    assert_eq(_sandhi_peer_admit(tb, 11, 0x0100007F, 2), 1, "peer table: a second");
+    assert_eq(_sandhi_peer_admit(tb, 12, 0x0100007F, 2), 0, "peer table: a third is refused");
+    assert_eq(_sandhi_peer_admit(tb, 13, 0x0200007F, 2), 1, "peer table: another peer is not");
+    assert_eq(_sandhi_peer_admit(tb, 14, 0, 2), 1, "peer table: an unknown peer never is");
+    _sandhi_peer_release(tb, 10);
+    assert_eq(_sandhi_peer_admit(tb, 15, 0x0100007F, 2), 1, "peer table: a released place is taken again");
+
+    var o = sandhi_server_options_new();
+    sandhi_server_options_max_conns(o, 4);
+    sandhi_server_options_idle_ms(o, 5000);
+    sandhi_server_options_max_conns_per_peer(o, 2);
+    var t = _t_s14_start(39892, o);
+    if (t == 0) { assert_eq(1, 1, "peer cap: no concurrent threads — skipped"); return 0; }
+    var a = _t_s14_connect(39892);
+    var b = _t_s14_connect(39892);
+    sleep_ms(100);
+    var buf = alloc(512);
+    _t_s14_ask(39892, "GET / HTTP/1.1\r\nHost: a\r\n\r\n", 28, buf);
+    assert_eq(memeq(buf, "HTTP/1.1 503", 12), 1, "peer cap: a third connection from the peer is answered 503");
+    if (a >= 0) { sock_close(a); }
+    if (b >= 0) { sock_close(b); }
+    sleep_ms(200);
+    _t_s14_ask(39892, "GET / HTTP/1.1\r\nHost: a\r\n\r\n", 28, buf);
+    assert_eq(memeq(buf, "HTTP/1.1 200", 12), 1, "peer cap: once they close, the peer is served again");
+    _t_s14_end(t);
+    return 0;
+}
+
+# 1 when `buf` holds `want` after the response's header block.
+fn _t_s14_body_is(buf, want): bool {
+    var e = strstr(buf, "\r\n\r\n");
+    if (e < 0) { return false; }
+    if (streq(buf + e + 4, want) == 1) { return true; }
+    return false;
+}
+
+# agnosai: every serve loop answered a chunked request body 501. It is read to
+# its last chunk under the request cap, decoded in place and handed over with
+# Content-Length; other codings stay 501, and the smuggling refusals hold.
+fn test_server_chunked_request_body() {
+    var o = sandhi_server_options_new();
+    sandhi_server_options_max_conns(o, 2);
+    sandhi_server_options_max_request(o, 4096);
+    var t = _t_s14_start(39893, o);
+    if (t == 0) { assert_eq(1, 1, "chunked req: no concurrent threads — skipped"); return 0; }
+    var buf = alloc(512);
+    var r1 = "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\nX-T: 1\r\n\r\n";
+    _t_s14_ask(39893, r1, strlen(r1), buf);
+    assert_eq(memeq(buf, "HTTP/1.1 200", 12), 1, "chunked req: answered by the handler");
+    assert(_t_s14_body_is(buf, "len=11 cl=11 te=0") == 1, "chunked req: which sees 11 decoded bytes, Content-Length 11, no TE");
+    var r2 = "POST / HTTP/1.1\r\nHost: a\r\ntransfer-encoding:Chunked \r\n\r\n0\r\n\r\n";
+    _t_s14_ask(39893, r2, strlen(r2), buf);
+    assert(_t_s14_body_is(buf, "len=0 cl=0 te=0") == 1, "chunked req: an empty body, any case and spacing");
+    var r3 = "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nhello\r\n0\r\n\r\n";
+    _t_s14_ask(39893, r3, strlen(r3), buf);
+    assert_eq(memeq(buf, "HTTP/1.1 400", 12), 1, "chunked req: a malformed chunk size is 400");
+    var r4 = "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n";
+    _t_s14_ask(39893, r4, strlen(r4), buf);
+    assert_eq(memeq(buf, "HTTP/1.1 501", 12), 1, "chunked req: another coding is still 501");
+    var r5 = "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+    _t_s14_ask(39893, r5, strlen(r5), buf);
+    assert_eq(memeq(buf, "HTTP/1.1 400", 12), 1, "chunked req: with Content-Length too it is 400 (CL.TE)");
+    var big = alloc(9000);
+    var h = "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n1f40\r\n";
+    var hl = strlen(h);
+    memcpy(big, h, hl);
+    memset(big + hl, 120, 8000);
+    memcpy(big + hl + 8000, "\r\n0\r\n\r\n", 7);
+    _t_s14_ask(39893, big, hl + 8007, buf);
+    assert_eq(memeq(buf, "HTTP/1.1 413", 12), 1, "chunked req: a body over max_request is 413");
+    _t_s14_end(t);
+    return 0;
+}
+
+# The framing step resumes its chunk scan, so a body read one byte at a time
+# decodes exactly as one read in one piece.
+fn test_server_chunked_request_step_piecewise() {
+    var raw = "POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nX-Y: z\r\n\r\n3\r\nabc\r\na\r\n0123456789\r\n0\r\nT: 1\r\n\r\n";
+    var rl = strlen(raw);
+    var one = alloc(512);
+    memcpy(one, raw, rl);
+    var fr[32];
+    store64(&fr, 0 - 1);
+    var n1 = _hsv_request_step(one, rl, &fr);
+    var two = alloc(512);
+    var fr2[32];
+    store64(&fr2, 0 - 1);
+    var n2 = 0;
+    var have = 0;
+    while (have < rl && n2 == 0) {
+        store8(two + have, load8(raw + have));
+        have = have + 1;
+        n2 = _hsv_request_step(two, have, &fr2);
+    }
+    assert_gt(n1, 0, "chunked step: one read completes the request");
+    assert_eq(n2, n1, "chunked step: so does one byte at a time, at the same length");
+    assert_eq(have, rl, "chunked step: only once the last byte has arrived");
+    assert(streq(one, two) == 1, "chunked step: to the same bytes");
+    assert_eq(sandhi_server_content_length(one, n1), 13, "chunked step: Content-Length 13");
+    var off = sandhi_server_body_offset(one, n1);
+    assert_eq(n1 - off, 13, "chunked step: a 13-byte body");
+    assert_eq(memeq(one + off, "abc0123456789", 13), 1, "chunked step: the chunks' data in order");
+    assert_eq(_hsv_has_header(one, n1, "Transfer-Encoding"), 0, "chunked step: no Transfer-Encoding left");
+    assert_eq(_hsv_has_header(one, n1, "X-Y"), 1, "chunked step: the other headers kept");
+    assert_eq(sandhi_server_request_has_dup_smuggling_header(one, n1), 0, "chunked step: one framing header");
+    var bad[32];
+    store64(&bad, 0 - 1);
+    var b = "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloXX0\r\n\r\n";
+    var bb = alloc(256);
+    memcpy(bb, b, strlen(b));
+    assert_eq(_hsv_request_step(bb, strlen(b), &bad), SANDHI_SERVER_ERR_MALFORMED,
+      "chunked step: data not followed by CRLF is malformed");
+    return 0;
+}
+
 fn main() {
     alloc_init();
 
@@ -6685,6 +6976,21 @@ fn main() {
     test_group("conn/platform_eagain");
     test_conn_read_timeout_is_eagain();
     test_accept_idle_errno_is_retry();
+
+    test_group("server/1140/idle_conn_frees_worker");
+    test_server_idle_conn_frees_worker();
+
+    test_group("server/1140/send_timeout_frees_worker");
+    test_server_send_timeout_frees_worker();
+
+    test_group("server/1140/per_peer_cap");
+    test_server_per_peer_cap();
+
+    test_group("server/1140/chunked_request_body");
+    test_server_chunked_request_body();
+
+    test_group("server/1140/chunked_request_step_piecewise");
+    test_server_chunked_request_step_piecewise();
 
     return assert_summary();
 }

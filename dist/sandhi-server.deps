@@ -11,10 +11,11 @@ hashmap
 string
 vec
 chrono
+freelist
 syscalls
 result
+fmt
 str
 thread_local
 fnptr
 async
-fmt

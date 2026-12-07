@@ -24,7 +24,9 @@
 # and never closed). The caller opens a fresh conn.
 fn sandhi_http_pool_take_h2(pool, host, port, tls): i64 {
     if (pool == 0) { return 0; }
-    var key = _sandhi_pool_route_key(host, port, tls);
+    var kb[296];
+    if (_sandhi_pool_route_key_into(&kb, _SANDHI_POOL_KEY_CAP, host, port, tls) == 0) { return 0; }
+    var key = &kb;
     var h2m = load64(pool + SANDHI_POOL_OFF_H2_MAP);
     if (h2m == 0) { return 0; }
     var victim = 0;
@@ -44,11 +46,19 @@ fn sandhi_http_pool_take_h2(pool, host, port, tls): i64 {
 # are exclusive per route in our first-cut model. A replaced conn is
 # closed once no exchange holds it (1.13.6: two threads promoting one
 # route at once each put a conn, and the first was left open).
+# Returns 0, or -1 when the route cannot be keyed (OOM, or a host longer
+# than any DNS name) and the conn was not stored (1.14.0).
 fn sandhi_http_pool_put_h2(pool, host, port, tls, h2c): i64 {
     if (pool == 0 || h2c == 0) { return 0; }
-    var key = _sandhi_pool_route_key(host, port, tls);
     var h2m = load64(pool + SANDHI_POOL_OFF_H2_MAP);
+    # The map keeps the key, so it is copied from the pool's allocator, under
+    # the lock (1.14.0; it was the global heap). One per promotion.
     _sandhi_pool_lock(pool);                 # 1.13.0
+    var key = _sandhi_pool_route_key_a(_sandhi_pool_alloc(pool), host, port, tls);
+    if (key == 0) {
+        _sandhi_pool_unlock(pool);
+        return 0 - 1;
+    }
     var prior = map_get(h2m, key);
     map_set(h2m, key, h2c);
     _sandhi_pool_unlock(pool);

@@ -48,6 +48,18 @@ fn _sandhi_client_resolve(host): i64 {
     return _sandhi_client_resolve_a(default_alloc(), host);
 }
 
+# `_sandhi_client_resolve_a` with the DNS lookup bounded by `deadline_ms`
+# (clock_now_ms scale; 0 = the lookup's own timeout). (0 - 1) once the
+# deadline has passed. 1.14.0
+fn _sandhi_client_resolve_dl_a(a, host, deadline_ms): i64 {
+    if (_sandhi_client_resolver_fn != 0) { return _sandhi_client_resolve_a(a, host); }
+    var lit = sandhi_net_parse_ipv4(host);
+    if (lit != 0 - 1) { return lit; }
+    var tmo = _sandhi_resolve_timeout_left(deadline_ms);
+    if (tmo <= 0) { return 0 - 1; }
+    return _sandhi_resolve_ipv4_tmo_a(a, host, tmo);
+}
+
 # IPv6 fallback into `a`. Returns a 16-byte AAAA buffer or 0.
 fn _sandhi_client_resolve_v6_a(a, host): i64 {
     if (host == 0) { return 0; }
@@ -63,6 +75,15 @@ fn _sandhi_client_resolve_v6_a(a, host): i64 {
 
 fn _sandhi_client_resolve_v6(host): i64 {
     return _sandhi_client_resolve_v6_a(default_alloc(), host);
+}
+
+# The v6 half of `_sandhi_client_resolve_dl_a`. 1.14.0
+fn _sandhi_client_resolve_v6_dl_a(a, host, deadline_ms): i64 {
+    if (host == 0) { return 0; }
+    if (_sandhi_client_resolver_fn != 0) { return _sandhi_client_resolve_v6_a(a, host); }
+    var tmo = _sandhi_resolve_timeout_left(deadline_ms);
+    if (tmo <= 0) { return 0; }
+    return _sandhi_resolve_ipv6_tmo_a(a, host, tmo);
 }
 
 # ================================================================
@@ -98,9 +119,12 @@ fn _sandhi_client_full_path(url_struct): i64 {
     return _sandhi_client_full_path_a(default_alloc(), url_struct);
 }
 
-# Build the Host header value into `a`. The str_builder used in the
-# port-bearing variant is on the global bump; only the final cstr
-# (dup'd into `a`) is tied to the caller's lifetime.
+# Build the Host header value, `host` or `host:port`, into `a`. 0 on OOM.
+#
+# 1.14.0 — the `host:port` form is written straight into `a`. Through 1.13.7 it
+# went through a str_builder on the global heap, which nothing frees: about
+# 120 B for every request to a non-default port, arena or not (agnostic,
+# agnosai, selah, pramana).
 fn _sandhi_client_host_header_a(a, url_struct): i64 {
     var host = sandhi_url_host(url_struct);
     var port = sandhi_url_port(url_struct);
@@ -115,11 +139,15 @@ fn _sandhi_client_host_header_a(a, url_struct): i64 {
         store8(out + hlen, 0);
         return out;
     }
-    var sb = str_builder_new();
-    str_builder_add_cstr(sb, host);
-    str_builder_add_cstr(sb, ":");
-    str_builder_add_int(sb, port);
-    return _sandhi_json_dup_a(a, str_data(str_builder_build(sb)));
+    var digits[24];
+    var dlen = fmt_int_buf(port, &digits);
+    var out2 = alloc_via(a, hlen + 1 + dlen + 1);
+    if (out2 == 0) { return 0; }
+    memcpy(out2, host, hlen);
+    store8(out2 + hlen, 58);  # ':'
+    memcpy(out2 + hlen + 1, &digits, dlen);
+    store8(out2 + hlen + 1 + dlen, 0);
+    return out2;
 }
 
 fn _sandhi_client_host_header(url_struct): i64 {
@@ -365,6 +393,35 @@ fn _sandhi_http_clamp_ms(raw_ms, deadline_ms): i64 {
     return raw_ms;
 }
 
+# First receive buffer of a buffered exchange; it grows toward the request's
+# `max_response_bytes` as the response needs (1.14.0).
+const _SANDHI_HTTP_RESP_BUF_FIRST = 16384;
+
+# 1 when a request with this method may be sent again on a fresh connection
+# after a reused one failed before any of its response arrived: the methods
+# RFC 9110 §9.2.2 makes idempotent.
+fn _sandhi_method_is_idempotent(method): bool {
+    if (_sandhi_method_is_replay_safe(method) == 1) { return true; }
+    if (streq(method, "PUT") == 1)    { return true; }
+    if (streq(method, "DELETE") == 1) { return true; }
+    if (streq(method, "TRACE") == 1)  { return true; }
+    return false;
+}
+
+# Set a reused conn's per-read and per-write timeouts to this request's
+# (0 clears them). A pooled conn kept the timeouts of the request that opened
+# it, and since 1.14.0 a deadline's clamp from the last one it carried.
+fn _sandhi_conn_set_rw_ms(conn, read_ms, write_ms): i64 {
+    var fd = sandhi_conn_fd(conn);
+    var rs = 0;
+    var ws = 0;
+    if (read_ms > 0)  { rs = read_ms; }
+    if (write_ms > 0) { ws = write_ms; }
+    sock_set_recv_timeout(fd, rs / 1000, (rs % 1000) * 1000);
+    sock_set_send_timeout(fd, ws / 1000, (ws % 1000) * 1000);
+    return 0;
+}
+
 # Keep this function compact — Cyrius 5.6.22 aliases locals on crowded
 # frames. Everything meaningful lives in helpers. 1.2.0 added the `_a`
 # variant that threads `a` through every per-request alloc:
@@ -372,6 +429,19 @@ fn _sandhi_http_clamp_ms(raw_ms, deadline_ms): i64 {
 # back-compat-clean leaves), request-builder, and the exchange recv
 # buffer. Pool ops keep using the pool's own allocator (per
 # `_sandhi_pool_alloc`) — pool entries outlive any per-request arena.
+#
+# 1.14.0:
+#   - `total_ms` starts before the DNS lookup, which it now bounds (a lost
+#     reply used to hold the request with no deadline at all), and it bounds
+#     the TLS handshake and every read and write, with `read_ms` /
+#     `write_ms` unset too.
+#   - The pool is asked before the host is resolved; a request that reuses
+#     a conn does no DNS round trip (agnosai).
+#   - A reused conn that fails before any of the response arrives (the peer
+#     closed it while it was idle) is closed and the request is sent once
+#     more on a fresh conn, when its method is idempotent or none of it was
+#     written. The note here promised that; through 1.13.7 the failure went
+#     back to the caller (hoosh).
 fn _sandhi_http_do_impl_a(a, method, url, user_headers, body, body_len, max_bytes,
   connect_ms, read_ms, write_ms, total_ms, pool, ctx): i64 {
     sandhi_prof_reset();
@@ -379,25 +449,8 @@ fn _sandhi_http_do_impl_a(a, method, url, user_headers, body, body_len, max_byte
     sandhi_prof_capture(SANDHI_PROF_PHASE_URL_PARSE_END);
     if (u == 0) { return _sandhi_resp_err_a(a, SANDHI_ERR_PARSE); }
 
-    # v4-first, v6-fallback. Most production hosts have v4 (often
-    # alongside v6), so a v4 hit is the common path. v6-only hosts
-    # are reached via _sandhi_client_resolve_v6 + the v6 connect
-    # path in conn.cyr.
-    var addr = _sandhi_client_resolve_a(a, sandhi_url_host(u));
-    var addr6 = 0;
-    if (addr == 0 - 1) {
-        addr6 = _sandhi_client_resolve_v6_a(a, sandhi_url_host(u));
-        if (addr6 == 0) {
-            sandhi_prof_capture(SANDHI_PROF_PHASE_DNS_END);
-            return _sandhi_resp_err_a(a, SANDHI_ERR_DISCOVERY);
-        }
-    }
-    sandhi_prof_capture(SANDHI_PROF_PHASE_DNS_END);
-
-    # Compute monotonic deadline if total_ms is set. Passed through to
-    # exchange so the recv loop can break early. A fresh deadline
-    # applies per _sandhi_http_do call; the redirect follower re-enters
-    # here for each hop, so each hop gets its own `total_ms` budget.
+    # A fresh deadline applies per _sandhi_http_do call; the redirect follower
+    # re-enters here for each hop, so each hop gets its own `total_ms` budget.
     var deadline_ms = 0;
     if (total_ms > 0) { deadline_ms = clock_now_ms() + total_ms; }
 
@@ -406,9 +459,6 @@ fn _sandhi_http_do_impl_a(a, method, url, user_headers, body, body_len, max_byte
     var port = sandhi_url_port(u);
     var host = sandhi_url_host(u);
 
-    # Try the pool first when attached. A taken conn skips the connect
-    # phase entirely (and its timeout). Failure on a pooled conn falls
-    # back to opening a fresh one — peer may have closed since put-back.
     # 1.4.6 — a TLS policy on an HTTPS request bypasses the pool
     # (a pooled conn was opened under whatever policy created it;
     # policy-bound conns are single-use) and bypasses 0-RTT.
@@ -420,6 +470,7 @@ fn _sandhi_http_do_impl_a(a, method, url, user_headers, body, body_len, max_byte
     if (pool != 0 && has_policy == 0) {
         keep_alive = 1;
         conn = _sandhi_pool_take(pool, host, port, use_tls);
+        if (conn != 0) { _sandhi_conn_set_rw_ms(conn, read_ms, write_ms); }
     }
 
     # 1.3.2 — request build moved BEFORE conn-open so the bytes are
@@ -432,95 +483,145 @@ fn _sandhi_http_do_impl_a(a, method, url, user_headers, body, body_len, max_byte
     var req = _sandhi_client_build_request_va(a, method, full_path, host_hdr,
       user_headers, body_len, keep_alive);
     sandhi_prof_capture(SANDHI_PROF_PHASE_REQ_BUILD_END);
-
-    if (conn == 0) {
-        var eff_connect = _sandhi_http_clamp_ms(connect_ms, deadline_ms);
-        if (eff_connect == 0 - 1) { return _sandhi_resp_err_a(a, SANDHI_ERR_TIMEOUT); }
-        # 1.4.6 — install the TLS policy hook before opening. _pre arms
-        # the hook in this dispatch's request context (consumed by finalize;
-        # 1.10.7, it was a module global) when the
-        # policy demands enforcement; returns -1 fail-closed when
-        # enforcement is unavailable. The matching _post (after open)
-        # clears the override + runs the SPKI pin check. Both helpers
-        # live in tls_policy/apply.cyr, ordered ahead of client.cyr in
-        # cyrius.cyml so they're reachable here.
-        if (has_policy == 1) {
-            if (_sandhi_policy_pre_open_a(a, _sandhi_reqctx_tls_policy(ctx), ctx) != 0) {
-                return _sandhi_resp_err_a(a, SANDHI_ERR_TLS);
-            }
-        }
-        # 1.3.2 — 0-RTT eligibility: opt-in flag set + TLS + method
-        # is replay-safe + libssl exposes the full 0-RTT surface +
-        # session-cache enabled (no session means no resumption).
-        # The session-presence check itself happens inside
-        # `_sandhi_conn_finalize_with_early_data_a` (per-cache-key
-        # lookup); we just need the early_data bytes to be non-zero
-        # for finalize to consider 0-RTT.
-        var use_0rtt = 0;
-        if (has_policy == 0
-          && _sandhi_reqctx_allow_0rtt(ctx) == 1
-          && use_tls == 1
-          && _sandhi_method_is_replay_safe(method) == 1
-          && tls_supports_early_data() == 1
-          && sandhi_session_cache_enabled() == 1) {
-            use_0rtt = 1;
-        }
-        var ed_ptr = 0;
-        var ed_len = 0;
-        if (use_0rtt == 1) {
-            ed_ptr = str_data(req);
-            ed_len = strlen(ed_ptr);
-        }
-        if (addr6 != 0) {
-            if (use_0rtt == 1) {
-                conn = _sandhi_conn_open_v6_fully_timed_with_early_data_a(a, addr6,
-                  port, use_tls, host, eff_connect, read_ms, write_ms, ed_ptr, ed_len, ctx);
-            } else {
-                conn = _sandhi_conn_open_v6_fully_timed_a(a, addr6, port, use_tls, host,
-                  eff_connect, read_ms, write_ms, ctx);
-            }
-        } else {
-            if (use_0rtt == 1) {
-                conn = _sandhi_conn_open_fully_timed_with_early_data_a(a, addr,
-                  port, use_tls, host, eff_connect, read_ms, write_ms, ed_ptr, ed_len, ctx);
-            } else {
-                conn = _sandhi_conn_open_fully_timed_ctx_a(a, addr, port, use_tls, host,
-                  eff_connect, read_ms, write_ms, ctx);
-            }
-        }
-        # 1.4.6 — clear the policy hook override + run the post-handshake
-        # SPKI pin check. _post always clears the override (even on a 0
-        # conn from a failed open) and, on an SPKI mismatch, closes the
-        # conn + sets last-err to TLS → the block below maps it to
-        # SANDHI_ERR_TLS. Pass-through (no policy) leaves conn untouched.
-        if (has_policy == 1) {
-            conn = _sandhi_policy_post_open_a(a, conn, _sandhi_reqctx_tls_policy(ctx), ctx);
-        }
-        if (conn == 0) {
-            sandhi_prof_capture(SANDHI_PROF_PHASE_CONN_OPEN_END);
-            var oe = _sandhi_reqctx_err(ctx);
-            if (oe == SANDHI_CONN_OPEN_TIMEOUT) { return _sandhi_resp_err_a(a, SANDHI_ERR_TIMEOUT); }
-            if (oe == SANDHI_CONN_OPEN_TLS)     { return _sandhi_resp_err_a(a, SANDHI_ERR_TLS); }
-            return _sandhi_resp_err_a(a, SANDHI_ERR_CONNECT);
-        }
+    if (req == 0 || host_hdr == 0 || full_path == 0) {
+        if (conn != 0) { sandhi_conn_close(conn); }
+        return _sandhi_resp_err_a(a, SANDHI_ERR_INTERNAL);
     }
-    sandhi_prof_capture(SANDHI_PROF_PHASE_CONN_OPEN_END);
 
+    var retry_ok = 0;
+    if (_sandhi_method_is_idempotent(method) == 1) { retry_ok = 1; }
+    var reused = 0;
+    if (conn != 0) { reused = 1; }
     var resp = 0;
-    if (keep_alive == 1) {
-        resp = _sandhi_http_exchange_keepalive_a(a, conn, req, body, body_len, max_bytes,
-          deadline_ms, pool, host, port, use_tls);
-    } else {
-        resp = _sandhi_http_exchange_a(a, conn, req, body, body_len, max_bytes, deadline_ms);
+    var attempt = 0;
+    while (attempt < 2) {
+        if (conn == 0) {
+            var oe[8];
+            conn = _sandhi_http_open_a(a, u, method, req, connect_ms, read_ms, write_ms,
+              deadline_ms, has_policy, ctx, &oe);
+            if (conn == 0) { return _sandhi_resp_err_a(a, load64(&oe)); }
+        }
+        sandhi_prof_capture(SANDHI_PROF_PHASE_CONN_OPEN_END);
+        if (keep_alive == 1) {
+            resp = _sandhi_http_exchange_keepalive_a(a, conn, req, body, body_len, max_bytes,
+              read_ms, write_ms, deadline_ms, pool, host, port, use_tls, reused, retry_ok);
+        } else {
+            resp = _sandhi_http_exchange_a(a, conn, req, body, body_len, max_bytes,
+              read_ms, write_ms, deadline_ms);
+        }
+        sandhi_prof_capture(SANDHI_PROF_PHASE_EXCHANGE_END);
+        if (resp != 0) { return resp; }
+        # A reused conn failed before its response began; the exchange closed it.
+        conn = 0;
+        reused = 0;
+        attempt = attempt + 1;
     }
-    sandhi_prof_capture(SANDHI_PROF_PHASE_EXCHANGE_END);
-    return resp;
+    return _sandhi_resp_err_a(a, SANDHI_ERR_CONNECT);
 }
 
 fn _sandhi_http_do_impl(method, url, user_headers, body, body_len, max_bytes,
   connect_ms, read_ms, write_ms, total_ms, pool): i64 {
     return _sandhi_http_do_impl_a(default_alloc(), method, url, user_headers, body, body_len,
       max_bytes, connect_ms, read_ms, write_ms, total_ms, pool, 0);
+}
+
+# Resolve the URL's host and open a conn to it for `_sandhi_http_do_impl_a`:
+# the conn, or 0 with the SANDHI_ERR_* kind stored at `err_cell`. The DNS
+# lookup and the TLS handshake are bounded by `deadline_ms` (0 = none) as the
+# connect is: a handshake's reads and writes get the deadline's remainder as
+# their timeout when it is sooner than `read_ms` / `write_ms`.
+fn _sandhi_http_open_a(a, u, method, req, connect_ms, read_ms, write_ms,
+  deadline_ms, has_policy, ctx, err_cell): i64 {
+    store64(err_cell, SANDHI_ERR_CONNECT);
+    var use_tls = 0;
+    if (sandhi_url_scheme(u) == SANDHI_URL_HTTPS) { use_tls = 1; }
+    var port = sandhi_url_port(u);
+    var host = sandhi_url_host(u);
+    # v4-first, v6-fallback. Most production hosts have v4 (often
+    # alongside v6), so a v4 hit is the common path. v6-only hosts
+    # are reached via _sandhi_client_resolve_v6 + the v6 connect
+    # path in conn.cyr.
+    var addr = _sandhi_client_resolve_dl_a(a, host, deadline_ms);
+    var addr6 = 0;
+    if (addr == 0 - 1) {
+        addr6 = _sandhi_client_resolve_v6_dl_a(a, host, deadline_ms);
+        if (addr6 == 0) {
+            sandhi_prof_capture(SANDHI_PROF_PHASE_DNS_END);
+            store64(err_cell, SANDHI_ERR_DISCOVERY);
+            if (deadline_ms > 0 && clock_now_ms() >= deadline_ms) { store64(err_cell, SANDHI_ERR_TIMEOUT); }
+            return 0;
+        }
+    }
+    sandhi_prof_capture(SANDHI_PROF_PHASE_DNS_END);
+
+    var eff_connect = _sandhi_http_clamp_ms(connect_ms, deadline_ms);
+    var eff_read = _sandhi_http_clamp_ms(read_ms, deadline_ms);
+    var eff_write = _sandhi_http_clamp_ms(write_ms, deadline_ms);
+    if (eff_connect == 0 - 1 || eff_read == 0 - 1 || eff_write == 0 - 1) {
+        store64(err_cell, SANDHI_ERR_TIMEOUT);
+        return 0;
+    }
+    # 1.4.6 — install the TLS policy hook before opening. _pre arms
+    # the hook in this dispatch's request context (consumed by finalize;
+    # 1.10.7, it was a module global) when the
+    # policy demands enforcement; returns -1 fail-closed when
+    # enforcement is unavailable. The matching _post (after open)
+    # clears the override + runs the SPKI pin check. Both helpers
+    # live in tls_policy/apply.cyr, ordered ahead of client.cyr in
+    # cyrius.cyml so they're reachable here.
+    if (has_policy == 1) {
+        if (_sandhi_policy_pre_open_a(a, _sandhi_reqctx_tls_policy(ctx), ctx) != 0) {
+            store64(err_cell, SANDHI_ERR_TLS);
+            return 0;
+        }
+    }
+    # 1.3.2 — 0-RTT eligibility: opt-in flag set + TLS + method
+    # is replay-safe + libssl exposes the full 0-RTT surface +
+    # session-cache enabled (no session means no resumption).
+    # The session-presence check itself happens inside
+    # `_sandhi_conn_finalize_with_early_data_a` (per-cache-key
+    # lookup); we just need the early_data bytes to be non-zero
+    # for finalize to consider 0-RTT.
+    var ed_ptr = 0;
+    var ed_len = 0;
+    if (has_policy == 0
+      && _sandhi_reqctx_allow_0rtt(ctx) == 1
+      && use_tls == 1
+      && _sandhi_method_is_replay_safe(method) == 1
+      && tls_supports_early_data() == 1
+      && sandhi_session_cache_enabled() == 1) {
+        ed_ptr = str_data(req);
+        ed_len = strlen(ed_ptr);
+    }
+    var conn = 0;
+    if (addr6 != 0) {
+        conn = _sandhi_conn_open_v6_fully_timed_with_early_data_a(a, addr6,
+          port, use_tls, host, eff_connect, eff_read, eff_write, ed_ptr, ed_len, ctx);
+    } else {
+        conn = _sandhi_conn_open_fully_timed_with_early_data_a(a, addr,
+          port, use_tls, host, eff_connect, eff_read, eff_write, ed_ptr, ed_len, ctx);
+    }
+    # 1.4.6 — clear the policy hook override + run the post-handshake
+    # SPKI pin check. _post always clears the override (even on a 0
+    # conn from a failed open) and, on an SPKI mismatch, closes the
+    # conn + sets last-err to TLS → the block below maps it to
+    # SANDHI_ERR_TLS. Pass-through (no policy) leaves conn untouched.
+    if (has_policy == 1) {
+        conn = _sandhi_policy_post_open_a(a, conn, _sandhi_reqctx_tls_policy(ctx), ctx);
+    }
+    if (conn == 0) {
+        sandhi_prof_capture(SANDHI_PROF_PHASE_CONN_OPEN_END);
+        var oe = _sandhi_reqctx_err(ctx);
+        if (oe == SANDHI_CONN_OPEN_TIMEOUT) {
+            store64(err_cell, SANDHI_ERR_TIMEOUT);
+        } elif (oe == SANDHI_CONN_OPEN_TLS) {
+            store64(err_cell, SANDHI_ERR_TLS);
+            # A handshake cut short by the deadline is the deadline's.
+            if (deadline_ms > 0 && clock_now_ms() >= deadline_ms) { store64(err_cell, SANDHI_ERR_TIMEOUT); }
+        }
+        return 0;
+    }
+    return conn;
 }
 
 # 1 when the request bytes `req_data` are a HEAD request. The request line
@@ -536,17 +637,68 @@ fn _sandhi_req_is_head(req_data): bool {
     return false;
 }
 
-# Send request, receive response, close connection. Extracted so the
-# local count in _sandhi_http_do stays small. Returns SANDHI_ERR_TIMEOUT
-# on SO_RCVTIMEO/SO_SNDTIMEO or deadline-exceeded; SANDHI_ERR_CONNECT
-# for any other I/O fail. 1.2.0: `_a` threads `a` through the recv
-# buffer alloc + response parse + every error-path resp construction;
-# the bare version calls `_a` with default_alloc() for back-compat.
-fn _sandhi_http_exchange_a(a, conn, req, body, body_len, max_bytes, deadline_ms): i64 {
-    if (deadline_ms > 0 && clock_now_ms() >= deadline_ms) {
-        sandhi_conn_close(conn);
-        return _sandhi_resp_err_a(a, SANDHI_ERR_TIMEOUT);
+# Send `len` bytes under `deadline_ms` (0 = none), each write bounded by what
+# is left of it or `write_ms`, whichever is sooner; the bytes written are added
+# to the word at `sent_cell`. Returns 0, `0 - _SANDHI_EAGAIN` on a timeout, or
+# -1 on any other failure. 1.14.0
+fn _sandhi_conn_send_all_dl(conn, buf, len, write_ms, deadline_ms, sent_cell): i64 {
+    var sent = 0;
+    while (sent < len) {
+        var armed = write_ms;
+        if (deadline_ms > 0) {
+            var left = deadline_ms - clock_now_ms();
+            if (left <= 0) { return 0 - _SANDHI_EAGAIN; }
+            armed = left;
+            if (write_ms > 0 && write_ms < left) { armed = write_ms; }
+            _sandhi_conn_set_timeout_ms(sandhi_conn_fd(conn), armed, _SANDHI_SO_SNDTIMEO);
+        }
+        var t0 = clock_now_ms();
+        var n = sandhi_conn_send(conn, buf + sent, len - sent);
+        if (n == 0 - _SANDHI_EAGAIN) { return 0 - _SANDHI_EAGAIN; }
+        if (n <= 0) {
+            if (armed > 0 && clock_now_ms() - t0 >= armed) { return 0 - _SANDHI_EAGAIN; }
+            return 0 - 1;
+        }
+        sent = sent + n;
+        store64(sent_cell, load64(sent_cell) + n);
     }
+    return 0;
+}
+
+# The message of a response refused for its size, in `a`, or 0 on OOM:
+# "http: the response exceeds max_response_bytes (<max>)", or with the
+# Content-Length it declared when it did. 1.14.0 (selah: the kind alone is
+# PROTOCOL, the kind a malformed response gets).
+fn _sandhi_http_cap_msg_a(a, declared, max): i64 {
+    var sb = str_builder_new_a(a);
+    if (sb == 0) { return 0; }
+    if (declared >= 0) {
+        str_builder_add_cstr_a(a, sb, "http: the response declares Content-Length ");
+        str_builder_add_int_a(a, sb, declared);
+        str_builder_add_cstr_a(a, sb, ", over max_response_bytes (");
+    } else {
+        str_builder_add_cstr_a(a, sb, "http: the response exceeds max_response_bytes (");
+    }
+    str_builder_add_int_a(a, sb, max);
+    str_builder_add_cstr_a(a, sb, ")");
+    var b = str_builder_build_a(a, sb);
+    if (b == 0) { return 0; }
+    return str_data(b);
+}
+
+# Send the request (unless 0-RTT already delivered it) and the body, then
+# read the framed response through `_sandhi_http_recv_framed_a` into a
+# buffer from `a` that starts at 16 KiB and grows toward `max_bytes`. Fills
+# the exchange cell `x` (pool.cyr) and returns the bytes read or the read's
+# negative sentinel (or the send's). Never closes `conn`. 1.14.0: shared by
+# both exchanges, which each carried a copy of it.
+fn _sandhi_http_exchange_io_a(a, conn, req, body, body_len, max_bytes,
+  read_ms, write_ms, deadline_ms, x): i64 {
+    var i = 0;
+    while (i < _SANDHI_XCHG_SIZE) { store64(x + i, 0); i = i + 8; }
+    store64(x + _SANDHI_XCHG_OFF_CLOSE, 1);
+    store64(x + _SANDHI_XCHG_OFF_DECLARED, 0 - 1);
+    if (deadline_ms > 0 && clock_now_ms() >= deadline_ms) { return 0 - _SANDHI_EAGAIN; }
     var req_data = str_data(req);
     var req_len = strlen(req_data);
     # 1.3.2 — TLS 1.3 0-RTT branch. When `conn` was opened with the
@@ -559,75 +711,83 @@ fn _sandhi_http_exchange_a(a, conn, req, body, body_len, max_bytes, deadline_ms)
     #   NOT_SENT (0)  — no early data was attempted; normal path.
     # NOT_SENT also covers every plaintext / non-resumed TLS exchange,
     # so the default path stays identical to pre-1.3.2 behavior.
-    var ed_status = sandhi_conn_0rtt_status(conn);
-    var skip_req_send = 0;
-    if (ed_status == TLS_EARLY_DATA_ACCEPTED) { skip_req_send = 1; }
-    if (skip_req_send == 0) {
-        var sw = sandhi_conn_send_all(conn, req_data, req_len);
-        if (sw == 0 - _SANDHI_EAGAIN) {
-            sandhi_conn_close(conn);
-            return _sandhi_resp_err_a(a, SANDHI_ERR_TIMEOUT);
-        }
-        if (sw < 0) {
-            sandhi_conn_close(conn);
-            return _sandhi_resp_err_a(a, SANDHI_ERR_CONNECT);
-        }
+    if (sandhi_conn_0rtt_status(conn) == TLS_EARLY_DATA_ACCEPTED) {
+        store64(x + _SANDHI_XCHG_OFF_SENT, req_len);
+    } else {
+        var sw = _sandhi_conn_send_all_dl(conn, req_data, req_len, write_ms, deadline_ms,
+          x + _SANDHI_XCHG_OFF_SENT);
+        if (sw < 0) { return sw; }
     }
     if (body_len > 0 && body != 0) {
-        var sb = sandhi_conn_send_all(conn, body, body_len);
-        if (sb == 0 - _SANDHI_EAGAIN) {
-            sandhi_conn_close(conn);
-            return _sandhi_resp_err_a(a, SANDHI_ERR_TIMEOUT);
-        }
-        if (sb < 0) {
-            sandhi_conn_close(conn);
-            return _sandhi_resp_err_a(a, SANDHI_ERR_CONNECT);
-        }
+        var sb = _sandhi_conn_send_all_dl(conn, body, body_len, write_ms, deadline_ms,
+          x + _SANDHI_XCHG_OFF_SENT);
+        if (sb < 0) { return sb; }
     }
-    var cap = max_bytes;
-    if (cap <= 0) { cap = _SANDHI_HTTP_RESP_BUF_SIZE; }
-    var rbuf = alloc_via(a, cap + 1);
-    # 1.2.6 OOM guard: if the recv buffer can't be allocated, close
-    # the conn and surface INTERNAL — without this, recv_all_deadline
-    # would write to address 0 and SIGSEGV.
-    if (rbuf == 0) {
-        sandhi_conn_close(conn);
-        return _sandhi_resp_err_a(a, SANDHI_ERR_INTERNAL);
-    }
-    # 1.4.1 — frame the response by Content-Length / chunked (the same
-    # `_sandhi_http_recv_framed` the keep-alive path uses) instead of draining
-    # until EOF. A server that sends a complete, Content-Length-framed response
-    # with `Connection: close` but does NOT promptly close the socket
-    # (chromedriver, Chromium's DevTools — see
-    # docs/issues/2026-06-03-http-close-path-drains-until-eof.md) otherwise
-    # stalls this read until the deadline and we return TIMEOUT despite having
-    # the whole response buffered. We close the conn right after regardless, so
-    # the must-close flag is not needed here. EOF-delimited (HTTP/1.0, no
-    # CL/chunked) still works: recv_framed returns the bytes read at EOF.
-    var mc[8];
-    var nread = _sandhi_http_recv_framed(conn, rbuf, cap, deadline_ms, _sandhi_req_is_head(req_data), &mc);
-    sandhi_conn_close(conn);
+    var max = max_bytes;
+    if (max <= 0) { max = _SANDHI_HTTP_RESP_BUF_SIZE; }
+    var first = max;
+    if (first > _SANDHI_HTTP_RESP_BUF_FIRST) { first = _SANDHI_HTTP_RESP_BUF_FIRST; }
+    # 1.2.6 OOM guard: no buffer, no read (it would write to address 0).
+    var rbuf = alloc_via(a, first + 1);
+    if (rbuf == 0) { return 0 - _SANDHI_RECV_OOM; }
+    store64(x + _SANDHI_XCHG_OFF_BUF, rbuf);
+    store64(x + _SANDHI_XCHG_OFF_CAP, first);
+    return _sandhi_http_recv_framed_a(a, conn, x, max, read_ms, deadline_ms,
+      _sandhi_req_is_head(req_data));
+}
+
+# The response for an exchange that failed with sentinel `nread`, in `a`.
+fn _sandhi_http_exchange_err_a(a, nread, x, max_bytes): i64 {
     if (nread == 0 - _SANDHI_EAGAIN) { return _sandhi_resp_err_a(a, SANDHI_ERR_TIMEOUT); }
     # 1.9.3 — the response outgrew `max_response_bytes`. Reported as PROTOCOL
     # (the response is unusable as framed), NOT as CONNECT: it is not a network
     # fault, and calling it one sends the caller debugging the wrong layer.
-    # Raise the cap or use the streaming download API.
+    # Raise the cap or use the streaming download API. 1.14.0: with a message
+    # saying so, and the Content-Length when the response declared one.
     if (nread == 0 - _SANDHI_RECV_CAP_EXCEEDED) {
-        return _sandhi_resp_err_a(a, SANDHI_ERR_PROTOCOL);
+        var max = max_bytes;
+        if (max <= 0) { max = _SANDHI_HTTP_RESP_BUF_SIZE; }
+        return _sandhi_resp_err_msg_a(a, SANDHI_ERR_PROTOCOL,
+          _sandhi_http_cap_msg_a(a, load64(x + _SANDHI_XCHG_OFF_DECLARED), max));
     }
     # 1.10.7 — the peer closed before the body its headers declared was
     # complete. PROTOCOL, as the download path reports the same condition
     # (1.9.12); this used to come back SANDHI_OK with the short body.
-    if (nread == 0 - _SANDHI_RECV_TRUNCATED) {
-        return _sandhi_resp_err_a(a, SANDHI_ERR_PROTOCOL);
-    }
-    if (nread < 0) { return _sandhi_resp_err_a(a, SANDHI_ERR_CONNECT); }
-    sandhi_prof_record_recv(cap, nread);
-    return sandhi_http_response_parse_a(a, rbuf, nread);
+    if (nread == 0 - _SANDHI_RECV_TRUNCATED) { return _sandhi_resp_err_a(a, SANDHI_ERR_PROTOCOL); }
+    if (nread == 0 - _SANDHI_RECV_OOM) { return _sandhi_resp_err_a(a, SANDHI_ERR_INTERNAL); }
+    return _sandhi_resp_err_a(a, SANDHI_ERR_CONNECT);
+}
+
+# Send request, receive response, close connection. Extracted so the
+# local count in _sandhi_http_do stays small. Returns SANDHI_ERR_TIMEOUT
+# on SO_RCVTIMEO/SO_SNDTIMEO or deadline-exceeded; SANDHI_ERR_CONNECT
+# for any other I/O fail. 1.2.0: `_a` threads `a` through the recv
+# buffer alloc + response parse + every error-path resp construction;
+# the bare version calls `_a` with default_alloc() for back-compat.
+#
+# 1.4.1 — the response is framed by Content-Length / chunked (the same
+# `_sandhi_http_recv_framed_a` the keep-alive path uses) instead of draining
+# until EOF. A server that sends a complete, Content-Length-framed response
+# with `Connection: close` but does NOT promptly close the socket
+# (chromedriver, Chromium's DevTools — see
+# docs/issues/2026-06-03-http-close-path-drains-until-eof.md) otherwise
+# stalls this read until the deadline and we return TIMEOUT despite having
+# the whole response buffered. We close the conn right after regardless.
+# EOF-delimited (HTTP/1.0, no CL/chunked) still works.
+fn _sandhi_http_exchange_a(a, conn, req, body, body_len, max_bytes,
+  read_ms, write_ms, deadline_ms): i64 {
+    var x[48];
+    var nread = _sandhi_http_exchange_io_a(a, conn, req, body, body_len, max_bytes,
+      read_ms, write_ms, deadline_ms, &x);
+    sandhi_conn_close(conn);
+    if (nread < 0) { return _sandhi_http_exchange_err_a(a, nread, &x, max_bytes); }
+    sandhi_prof_record_recv(load64(&x + _SANDHI_XCHG_OFF_CAP), nread);
+    return sandhi_http_response_parse_a(a, load64(&x + _SANDHI_XCHG_OFF_BUF), nread);
 }
 
 fn _sandhi_http_exchange(conn, req, body, body_len, max_bytes, deadline_ms): i64 {
-    return _sandhi_http_exchange_a(default_alloc(), conn, req, body, body_len, max_bytes, deadline_ms);
+    return _sandhi_http_exchange_a(default_alloc(), conn, req, body, body_len, max_bytes,
+      0, 0, deadline_ms);
 }
 
 # Keep-alive variant — does framed recv (Content-Length or chunked
@@ -635,82 +795,37 @@ fn _sandhi_http_exchange(conn, req, body, body_len, max_bytes, deadline_ms): i64
 # response. On success (2xx/3xx, no server-Connection-close) the conn
 # is returned to the pool; otherwise it's closed. Bite 1 of 0.8.0.
 # 1.2.0: `_a` threads `a` through the recv buffer + response parse +
-# error-path resp construction. Pool put-back uses the pool's own
-# allocator (`_sandhi_pool_alloc`) — pool entries outlive any per-
-# request arena, so the put-back path is intentionally arena-skipping.
+# error-path resp construction. Pool put-back keeps the conn, which owns
+# its memory (1.14.0), so a per-request arena does not reach it.
+#
+# 1.14.0 — `reused` says the conn came from the pool. When it fails before
+# any response byte arrives (it was sent on a conn the peer had closed) and
+# `retry_ok` (the method is idempotent) or nothing was written, the conn is
+# closed and 0 comes back: the caller sends the request again on a fresh one.
 fn _sandhi_http_exchange_keepalive_a(a, conn, req, body, body_len, max_bytes,
-  deadline_ms, pool, host, port, use_tls): i64 {
-    if (deadline_ms > 0 && clock_now_ms() >= deadline_ms) {
+  read_ms, write_ms, deadline_ms, pool, host, port, use_tls, reused, retry_ok): i64 {
+    var x[48];
+    var nread = _sandhi_http_exchange_io_a(a, conn, req, body, body_len, max_bytes,
+      read_ms, write_ms, deadline_ms, &x);
+    if (nread < 0 || load64(&x + _SANDHI_XCHG_OFF_GOT) == 0) {
+        # The cap or a truncation leaves the socket mid-response, not at a
+        # message boundary, so the conn is closed rather than returned.
         sandhi_conn_close(conn);
-        return _sandhi_resp_err_a(a, SANDHI_ERR_TIMEOUT);
-    }
-    var req_data = str_data(req);
-    var req_len = strlen(req_data);
-    # 1.3.2 — same 0-RTT skip-resend gate as the non-keepalive exchange.
-    # See `_sandhi_http_exchange_a` for the status-value rationale.
-    var ed_status = sandhi_conn_0rtt_status(conn);
-    var skip_req_send = 0;
-    if (ed_status == TLS_EARLY_DATA_ACCEPTED) { skip_req_send = 1; }
-    if (skip_req_send == 0) {
-        var sw = sandhi_conn_send_all(conn, req_data, req_len);
-        if (sw == 0 - _SANDHI_EAGAIN) {
-            sandhi_conn_close(conn);
-            return _sandhi_resp_err_a(a, SANDHI_ERR_TIMEOUT);
+        if (reused == 1 && load64(&x + _SANDHI_XCHG_OFF_GOT) == 0
+          && (nread == 0 - 1 || nread == 0)
+          && (retry_ok == 1 || load64(&x + _SANDHI_XCHG_OFF_SENT) == 0)) {
+            return 0;
         }
-        if (sw < 0) {
-            sandhi_conn_close(conn);
-            return _sandhi_resp_err_a(a, SANDHI_ERR_CONNECT);
-        }
+        if (nread < 0) { return _sandhi_http_exchange_err_a(a, nread, &x, max_bytes); }
+        return sandhi_http_response_parse_a(a, load64(&x + _SANDHI_XCHG_OFF_BUF), nread);
     }
-    if (body_len > 0 && body != 0) {
-        var sb = sandhi_conn_send_all(conn, body, body_len);
-        if (sb == 0 - _SANDHI_EAGAIN) {
-            sandhi_conn_close(conn);
-            return _sandhi_resp_err_a(a, SANDHI_ERR_TIMEOUT);
-        }
-        if (sb < 0) {
-            sandhi_conn_close(conn);
-            return _sandhi_resp_err_a(a, SANDHI_ERR_CONNECT);
-        }
-    }
-    var cap = max_bytes;
-    if (cap <= 0) { cap = _SANDHI_HTTP_RESP_BUF_SIZE; }
-    var rbuf = alloc_via(a, cap + 1);
-    # 1.2.6 OOM guard: request + body have already been sent by
-    # this point, so the conn is mid-exchange. Close (don't pool-
-    # put) so the next request gets a fresh handshake; the peer
-    # sees an abrupt close mid-response, which is the same shape
-    # as a network drop and well within the keep-alive contract.
-    if (rbuf == 0) {
-        sandhi_conn_close(conn);
-        return _sandhi_resp_err_a(a, SANDHI_ERR_INTERNAL);
-    }
-    var mc[8];
-    var nread = _sandhi_http_recv_framed(conn, rbuf, cap, deadline_ms, _sandhi_req_is_head(req_data), &mc);
-    if (nread == 0 - _SANDHI_EAGAIN) {
-        sandhi_conn_close(conn);
-        return _sandhi_resp_err_a(a, SANDHI_ERR_TIMEOUT);
-    }
-    # 1.9.3 — cap exceeded (see the non-keepalive path above). The conn is
-    # closed rather than returned to the pool: the response is only partly
-    # drained, so the socket is no longer at a message boundary.
-    if (nread == 0 - _SANDHI_RECV_CAP_EXCEEDED) {
-        sandhi_conn_close(conn);
-        return _sandhi_resp_err_a(a, SANDHI_ERR_PROTOCOL);
-    }
-    if (nread == 0 - _SANDHI_RECV_TRUNCATED) {
-        sandhi_conn_close(conn);
-        return _sandhi_resp_err_a(a, SANDHI_ERR_PROTOCOL);
-    }
-    if (nread < 0) {
-        sandhi_conn_close(conn);
-        return _sandhi_resp_err_a(a, SANDHI_ERR_CONNECT);
-    }
-    sandhi_prof_record_recv(cap, nread);
-    var server_sent_close = load64(&mc);
-    var resp = sandhi_http_response_parse_a(a, rbuf, nread);
+    sandhi_prof_record_recv(load64(&x + _SANDHI_XCHG_OFF_CAP), nread);
+    var server_sent_close = load64(&x + _SANDHI_XCHG_OFF_CLOSE);
+    var resp = sandhi_http_response_parse_a(a, load64(&x + _SANDHI_XCHG_OFF_BUF), nread);
     var status = sandhi_http_status(resp);
     var ek = sandhi_http_err_kind(resp);
+    # A conn goes back only after a 2xx or 3xx: any other status closes it,
+    # whatever the response says about the connection.
     var put_back = 0;
     if (ek == SANDHI_OK && server_sent_close == 0
       && status >= 200 && status < 400) {
@@ -727,7 +842,7 @@ fn _sandhi_http_exchange_keepalive_a(a, conn, req, body, body_len, max_bytes,
 fn _sandhi_http_exchange_keepalive(conn, req, body, body_len, max_bytes,
   deadline_ms, pool, host, port, use_tls): i64 {
     return _sandhi_http_exchange_keepalive_a(default_alloc(), conn, req, body, body_len,
-      max_bytes, deadline_ms, pool, host, port, use_tls);
+      max_bytes, 0, 0, deadline_ms, pool, host, port, use_tls, 0, 0);
 }
 
 # ================================================================
@@ -840,6 +955,14 @@ fn sandhi_http_options_total_ms(opts, ms): i64 {
     return 0;
 }
 
+# Attach a connection pool (`sandhi_http_pool_new`), or 0 for none. With one,
+# a request asks the pool for an idle conn to its route before resolving the
+# host, and after the response puts the conn back only when the status is 2xx
+# or 3xx and the server did not say `Connection: close`; any other response
+# closes it. A reused conn that fails before any of the response arrives is
+# closed and the request sent once more on a fresh conn, when its method is
+# idempotent (GET, HEAD, OPTIONS, TRACE, PUT, DELETE) or none of it was
+# written. A request with a TLS policy never uses the pool. 1.14.0
 fn sandhi_http_options_pool(opts, pool): i64 {
     store64(opts + SANDHI_HTTP_OPT_OFF_POOL, pool);
     return 0;

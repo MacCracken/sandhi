@@ -6,11 +6,12 @@
 > [`proposals/`](proposals/README.md); bugs + consumer-coordination in
 > [`issues/`](issues/README.md). When an item ships it moves out of this file
 > (into the CHANGELOG), so everything here is still to-do. Last swept clean of
-> completed work on **2026-10-22** at 1.13.6, which shipped every remaining 1.13.x item
-> at once (the maintainer's call), so that line's section is gone. Four items found
-> during it join the end of 1.14.x. The 1.11.x and 1.12.x lines are complete too (the
-> 1.12.x traits item was re-scoped to the transport seam: CHANGELOG [1.12.3]). History
-> is in the CHANGELOG.
+> completed work on **2026-12-07** at 1.14.0, which opened the 1.14.x line with the pin
+> to cyrius 6.7.18 and the eight consumer-filed defects of 2026-11-02 – 11-17 (the
+> maintainer's call), so the line's first proposal item moves to 1.14.1. 1.13.6 shipped
+> every remaining 1.13.x item at once; four items found during it are at the end of
+> 1.14.x. The 1.11.x and 1.12.x lines are complete too (the 1.12.x traits item was
+> re-scoped to the transport seam: CHANGELOG [1.12.3]). History is in the CHANGELOG.
 
 ## Context (post-fold)
 
@@ -19,15 +20,15 @@ sandhi folded into Cyrius stdlib at **v5.7.0 / sandhi 1.0.0**
 **post-fold maintenance**: patches land here first, `dist/sandhi.cyr` is
 regenerated, and a small cyrius-side slot refreshes `lib/sandhi.cyr`. The public
 surface is no longer frozen (ADR 0005's freeze applied only 0.9.2 → 1.0.0). Pin
-is currently **cyrius 6.7.16** (since 1.13.4; the full trail is in `state.md`).
+is currently **cyrius 6.7.18** (since 1.14.0; the full trail is in `state.md`).
 
 **How the lines work.**
 - Each line is a minor release (1.11.0, 1.12.0, …) followed by its patches; items
   within a line ship in the order listed, one item per patch (single focus per
   patch). The lines run in order; a line opens when the previous one has shipped.
 - **Maintenance lands on the open line.** Pin bumps and consumer-filed fixes ship
-  as patches on whichever line is open (1.14.x next; 1.13.x closed at 1.13.6) and do
-  not wait for a line of their own.
+  as patches on whichever line is open (1.14.x, opened at 1.14.0; 1.13.x closed at
+  1.13.6) and do not wait for a line of their own.
 - A consumer-filed defect or real-workload friction (sit, bote, …) takes the next
   patch on whatever line is open; it does not wait for its "own" line.
 - Every new public verb still ships permanently into stdlib's `lib/sandhi.cyr`, so
@@ -38,7 +39,7 @@ is currently **cyrius 6.7.16** (since 1.13.4; the full trail is in `state.md`).
 
 ## 1.14.x — Proposals: RPC and TLS surface
 
-- **1.14.0 — JSON-RPC 2.0 batch** (`src/rpc/dispatch.cyr` + `src/rpc/mcp.cyr`):
+- **1.14.1 — JSON-RPC 2.0 batch** (`src/rpc/dispatch.cyr` + `src/rpc/mcp.cyr`):
   send an array of requests in one POST, demultiplex the responses by `id`. MCP
   tool discovery (many small calls) is the motivating use. Settle partial failure,
   notification-vs-request mixing and ordering in the proposal before coding.
@@ -200,7 +201,12 @@ move a sandhi pin.
   toolchain lib-packaging / DCE-`.bss`-reclaim concern, not sandhi's: sandhi is one
   composed library, and splitting it into server-only/client-only sub-libs would be
   sandhi inventing packaging the toolchain owns. Closed won't-fix here so it doesn't
-  drift back in as a sandhi slot.
+  drift back in as a sandhi slot. pramana met the same thing as cyrius's 128 KiB
+  static-data advisory
+  ([`issues/2026-11-17-static-data-fills-the-compilers-advisory.md`](issues/2026-11-17-static-data-fills-the-compilers-advisory.md),
+  routed upstream at 1.14.0): on 6.7.18 an empty program with sandhi's stdlib leaves
+  has 123,872 B of `.bss`, `lib/tls.cyr` 114,176 B of it (sigil 108,416 B), and a
+  sandhi call adds 3,120 B.
 - **SIMD / hot-path micro-optimization** — Cyrius has no SIMD intrinsics, and
   byte-at-a-time is adequate at the SSE / HTTP / HPACK rates observed so far. A
   cyrius feature first, if ever.

@@ -9,6 +9,7 @@ hashmap
 string
 vec
 chrono
+freelist
 syscalls
 result
 sigil

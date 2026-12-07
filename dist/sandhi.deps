@@ -13,12 +13,12 @@ str
 sync
 atomic
 hashmap
+freelist
 syscalls
 result
 sigil
 io
 fnptr
-freelist
 fmt
 thread_local
 async

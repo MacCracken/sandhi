@@ -5,14 +5,12 @@
 # in a TLS session via stdlib tls.cyr. Send / recv / close dispatch
 # through `SandhiClientTransport`, chosen from the kind (1.12.4).
 #
-# Struct layout (24 bytes):
-#   +0   kind     (int: SANDHI_CONN_PLAIN | SANDHI_CONN_TLS)
-#   +8   fd       (int: raw socket fd)
-#   +16  tls_ctx  (ptr: tls_connect ctx if kind == TLS, else 0)
+# Struct layout: SandhiConnOff below (SANDHI_CONN_STRUCT_SIZE bytes).
 #
 # Ownership: sandhi_conn_open allocates the struct; sandhi_conn_close
-# frees the TLS context and closes the fd. Caller does not free the
-# struct itself — v1 is alloc-once, no explicit free (Cyrius mem model).
+# closes the TLS context and the fd and, since 1.14.0, gives back the
+# memory the conn owns ("Connection memory" below). The caller does not
+# free the struct itself.
 
 enum SandhiConnKind {
     SANDHI_CONN_PLAIN = 0;
@@ -34,9 +32,135 @@ enum SandhiConnOff {
     # whether to skip the send step (ACCEPTED) or resend over the
     # normal stream (REJECTED / NOT_SENT).
     SANDHI_CONN_OFF_0RTT_STATUS = 32;
+    SANDHI_CONN_OFF_OWNER       = 40;
+    SANDHI_CONN_OFF_OWNER_CHECK = 48;
+    SANDHI_CONN_OFF_LAST_USED   = 56;
 }
 
-var SANDHI_CONN_STRUCT_SIZE = 40;
+var SANDHI_CONN_STRUCT_SIZE = 64;
+
+# ---------------------------------------------------------------
+# Connection memory (1.14.0)
+#
+# A connection the client opens owns its memory and gives it back when
+# it is closed, whatever allocator the request was given:
+#   - a TLS connection lives in a connection arena of sandhi's own (the
+#     ctx, the handshake, the record buffers, a hook's trust store, the
+#     ALPN copy and the conn struct), reset and put back on a free list by
+#     sandhi_conn_close, so the process holds as many as it ever had open
+#     at once;
+#   - a plaintext connection's struct is a lib/freelist.cyr block, freed by
+#     sandhi_conn_close.
+# Through 1.13.7 both came from the request's allocator, and the TLS part
+# from the global heap whatever that allocator was: about 175 KB kept for
+# every https:// request (bote, hoosh), and a pooled connection opened by
+# an `_a` request freed with that request's arena (agnosai).
+#
+# OWNER is the arena record or _SANDHI_CONN_OWN_FL, and OWNER_CHECK is
+# OWNER ^ _SANDHI_CONN_OWN_MAGIC, so a record built by hand, whose bytes
+# there are zero or stale, is never taken for an owned one. LAST_USED is
+# the pool's put time. The arenas are growable: lib/tls.cyr's native client
+# needs a real arena_allocator (sigil's X.509 parse takes the raw arena
+# behind it), which a caller's allocator need not be.
+# ---------------------------------------------------------------
+
+const _SANDHI_CONN_OWN_FL    = 1;
+const _SANDHI_CONN_OWN_MAGIC = 0x5A4E44484943434F;
+
+# First chunk of a connection arena; a native TLS 1.3 connection to a
+# one-certificate server takes about 175 KB, so three.
+var SANDHI_CONN_ARENA_CHUNK = 65536;
+
+# Connection-arena records: { allocator @0, next free @8, in use @16 }.
+var _sandhi_conn_arena_free = 0;
+var _sandhi_conn_arena_mtx  = 0;
+var _sandhi_conn_arena_made = 0;
+
+# The free list's mutex, made on first use, or 0 on OOM.
+fn _sandhi_conn_arena_mutex(): i64 {
+    var m = _sandhi_conn_arena_mtx;
+    if (m != 0) { return m; }
+    m = mutex_new();
+    if (m == 0) { return 0; }
+    if (atomic_cas(&_sandhi_conn_arena_mtx, 0, m) == 1) { return m; }
+    return _sandhi_conn_arena_mtx;
+}
+
+# A connection arena off the free list, or a new one; 0 on OOM.
+fn _sandhi_conn_arena_take(): i64 {
+    var m = _sandhi_conn_arena_mutex();
+    if (m == 0) { return 0; }
+    mutex_lock(m);
+    var rec = _sandhi_conn_arena_free;
+    if (rec != 0) { _sandhi_conn_arena_free = load64(rec + 8); }
+    mutex_unlock(m);
+    if (rec == 0) {
+        rec = alloc(24);
+        if (rec == 0) { return 0; }
+        var al = arena_allocator_growable(SANDHI_CONN_ARENA_CHUNK);
+        if (al == 0) { return 0; }
+        store64(rec, al);
+        atomic_fetch_add(&_sandhi_conn_arena_made, 1);
+    }
+    store64(rec + 8, 0);
+    store64(rec + 16, 1);
+    return rec;
+}
+
+# Reset a connection arena and put it back on the free list. A record not
+# in use (a second release) is left alone.
+fn _sandhi_conn_arena_put(rec): i64 {
+    if (rec == 0) { return 0; }
+    if (load64(rec + 16) != 1) { return 0; }
+    store64(rec + 16, 0);
+    reset_via(load64(rec));
+    var m = _sandhi_conn_arena_mutex();
+    if (m == 0) { return 0; }
+    mutex_lock(m);
+    store64(rec + 8, _sandhi_conn_arena_free);
+    _sandhi_conn_arena_free = rec;
+    mutex_unlock(m);
+    return 0;
+}
+
+# How many connection arenas the process has made: the most TLS connections
+# it has had open at once.
+fn sandhi_conn_arena_count(): i64 {
+    return atomic_load(&_sandhi_conn_arena_made);
+}
+
+# Fill a conn record. `owner` is 0, _SANDHI_CONN_OWN_FL or an arena record.
+fn _sandhi_conn_init(conn, kind, fd, tls_ctx, alpn, ed_status, owner): i64 {
+    store64(conn + SANDHI_CONN_OFF_KIND, kind);
+    store64(conn + SANDHI_CONN_OFF_FD, fd);
+    store64(conn + SANDHI_CONN_OFF_TLS_CTX, tls_ctx);
+    store64(conn + SANDHI_CONN_OFF_ALPN_DATA, alpn);
+    store64(conn + SANDHI_CONN_OFF_0RTT_STATUS, ed_status);
+    store64(conn + SANDHI_CONN_OFF_OWNER, owner);
+    store64(conn + SANDHI_CONN_OFF_OWNER_CHECK, owner ^ _SANDHI_CONN_OWN_MAGIC);
+    store64(conn + SANDHI_CONN_OFF_LAST_USED, 0);
+    return conn;
+}
+
+# The conn's owner, or 0 when it owns nothing (built by hand, or by a caller).
+fn _sandhi_conn_owner(conn): i64 {
+    var o = load64(conn + SANDHI_CONN_OFF_OWNER);
+    if (o == 0) { return 0; }
+    if (load64(conn + SANDHI_CONN_OFF_OWNER_CHECK) != (o ^ _SANDHI_CONN_OWN_MAGIC)) { return 0; }
+    return o;
+}
+
+# Give back what a closed conn owned. The record forgets its owner first, so
+# a second close finds nothing to give back.
+fn _sandhi_conn_release(conn, owner): i64 {
+    store64(conn + SANDHI_CONN_OFF_OWNER, 0);
+    store64(conn + SANDHI_CONN_OFF_OWNER_CHECK, 0);
+    if (owner == _SANDHI_CONN_OWN_FL) {
+        fl_free(conn);
+        return 0;
+    }
+    return _sandhi_conn_arena_put(owner);
+}
 
 # ---------------------------------------------------------------
 # ALPN runtime — wires the v5.6.40 stdlib hook
@@ -285,9 +409,10 @@ const _SANDHI_EAGAIN = 35;
 const _SANDHI_EAGAIN = 11;
 #endif
 
-# `_sandhi_http_recv_framed` failure sentinels (negated on return).
+# `_sandhi_http_recv_framed_a` failure sentinels (negated on return).
 const _SANDHI_RECV_CAP_EXCEEDED = 12;
 const _SANDHI_RECV_TRUNCATED    = 13;
+const _SANDHI_RECV_OOM          = 14;
 
 # 1.6.2: the raw fcntl/poll/getsockopt socket constants
 # (`_SANDHI_O_NONBLOCK` / `_SANDHI_EINPROGRESS` / `_SANDHI_SO_ERROR` /
@@ -605,12 +730,13 @@ fn sandhi_conn_open_timed(addr, port, use_tls, sni_host, read_ms, write_ms): i64
 # Post-connect plumbing: SO_RCVTIMEO/SO_SNDTIMEO, TLS handshake with
 # the policy/ALPN hook, ALPN slot population, conn struct alloc.
 # Shared between the v4 and v6 open paths.
-# Finalize a connected fd into a sandhi_conn struct allocated from `a`.
-# The conn struct's lifetime matches `a` — long-lived pool conns want
-# default_alloc; per-request one-shots can use an arena. The hook ctx
-# (16 bytes for the ALPN hook) and the ALPN-selected cstr also live
-# in `a`. The wire literals themselves are process-wide singletons
-# (see _sandhi_alpn_wire_get).
+# Finalize a connected fd into a sandhi_conn struct. The conn owns its
+# memory (1.14.0, see "Connection memory" above): a TLS conn, with its hook
+# ctx, its ALPN copy and everything the handshake allocates, lives in a
+# connection arena; a plaintext one is a freelist block. sandhi_conn_close
+# gives either back, so `a` is not used for the conn any more, and a pooled
+# conn outlives the request that opened it. The wire literals themselves are
+# process-wide singletons (see _sandhi_alpn_wire_get).
 #
 # 1.6.9: `ctx` is the per-call request context (or 0 for the legacy
 # module-global path) — the cred-digest for the session-cache key and
@@ -621,121 +747,136 @@ fn _sandhi_conn_finalize_with_early_data_a(a, fd, use_tls, sni_host,
     if (read_ms > 0)  { _sandhi_conn_set_timeout_ms_a(a, fd, read_ms,  _SANDHI_SO_RCVTIMEO); }
     if (write_ms > 0) { _sandhi_conn_set_timeout_ms_a(a, fd, write_ms, _SANDHI_SO_SNDTIMEO); }
 
+    if (use_tls != 1) {
+        var pc = fl_alloc(SANDHI_CONN_STRUCT_SIZE);
+        if (pc == 0) {
+            sock_close(fd);
+            _sandhi_reqctx_set_err(ctx, SANDHI_CONN_OPEN_TLS);
+            return 0;
+        }
+        return _sandhi_conn_init(pc, SANDHI_CONN_PLAIN, fd, 0, 0, 0, _SANDHI_CONN_OWN_FL);
+    }
+    return _sandhi_conn_finalize_tls(fd, sni_host, early_data, early_data_len, ctx);
+}
+
+# The TLS half of the finalize, in a connection arena of its own.
+fn _sandhi_conn_finalize_tls(fd, sni_host, early_data, early_data_len, ctx): i64 {
     var tls_ctx = 0;
-    var kind = SANDHI_CONN_PLAIN;
     var alpn_data = 0;
     var early_data_status = 0;  # TLS_EARLY_DATA_NOT_SENT
-    if (use_tls == 1) {
-        if (tls_available() == 0) {
-            sock_close(fd);
-            _sandhi_reqctx_set_err(ctx, SANDHI_CONN_OPEN_TLS);
-            return 0;
-        }
-        var hook_fp = 0;
-        var hook_ctx = 0;
-        # 1.10.7 — a policy-armed open never touches the session cache. The
-        # key is (host, hook fn, cred digest) and every policy shares one hook
-        # fn, so a session made under one policy was offered to the next: on
-        # the libssl backend with the cache enabled, a TLS 1.2 resumption then
-        # skipped the second policy's trust store and sent the first one's
-        # client identity. (Native never resumes.) Policied connections are
-        # already kept out of the pool and away from 0-RTT for the same reason.
-        var cacheable = 1;
-        if (_sandhi_reqctx_hook_fp(ctx) != 0) {
-            hook_fp  = _sandhi_reqctx_hook_fp(ctx);
-            hook_ctx = _sandhi_reqctx_hook_ctx(ctx);
-            cacheable = 0;
-        } else {
-            var wire = _sandhi_alpn_wire_get();
-            if (wire != 0) { hook_ctx = alloc_via(a, 16); }
-            if (hook_ctx == 0) {
-                sock_close(fd);
-                _sandhi_reqctx_set_err(ctx, SANDHI_CONN_OPEN_TLS);
-                return 0;
-            }
-            if (_sandhi_reqctx_alpn_h2(ctx) == 1) {
-                store64(hook_ctx,     wire + _sandhi_alpn_h2h11_wire_off);
-                store64(hook_ctx + 8, _sandhi_alpn_h2h11_wire_len);
-            } else {
-                store64(hook_ctx,     wire);
-                store64(hook_ctx + 8, _sandhi_alpn_h11_wire_len);
-            }
-            hook_fp = &_sandhi_alpn_hook;
-        }
-        # 1.3.1 staged-connect with session-resumption hook.
-        # When `sandhi_session_cache_enable(1)` is set AND the
-        # cache has a session for (sni_host, hook_fp), we install
-        # it pre-`SSL_connect` via `tls_set_session` to attempt
-        # resumption (under the cache's lock since 1.13.5, so no
-        # other thread frees it first). Post-handshake we capture a
-        # fresh session via `tls_get_session` for the next request.
-        # When the cache is disabled, lookup returns 0 and store
-        # is a no-op — the path collapses to one-shot connect
-        # with one extra global-load per call.
-        tls_ctx = tls_connect_alloc(fd, sni_host, hook_fp, hook_ctx);
-        if (tls_ctx == 0) {
-            sock_close(fd);
-            _sandhi_reqctx_set_err(ctx, SANDHI_CONN_OPEN_TLS);
-            return 0;
-        }
-        var cached_sess = 0;
-        if (cacheable == 1) {
-            cached_sess = _sandhi_session_cache_install(tls_ctx, sni_host, hook_fp, _sandhi_reqctx_cred(ctx));
-        }
-        # 1.3.2 — 0-RTT write between session-set and handshake-
-        # complete. Caller already gated `early_data` non-zero
-        # on capability + method-safety + session-presence; here
-        # we only need the per-session-size check
-        # (`tls_session_get_max_early_data` against actual req
-        # length). Skip 0-RTT silently if the session doesn't
-        # advertise enough budget. tls_write_early_data return
-        # value is informational — definitive accepted/rejected
-        # signal comes post-handshake from
-        # `tls_get_early_data_status`.
-        if (early_data != 0 && early_data_len > 0 && cached_sess != 0) {
-            var max_early = tls_session_get_max_early_data(cached_sess);
-            if (max_early >= early_data_len) {
-                tls_write_early_data(tls_ctx, early_data, early_data_len);
-            }
-        }
-        if (tls_connect_complete(tls_ctx) != 1) {
-            tls_close(tls_ctx);
-            sock_close(fd);
-            _sandhi_reqctx_set_err(ctx, SANDHI_CONN_OPEN_TLS);
-            return 0;
-        }
-        # Post-handshake early-data status — drives the
-        # exchange path's send-or-skip decision.
-        early_data_status = tls_get_early_data_status(tls_ctx);
-        # Capture session for next time — ONLY when the cache is enabled.
-        # tls_get_session bumps the SSL_SESSION refcount and hands us an
-        # owned ref; the cache takes ownership via _store. When the cache
-        # is OFF (the default), _store is a no-op that never frees, so an
-        # unconditional capture here leaks one SSL_SESSION per connection
-        # on the libssl backend. Gate the whole capture on enabled. [1.4.5]
-        if (cacheable == 1 && sandhi_session_cache_enabled() == 1) {
-            var fresh_sess = tls_get_session(tls_ctx);
-            if (fresh_sess != 0) {
-                sandhi_session_cache_store(sni_host, hook_fp, _sandhi_reqctx_cred(ctx), fresh_sess);
-            }
-        }
-        alpn_data = _sandhi_alpn_read_selected_a(a, tls_ctx);
-        kind = SANDHI_CONN_TLS;
-    }
-
-    var conn = alloc_via(a, SANDHI_CONN_STRUCT_SIZE);
-    if (conn == 0) {
-        if (tls_ctx != 0) { tls_close(tls_ctx); }
+    if (tls_available() == 0) {
         sock_close(fd);
         _sandhi_reqctx_set_err(ctx, SANDHI_CONN_OPEN_TLS);
         return 0;
     }
-    store64(conn + SANDHI_CONN_OFF_KIND, kind);
-    store64(conn + SANDHI_CONN_OFF_FD, fd);
-    store64(conn + SANDHI_CONN_OFF_TLS_CTX, tls_ctx);
-    store64(conn + SANDHI_CONN_OFF_ALPN_DATA, alpn_data);
-    store64(conn + SANDHI_CONN_OFF_0RTT_STATUS, early_data_status);
-    return conn;
+    var rec = _sandhi_conn_arena_take();
+    if (rec == 0) {
+        sock_close(fd);
+        _sandhi_reqctx_set_err(ctx, SANDHI_CONN_OPEN_TLS);
+        return 0;
+    }
+    var ca = load64(rec);
+    var hook_fp = 0;
+    var hook_ctx = 0;
+    # 1.10.7 — a policy-armed open never touches the session cache. The
+    # key is (host, hook fn, cred digest) and every policy shares one hook
+    # fn, so a session made under one policy was offered to the next: on
+    # the libssl backend with the cache enabled, a TLS 1.2 resumption then
+    # skipped the second policy's trust store and sent the first one's
+    # client identity. (Native never resumes.) Policied connections are
+    # already kept out of the pool and away from 0-RTT for the same reason.
+    var cacheable = 1;
+    if (_sandhi_reqctx_hook_fp(ctx) != 0) {
+        hook_fp  = _sandhi_reqctx_hook_fp(ctx);
+        hook_ctx = _sandhi_reqctx_hook_ctx(ctx);
+        cacheable = 0;
+    } else {
+        var wire = _sandhi_alpn_wire_get();
+        if (wire != 0) { hook_ctx = alloc_via(ca, 16); }
+        if (hook_ctx == 0) {
+            return _sandhi_conn_finalize_fail(fd, 0, rec, ctx);
+        }
+        if (_sandhi_reqctx_alpn_h2(ctx) == 1) {
+            store64(hook_ctx,     wire + _sandhi_alpn_h2h11_wire_off);
+            store64(hook_ctx + 8, _sandhi_alpn_h2h11_wire_len);
+        } else {
+            store64(hook_ctx,     wire);
+            store64(hook_ctx + 8, _sandhi_alpn_h11_wire_len);
+        }
+        hook_fp = &_sandhi_alpn_hook;
+    }
+    # 1.3.1 staged-connect with session-resumption hook.
+    # When `sandhi_session_cache_enable(1)` is set AND the
+    # cache has a session for (sni_host, hook_fp), we install
+    # it pre-`SSL_connect` via `tls_set_session` to attempt
+    # resumption (under the cache's lock since 1.13.5, so no
+    # other thread frees it first). Post-handshake we capture a
+    # fresh session via `tls_get_session` for the next request.
+    # When the cache is disabled, lookup returns 0 and store
+    # is a no-op — the path collapses to one-shot connect
+    # with one extra global-load per call.
+    # 1.14.0 — the connect draws from the conn's arena (`tls_connect_alloc_in`);
+    # it was `tls_connect_alloc`, the global heap. A cached session never points
+    # into that arena: the native backend gives no session (`tls_get_session`
+    # answers 0, and it never resumes), and libssl's live in libssl's own memory.
+    tls_ctx = tls_connect_alloc_in(ca, fd, sni_host, hook_fp, hook_ctx);
+    if (tls_ctx == 0) {
+        return _sandhi_conn_finalize_fail(fd, 0, rec, ctx);
+    }
+    var cached_sess = 0;
+    if (cacheable == 1) {
+        cached_sess = _sandhi_session_cache_install(tls_ctx, sni_host, hook_fp, _sandhi_reqctx_cred(ctx));
+    }
+    # 1.3.2 — 0-RTT write between session-set and handshake-
+    # complete. Caller already gated `early_data` non-zero
+    # on capability + method-safety + session-presence; here
+    # we only need the per-session-size check
+    # (`tls_session_get_max_early_data` against actual req
+    # length). Skip 0-RTT silently if the session doesn't
+    # advertise enough budget. tls_write_early_data return
+    # value is informational — definitive accepted/rejected
+    # signal comes post-handshake from
+    # `tls_get_early_data_status`.
+    if (early_data != 0 && early_data_len > 0 && cached_sess != 0) {
+        var max_early = tls_session_get_max_early_data(cached_sess);
+        if (max_early >= early_data_len) {
+            tls_write_early_data(tls_ctx, early_data, early_data_len);
+        }
+    }
+    if (tls_connect_complete(tls_ctx) != 1) {
+        return _sandhi_conn_finalize_fail(fd, tls_ctx, rec, ctx);
+    }
+    # Post-handshake early-data status — drives the
+    # exchange path's send-or-skip decision.
+    early_data_status = tls_get_early_data_status(tls_ctx);
+    # Capture session for next time — ONLY when the cache is enabled.
+    # tls_get_session bumps the SSL_SESSION refcount and hands us an
+    # owned ref; the cache takes ownership via _store. When the cache
+    # is OFF (the default), _store is a no-op that never frees, so an
+    # unconditional capture here leaks one SSL_SESSION per connection
+    # on the libssl backend. Gate the whole capture on enabled. [1.4.5]
+    if (cacheable == 1 && sandhi_session_cache_enabled() == 1) {
+        var fresh_sess = tls_get_session(tls_ctx);
+        if (fresh_sess != 0) {
+            sandhi_session_cache_store(sni_host, hook_fp, _sandhi_reqctx_cred(ctx), fresh_sess);
+        }
+    }
+    alpn_data = _sandhi_alpn_read_selected_a(ca, tls_ctx);
+    var conn = alloc_via(ca, SANDHI_CONN_STRUCT_SIZE);
+    if (conn == 0) {
+        return _sandhi_conn_finalize_fail(fd, tls_ctx, rec, ctx);
+    }
+    return _sandhi_conn_init(conn, SANDHI_CONN_TLS, fd, tls_ctx, alpn_data, early_data_status, rec);
+}
+
+# A failed TLS finalize: close what was opened, give the arena back, record
+# the TLS open error. Returns 0, the finalize's failure value.
+fn _sandhi_conn_finalize_fail(fd, tls_ctx, rec, ctx): i64 {
+    if (tls_ctx != 0) { tls_close(tls_ctx); }
+    sock_close(fd);
+    _sandhi_conn_arena_put(rec);
+    _sandhi_reqctx_set_err(ctx, SANDHI_CONN_OPEN_TLS);
+    return 0;
 }
 
 # Back-compat wrapper — pre-1.3.2 callers don't pass early-data; ctx=0
@@ -747,6 +888,35 @@ fn _sandhi_conn_finalize_a(a, fd, use_tls, sni_host, read_ms, write_ms): i64 {
 
 fn _sandhi_conn_finalize(fd, use_tls, sni_host, read_ms, write_ms): i64 {
     return _sandhi_conn_finalize_a(default_alloc(), fd, use_tls, sni_host, read_ms, write_ms);
+}
+
+# Connect `fd` to `addr` (IPv4) or, when `addr16` is non-zero, to the 16-byte
+# IPv6 address there, waiting at most `connect_ms` (<= 0: until the kernel
+# gives up, as a blocking connect does). 0 when connected; otherwise the fd is
+# closed, the open error recorded in `ctx`, and -1 returned.
+#
+# 1.14.0 — both families go through the stdlib's stack-built sockaddr
+# (`net_connect_nb` / `net_connect_nb6`), a negative timeout being poll's
+# "no limit". The blocking v4 connect was `sock_connect` and the v6 one
+# `sockaddr_in6`, each of which allocates its address on the global heap: 16 or
+# 28 B kept for every connection opened without `connect_ms` (agnostic, agnosai).
+fn _sandhi_conn_connect_any(fd, addr, addr16, port, connect_ms, ctx): i64 {
+    var tmo = connect_ms;
+    if (tmo <= 0) { tmo = 0 - 1; }
+    var nbr = 0;
+    if (addr16 != 0) {
+        nbr = net_connect_nb6(fd, addr16, port, tmo);
+    } else {
+        nbr = net_connect_nb(fd, addr, port, tmo);
+    }
+    if (nbr == _SANDHI_CONN_NB_OK) { return 0; }
+    sock_close(fd);
+    if (nbr == _SANDHI_CONN_NB_TIMEOUT) {
+        _sandhi_reqctx_set_err(ctx, SANDHI_CONN_OPEN_TIMEOUT);
+    } else {
+        _sandhi_reqctx_set_err(ctx, SANDHI_CONN_OPEN_CONNECT);
+    }
+    return 0 - 1;
 }
 
 # Open an IPv6 connection. Internal-only — sandhi's public surface
@@ -785,30 +955,10 @@ fn _sandhi_conn_open_v6_fully_timed_a(a, addr16, port, use_tls, sni_host, connec
         _sandhi_reqctx_set_err(ctx, SANDHI_CONN_OPEN_CONNECT);
         return 0;
     }
-    # 1.6.2: compose stdlib's Darwin-correct sockaddr_in6 builder + generic
-    # sockaddr nb-connect (cyrius 6.2.10) instead of sandhi's retired hand-rolled
-    # versions, which hardcoded the Linux AF_INET6 (=10, vs Darwin 30), omitted the
-    # BSD sin6_len byte, and ran the fcntl/poll dance against Linux-only flag/opt
-    # values. `net_connect_sa_nb` returns the `_NET_CONN_NB_*` sentinels, which
-    # alias `_SANDHI_CONN_NB_*` one-for-one.
-    var sa = sockaddr_in6(addr16, port);
-    if (sa == 0) {
-        sock_close(fd); _sandhi_reqctx_set_err(ctx, SANDHI_CONN_OPEN_CONNECT); return 0;
-    }
-    if (connect_ms > 0) {
-        var nbr = net_connect_sa_nb(fd, sa, 28, connect_ms);
-        if (nbr == _SANDHI_CONN_NB_TIMEOUT) {
-            sock_close(fd); _sandhi_reqctx_set_err(ctx, SANDHI_CONN_OPEN_TIMEOUT); return 0;
-        }
-        if (nbr != _SANDHI_CONN_NB_OK) {
-            sock_close(fd); _sandhi_reqctx_set_err(ctx, SANDHI_CONN_OPEN_CONNECT); return 0;
-        }
-    } else {
-        var rc = sys_connect(fd, sa, 28);
-        if (rc < 0) {
-            sock_close(fd); _sandhi_reqctx_set_err(ctx, SANDHI_CONN_OPEN_CONNECT); return 0;
-        }
-    }
+    # 1.6.2: the stdlib's Darwin-correct sockaddr_in6 + nb-connect replaced
+    # sandhi's hand-rolled Linux-only versions; 1.14.0 takes them through
+    # `net_connect_nb6`, which builds the address on the stack.
+    if (_sandhi_conn_connect_any(fd, 0, addr16, port, connect_ms, ctx) != 0) { return 0; }
     return _sandhi_conn_finalize_with_early_data_a(a, fd, use_tls, sni_host, read_ms, write_ms, 0, 0, ctx);
     #endif
     #endif
@@ -852,30 +1002,10 @@ fn _sandhi_conn_open_v6_fully_timed_with_early_data_a(a, addr16, port,
         _sandhi_reqctx_set_err(ctx, SANDHI_CONN_OPEN_CONNECT);
         return 0;
     }
-    # 1.6.2: compose stdlib's Darwin-correct sockaddr_in6 builder + generic
-    # sockaddr nb-connect (cyrius 6.2.10) instead of sandhi's retired hand-rolled
-    # versions, which hardcoded the Linux AF_INET6 (=10, vs Darwin 30), omitted the
-    # BSD sin6_len byte, and ran the fcntl/poll dance against Linux-only flag/opt
-    # values. `net_connect_sa_nb` returns the `_NET_CONN_NB_*` sentinels, which
-    # alias `_SANDHI_CONN_NB_*` one-for-one.
-    var sa = sockaddr_in6(addr16, port);
-    if (sa == 0) {
-        sock_close(fd); _sandhi_reqctx_set_err(ctx, SANDHI_CONN_OPEN_CONNECT); return 0;
-    }
-    if (connect_ms > 0) {
-        var nbr = net_connect_sa_nb(fd, sa, 28, connect_ms);
-        if (nbr == _SANDHI_CONN_NB_TIMEOUT) {
-            sock_close(fd); _sandhi_reqctx_set_err(ctx, SANDHI_CONN_OPEN_TIMEOUT); return 0;
-        }
-        if (nbr != _SANDHI_CONN_NB_OK) {
-            sock_close(fd); _sandhi_reqctx_set_err(ctx, SANDHI_CONN_OPEN_CONNECT); return 0;
-        }
-    } else {
-        var rc = sys_connect(fd, sa, 28);
-        if (rc < 0) {
-            sock_close(fd); _sandhi_reqctx_set_err(ctx, SANDHI_CONN_OPEN_CONNECT); return 0;
-        }
-    }
+    # 1.6.2: the stdlib's Darwin-correct sockaddr_in6 + nb-connect replaced
+    # sandhi's hand-rolled Linux-only versions; 1.14.0 takes them through
+    # `net_connect_nb6`, which builds the address on the stack.
+    if (_sandhi_conn_connect_any(fd, 0, addr16, port, connect_ms, ctx) != 0) { return 0; }
     return _sandhi_conn_finalize_with_early_data_a(a, fd, use_tls, sni_host,
       read_ms, write_ms, early_data, early_data_len, ctx);
     #endif
@@ -904,26 +1034,7 @@ fn _sandhi_conn_open_fully_timed_ctx_a(a, addr, port, use_tls, sni_host, connect
         return 0;
     }
 
-    if (connect_ms > 0) {
-        var nbr = _sandhi_conn_connect_nb_a(a, fd, addr, port, connect_ms);
-        if (nbr == _SANDHI_CONN_NB_TIMEOUT) {
-            sock_close(fd);
-            _sandhi_reqctx_set_err(ctx, SANDHI_CONN_OPEN_TIMEOUT);
-            return 0;
-        }
-        if (nbr != _SANDHI_CONN_NB_OK) {
-            sock_close(fd);
-            _sandhi_reqctx_set_err(ctx, SANDHI_CONN_OPEN_CONNECT);
-            return 0;
-        }
-    } else {
-        var cr_tag, cr = sock_connect(fd, addr, port);
-        if (is_err_result(cr_tag) == 1) {
-            sock_close(fd);
-            _sandhi_reqctx_set_err(ctx, SANDHI_CONN_OPEN_CONNECT);
-            return 0;
-        }
-    }
+    if (_sandhi_conn_connect_any(fd, addr, 0, port, connect_ms, ctx) != 0) { return 0; }
 
     return _sandhi_conn_finalize_with_early_data_a(a, fd, use_tls, sni_host, read_ms, write_ms, 0, 0, ctx);
 }
@@ -952,26 +1063,7 @@ fn _sandhi_conn_open_fully_timed_with_early_data_a(a, addr, port, use_tls,
         return 0;
     }
 
-    if (connect_ms > 0) {
-        var nbr = _sandhi_conn_connect_nb_a(a, fd, addr, port, connect_ms);
-        if (nbr == _SANDHI_CONN_NB_TIMEOUT) {
-            sock_close(fd);
-            _sandhi_reqctx_set_err(ctx, SANDHI_CONN_OPEN_TIMEOUT);
-            return 0;
-        }
-        if (nbr != _SANDHI_CONN_NB_OK) {
-            sock_close(fd);
-            _sandhi_reqctx_set_err(ctx, SANDHI_CONN_OPEN_CONNECT);
-            return 0;
-        }
-    } else {
-        var cr_tag, cr = sock_connect(fd, addr, port);
-        if (is_err_result(cr_tag) == 1) {
-            sock_close(fd);
-            _sandhi_reqctx_set_err(ctx, SANDHI_CONN_OPEN_CONNECT);
-            return 0;
-        }
-    }
+    if (_sandhi_conn_connect_any(fd, addr, 0, port, connect_ms, ctx) != 0) { return 0; }
 
     return _sandhi_conn_finalize_with_early_data_a(a, fd, use_tls, sni_host,
       read_ms, write_ms, early_data, early_data_len, ctx);
@@ -1108,9 +1200,15 @@ fn sandhi_conn_recv_all_deadline(conn, buf, max, deadline_ms): i64 {
 }
 
 # Close the connection. Shuts TLS cleanly, closes the fd. No-op on 0.
+#
+# 1.14.0 — and gives back what the conn owned (see "Connection memory"): a TLS
+# conn's arena, a plaintext conn's block. The record is not to be used again.
 fn sandhi_conn_close(conn): i64 {
     if (conn == 0) { return 0; }
+    var owner = _sandhi_conn_owner(conn);
     var t: dyn SandhiClientTransport = _sandhi_conn_transport(conn);
-    return t.close();
+    t.close();
+    if (owner != 0) { _sandhi_conn_release(conn, owner); }
+    return 0;
 }
 
