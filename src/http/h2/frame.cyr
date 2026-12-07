@@ -85,6 +85,8 @@ const _SANDHI_H2_ERR_MALFORMED  = 0 - 5;
 const _SANDHI_H2_ERR_TIMEOUT    = 0 - 6;
 const _SANDHI_H2_ERR_HDR_LIST   = 0 - 7;
 const _SANDHI_H2_ERR_FLOW       = 0 - 8;
+# The connection failed under the frame: EOF, a reset, or a failed write.
+const _SANDHI_H2_ERR_IO         = 0 - 9;
 
 # ================================================================
 # Frame header struct (32 bytes — 8-byte stride per field)
@@ -183,6 +185,18 @@ fn sandhi_h2_hdr_decode_a(a, buf, blen, off): i64 {
 
 fn sandhi_h2_hdr_decode(buf, blen, off): i64 {
     return sandhi_h2_hdr_decode_a(default_alloc(), buf, blen, off);
+}
+
+# Decode the 9-byte frame header at `buf` into the hdr struct `h` (32 bytes,
+# the caller's), allocating nothing. Returns `h`. 1.14.1 — the frame reader's
+# loops reuse one struct per exchange; through 1.14.0 every frame read
+# allocated one from the request's allocator.
+fn _h2_hdr_decode_into(h, buf): i64 {
+    store64(h + SANDHI_H2_HDR_OFF_LENGTH, _h2_read_u24(buf, 0));
+    store64(h + SANDHI_H2_HDR_OFF_TYPE, load8(buf + 3));
+    store64(h + SANDHI_H2_HDR_OFF_FLAGS, load8(buf + 4));
+    store64(h + SANDHI_H2_HDR_OFF_STREAM_ID, _h2_read_u32(buf, 5) & 0x7FFFFFFF);
+    return h;
 }
 
 # ================================================================

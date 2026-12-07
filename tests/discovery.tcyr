@@ -1,0 +1,507 @@
+# sandhi discovery test suite — the mDNS matcher and sockets, the daimon
+# resolver's bound and allocator, and the resolvers' copies (1.14.1, the
+# P(-1) sweep's area E). The older discovery rows stay in tests/sandhi.tcyr.
+# Stdlib auto-included via cyrius.cyml; sandhi modules below (module order).
+
+include "src/version_str.cyr"
+include "src/error.cyr"
+include "src/obs/trace.cyr"
+include "src/obs/prof.cyr"
+include "src/http/headers.cyr"
+include "src/http/url.cyr"
+include "src/tls_policy/session_cache.cyr"
+include "src/http/conn.cyr"
+include "src/tls_policy/policy.cyr"
+include "src/tls_policy/fingerprint.cyr"
+include "src/tls_policy/apply.cyr"
+include "src/http/response.cyr"
+include "src/net/resolve.cyr"
+include "src/http/client.cyr"
+include "src/http/pool.cyr"
+include "src/rpc/json.cyr"
+include "src/discovery/service.cyr"
+include "src/discovery/chain.cyr"
+include "src/discovery/daimon.cyr"
+include "src/discovery/local.cyr"
+include "src/discovery/register.cyr"
+include "src/discovery/mod.cyr"
+include "src/main.cyr"
+
+# A cstr equality that answers a 0 string instead of crashing on it.
+fn _t_streq(a, b, name): i64 {
+    if (a == 0 || b == 0) {
+        assert_eq(a == b, 1, name);
+        return 0;
+    }
+    assert_streq(a, b, name);
+    return 0;
+}
+
+# ================================================================
+# mDNS packets
+# ================================================================
+
+var _t_pk = 0;
+
+fn _t_pk_u16(p, v): i64 {
+    store8(_t_pk + p, (v >> 8) & 0xFF);
+    store8(_t_pk + p + 1, v & 0xFF);
+    return p + 2;
+}
+
+# A 12-byte header: flags bytes `f2` / `f3`, the four counts, ID `id`.
+fn _t_pk_head(id, f2, f3, qd, an, ns, ar): i64 {
+    _t_pk_u16(0, id);
+    store8(_t_pk + 2, f2);
+    store8(_t_pk + 3, f3);
+    _t_pk_u16(4, qd);
+    _t_pk_u16(6, an);
+    _t_pk_u16(8, ns);
+    _t_pk_u16(10, ar);
+    return 12;
+}
+
+# The dotted name `n` in wire format at `p`; the new end.
+fn _t_pk_name(p, n): i64 {
+    return p + _sandhi_resolve_encode_labels(n, _t_pk + p);
+}
+
+# A question for `n` (A, IN).
+fn _t_pk_q(p, n): i64 {
+    p = _t_pk_name(p, n);
+    p = _t_pk_u16(p, 1);
+    return _t_pk_u16(p, 1);
+}
+
+# A record's fixed part after its owner: TYPE, CLASS, TTL 120, RDLENGTH.
+fn _t_pk_fixed(p, rtype, cls, rdlen): i64 {
+    p = _t_pk_u16(p, rtype);
+    p = _t_pk_u16(p, cls);
+    p = _t_pk_u16(p, 0);
+    p = _t_pk_u16(p, 120);
+    return _t_pk_u16(p, rdlen);
+}
+
+# An A record: owner `n`, class `cls`, address a.b.c.d.
+fn _t_pk_a(p, n, cls, a, b, c, d): i64 {
+    p = _t_pk_name(p, n);
+    p = _t_pk_fixed(p, 1, cls, 4);
+    store8(_t_pk + p, a);
+    store8(_t_pk + p + 1, b);
+    store8(_t_pk + p + 2, c);
+    store8(_t_pk + p + 3, d);
+    return p + 4;
+}
+
+# A CNAME record `n` → `target`.
+fn _t_pk_cname(p, n, target): i64 {
+    p = _t_pk_name(p, n);
+    var tmp[256];
+    var tl = _sandhi_resolve_encode_labels(target, &tmp);
+    p = _t_pk_fixed(p, 5, 1, tl);
+    memcpy(_t_pk + p, &tmp, tl);
+    return p + tl;
+}
+
+fn _t_ip(a, b, c, d): i64 {
+    return a | (b << 8) | (c << 16) | (d << 24);
+}
+
+# The wire-format encoding of dotted `n` in `out`; its length.
+fn _t_enc(n, out): i64 {
+    return _sandhi_resolve_encode_labels(n, out);
+}
+
+# ---- S7-04 / S7-05: what an mDNS datagram answers ---------------------
+
+# The matcher's parse, case by case. Through 1.14.0 the unicast DNS parser
+# judged a datagram by its own question: another host's Known-Answer query
+# answered for us, and a conformant response (no question) was refused.
+fn test_mdns_parse() {
+    if (_t_pk == 0) { _t_pk = alloc(2048); }
+    var want[256];
+    var wl = _t_enc("myservice.local", &want);
+    var n = 0;
+
+    # Another host's Known-Answer query (QR=0, its question and cached answer).
+    n = _t_pk_head(0, 0x00, 0x00, 1, 1, 0, 0);
+    n = _t_pk_q(n, "printer.local");
+    n = _t_pk_a(n, "printer.local", 1, 10, 66, 66, 66);
+    assert_eq(_sandhi_local_mdns_answer(_t_pk, n, &want, wl), 0 - 1, "mdns/parse: a Known-Answer query for another name is not our answer");
+    assert_eq(_sandhi_local_mdns_answer(_t_pk, n, 0, 0), 0 - 1, "mdns/parse: nor, being a query, for its own name");
+
+    # A conformant response: no question, the cache-flush bit set.
+    n = _t_pk_head(0, 0x84, 0x00, 0, 1, 0, 0);
+    n = _t_pk_a(n, "MyService.LOCAL", 0x8001, 10, 1, 2, 3);
+    assert_eq(_sandhi_local_mdns_answer(_t_pk, n, &want, wl), _t_ip(10, 1, 2, 3), "mdns/parse: a response with no question, owner in other case, cache-flush class");
+    var other[256];
+    var ol = _t_enc("other.local", &other);
+    assert_eq(_sandhi_local_mdns_answer(_t_pk, n, &other, ol), 0 - 1, "mdns/parse: and not for a name it does not answer");
+
+    # A legacy unicast response: ID echoed, question repeated.
+    n = _t_pk_head(0x1234, 0x84, 0x00, 1, 1, 0, 0);
+    n = _t_pk_q(n, "myservice.local");
+    n = _t_pk_a(n, "myservice.local", 1, 10, 4, 4, 4);
+    assert_eq(_sandhi_local_mdns_answer(_t_pk, n, &want, wl), _t_ip(10, 4, 4, 4), "mdns/parse: a legacy response, whatever its ID");
+
+    # A CNAME, its target's A ahead of it, the target compressed against the question-less packet.
+    n = _t_pk_head(0, 0x84, 0x00, 0, 2, 0, 0);
+    n = _t_pk_a(n, "host.local", 1, 10, 9, 9, 9);
+    n = _t_pk_cname(n, "myservice.local", "host.local");
+    assert_eq(_sandhi_local_mdns_answer(_t_pk, n, &want, wl), _t_ip(10, 9, 9, 9), "mdns/parse: a CNAME followed to its A");
+
+    # The answer in the additional section only.
+    n = _t_pk_head(0, 0x84, 0x00, 0, 0, 0, 1);
+    n = _t_pk_a(n, "myservice.local", 1, 10, 5, 5, 5);
+    assert_eq(_sandhi_local_mdns_answer(_t_pk, n, &want, wl), _t_ip(10, 5, 5, 5), "mdns/parse: an additional-section A");
+
+    # A compression pointer as the owner.
+    n = _t_pk_head(0, 0x84, 0x00, 0, 2, 0, 0);
+    var o1 = n;
+    n = _t_pk_a(n, "myservice.local", 1, 10, 7, 7, 7);
+    store8(_t_pk + n, 0xC0);
+    store8(_t_pk + n + 1, o1);
+    n = n + 2;
+    n = _t_pk_fixed(n, 1, 1, 4);
+    store8(_t_pk + n, 10); store8(_t_pk + n + 1, 8); store8(_t_pk + n + 2, 8); store8(_t_pk + n + 3, 8);
+    n = n + 4;
+    assert_eq(_sandhi_local_mdns_answer(_t_pk, n, &want, wl), _t_ip(10, 7, 7, 7), "mdns/parse: the first matching A, compression in the packet");
+
+    # Refusals.
+    n = _t_pk_head(0, 0x84, 0x03, 0, 1, 0, 0);
+    n = _t_pk_a(n, "myservice.local", 1, 10, 1, 1, 1);
+    assert_eq(_sandhi_local_mdns_answer(_t_pk, n, &want, wl), 0 - 1, "mdns/parse: a non-zero rcode is ignored");
+    store8(_t_pk + 3, 0);
+    store8(_t_pk + 2, 0x8C);
+    assert_eq(_sandhi_local_mdns_answer(_t_pk, n, &want, wl), 0 - 1, "mdns/parse: a non-zero opcode is ignored");
+    n = _t_pk_head(0, 0x84, 0x00, 0, 1, 0, 0);
+    n = _t_pk_a(n, "myservice.local", 3, 10, 1, 1, 1);
+    assert_eq(_sandhi_local_mdns_answer(_t_pk, n, &want, wl), 0 - 1, "mdns/parse: a record of another class is ignored");
+    n = _t_pk_head(0, 0x84, 0x00, 0, 2, 0, 0);
+    n = _t_pk_cname(n, "myservice.local", "loop.local");
+    n = _t_pk_cname(n, "loop.local", "myservice.local");
+    assert_eq(_sandhi_local_mdns_answer(_t_pk, n, &want, wl), 0 - 1, "mdns/parse: a CNAME loop ends");
+
+    # Every truncation of a good answer: a refusal or the answer, never a fault.
+    n = _t_pk_head(0, 0x84, 0x00, 1, 2, 0, 0);
+    n = _t_pk_q(n, "myservice.local");
+    n = _t_pk_cname(n, "myservice.local", "host.local");
+    n = _t_pk_a(n, "host.local", 1, 10, 6, 6, 6);
+    var bad = 0;
+    var k = 0;
+    while (k <= n) {
+        var g = _sandhi_local_mdns_answer(_t_pk, k, &want, wl);
+        if (g != 0 - 1 && g != _t_ip(10, 6, 6, 6)) { bad = bad + 1; }
+        if (k < n && g != 0 - 1) { bad = bad + 1; }
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "mdns/parse: truncated answers are refused");
+    assert_eq(_sandhi_local_mdns_answer(_t_pk, n, &want, wl), _t_ip(10, 6, 6, 6), "mdns/parse: the whole one answers");
+    return 0;
+}
+
+# The 239.255.0.98 admin-scoped group (no real traffic) and 127.0.0.1.
+fn _t_grp(): i64 { return 239 | (255 << 8) | (0 << 16) | (98 << 24); }
+fn _t_lo(): i64 { return 127 | (1 << 24); }
+
+# Send the `len` bytes at `buf` to 127.0.0.1:`port` from a fresh socket.
+fn _t_udp_to(port, buf, len): i64 {
+    var tt, tx = udp_socket();
+    if (is_err_result(tt) == 1) { return 0 - 1; }
+    sock_connect(tx, _t_lo(), port);
+    sock_send(tx, buf, len);
+    sock_close(tx);
+    return 0;
+}
+
+# The live matcher on a resolver RX socket, fed by unicast on loopback (a QU
+# answer's path). Mutation: the 1.14.0 matcher (the unicast parser judging a
+# datagram by its own question) takes the Known-Answer query's address and
+# refuses the conformant response.
+fn test_mdns_matcher_live() {
+    if (_t_pk == 0) { _t_pk = alloc(2048); }
+    var rx = _sandhi_local_mc_rx_open(_t_grp(), 15361, _t_lo());
+    if (rx < 0) { assert_eq(1, 1, "mdns/live: multicast setsockopt unavailable — skipped"); return 0; }
+    var kaq = alloc(256);
+    var kn = _t_pk_head(0, 0x00, 0x00, 1, 1, 0, 0);
+    kn = _t_pk_q(kn, "printer.local");
+    kn = _t_pk_a(kn, "printer.local", 1, 10, 66, 66, 66);
+    memcpy(kaq, _t_pk, kn);
+    var rsp = alloc(256);
+    var rn = _t_pk_head(0, 0x84, 0x00, 0, 1, 0, 0);
+    rn = _t_pk_a(rn, "myservice.local", 0x8001, 10, 1, 2, 3);
+    memcpy(rsp, _t_pk, rn);
+
+    _t_udp_to(15361, kaq, kn);
+    var g1 = _sandhi_local_mc_recv_for(default_alloc(), rx, "myservice.local");
+    _t_udp_to(15361, rsp, rn);
+    var g2 = _sandhi_local_mc_recv_for(default_alloc(), rx, "myservice.local");
+    _t_udp_to(15361, kaq, kn);
+    _t_udp_to(15361, rsp, rn);
+    var g3 = _sandhi_local_mc_recv_for(default_alloc(), rx, "myservice.local");
+    net_drop_multicast(rx, _t_grp(), _t_lo());
+    sock_close(rx);
+    assert_eq(g1, 0, "mdns/live: another host's Known-Answer query is not our answer");
+    assert_eq(g2, _t_ip(10, 1, 2, 3), "mdns/live: a conformant response (no question) is");
+    assert_eq(g3, _t_ip(10, 1, 2, 3), "mdns/live: the query is skipped and the response behind it taken");
+    return 0;
+}
+
+# A responder holding the port with SO_REUSEADDR only (avahi-daemon,
+# systemd-resolved): the resolver's RX still binds beside it. Through 1.14.0
+# it set SO_REUSEPORT only, so the bind failed and every lookup missed.
+# Mutation: dropping sock_reuse fails the bind. A port held with neither
+# option still fails, and is logged once.
+fn test_mdns_bind_shared() {
+    var ht, holder = udp_socket();
+    if (is_err_result(ht) == 1) { assert_eq(1, 1, "mdns/bind: no UDP — skipped"); return 0; }
+    sock_reuse(holder);
+    if (is_err_result(sock_bind(holder, 0, 15362)) == 1) {
+        sock_close(holder);
+        assert_eq(1, 1, "mdns/bind: port busy — skipped");
+        return 0;
+    }
+    var rx = _sandhi_local_mc_rx_open(_t_grp(), 15362, _t_lo());
+    var ok = 0;
+    if (rx >= 0) { ok = 1; net_drop_multicast(rx, _t_grp(), _t_lo()); sock_close(rx); }
+    sock_close(holder);
+    assert_eq(ok, 1, "mdns/bind: the RX binds beside a SO_REUSEADDR holder");
+
+    var xt, excl = udp_socket();
+    if (is_err_result(xt) == 1) { return 0; }
+    if (is_err_result(sock_bind(excl, 0, 15364)) == 1) { sock_close(excl); return 0; }
+    _sandhi_local_bind_warned = 0;
+    var rx2 = _sandhi_local_mc_rx_open(_t_grp(), 15364, _t_lo());
+    sock_close(excl);
+    if (rx2 >= 0) { sock_close(rx2); }
+    assert_eq(rx2 < 0, 1, "mdns/bind: a port held without sharing still refuses");
+    assert_eq(_sandhi_local_bind_warned, 1, "mdns/bind: and the failure is logged");
+    return 0;
+}
+
+# ---- S7-10: a datagram costs no heap -----------------------------------
+
+# Eight crafted datagrams (a self-referential CNAME and 40 junk records) read
+# by the matcher through an arena: neither the global heap nor the arena
+# grows. Through 1.14.0 each parse took ~63 KB of global heap for good.
+# Mutation: the 1.14.0 parser (default-allocator name compares) grows it.
+fn test_mdns_heap() {
+    if (_t_pk == 0) { _t_pk = alloc(2048); }
+    var rx = _sandhi_local_mc_rx_open(_t_grp(), 15363, _t_lo());
+    if (rx < 0) { assert_eq(1, 1, "mdns/heap: multicast setsockopt unavailable — skipped"); return 0; }
+    var n = _t_pk_head(0, 0x84, 0x00, 1, 41, 0, 0);
+    n = _t_pk_q(n, "x.local");
+    n = _t_pk_cname(n, "x.local", "x.local");
+    var j = 0;
+    while (j < 40) {
+        n = _t_pk_a(n, "junk-record-name.local", 1, 10, 0, 0, j);
+        j = j + 1;
+    }
+    var i = 0;
+    while (i < 8) { _t_udp_to(15363, _t_pk, n); i = i + 1; }
+    var ar = arena_allocator(65536);
+    var g0 = alloc_used();
+    var a0 = arena_used(allocator_state(ar));
+    var got = _sandhi_local_mc_recv_for(ar, rx, "x.local");
+    var g1 = alloc_used();
+    var a1 = arena_used(allocator_state(ar));
+    net_drop_multicast(rx, _t_grp(), _t_lo());
+    sock_close(rx);
+    assert_eq(got, 0, "mdns/heap: the crafted datagrams answer nothing");
+    assert_eq(g1 - g0, 0, "mdns/heap: the global heap did not grow");
+    assert_eq(a1 - a0, 0, "mdns/heap: nor the lookup's allocator");
+    return 0;
+}
+
+# ================================================================
+# Loopback HTTP stub (a daimon)
+# ================================================================
+
+var _t_stub_lfd = 0 - 1;
+var _t_stub_stop = 0;
+var _t_stub_silent = 0;
+var _t_stub_resp = 0;
+var _t_stub_accepts = 0;
+
+fn _t_stub_drain(fd): i64 {
+    var buf[4096];
+    var n = 0;
+    while (n < 4000) {
+        var rt, got = sock_recv(fd, &buf + n, 4000 - n);
+        if (is_err_result(rt) == 1 || got <= 0) { return n; }
+        n = n + got;
+        store8(&buf + n, 0);
+        if (strstr(&buf, "\r\n\r\n") >= 0) { return n; }
+    }
+    return n;
+}
+
+fn _t_stub_loop(arg) {
+    while (_t_stub_stop == 0) {
+        var at, fd = sock_accept(_t_stub_lfd);
+        if (is_err_result(at) == 0) {
+            atomic_fetch_add(&_t_stub_accepts, 1);
+            _sandhi_conn_set_timeout_ms(fd, 2000, _SANDHI_SO_RCVTIMEO);
+            _t_stub_drain(fd);
+            if (_t_stub_silent == 1) {
+                var t0 = clock_now_ms();
+                while (_t_stub_stop == 0 && clock_now_ms() - t0 < 4000) { sleep_ms(10); }
+            } else {
+                sock_send_all(fd, _t_stub_resp, strlen(_t_stub_resp));
+            }
+            sock_close(fd);
+        }
+    }
+    return 0;
+}
+
+fn _t_stub_start(port): i64 {
+    if (THREADS_CONCURRENT != 1) { return 0; }
+    var lr_tag, lfd = tcp_socket();
+    if (is_err_result(lr_tag) == 1) { return 0; }
+    sock_reuse(lfd);
+    if (is_err_result(sock_bind(lfd, INADDR_LOOPBACK(), port)) == 1) { sock_close(lfd); return 0; }
+    if (is_err_result(sock_listen(lfd, 16)) == 1) { sock_close(lfd); return 0; }
+    sock_set_recv_timeout(lfd, 0, 50000);
+    _t_stub_lfd = lfd;
+    _t_stub_stop = 0;
+    _t_stub_silent = 0;
+    _t_stub_accepts = 0;
+    return thread_create(&_t_stub_loop, 0);
+}
+
+fn _t_stub_end(t): i64 {
+    _t_stub_stop = 1;
+    if (t != 0) { thread_join(t); }
+    if (_t_stub_lfd >= 0) { sock_close(_t_stub_lfd); }
+    _t_stub_lfd = 0 - 1;
+    return 0;
+}
+
+# "http://127.0.0.1:<port>" (from the global heap).
+fn _t_base(port): i64 {
+    var u = alloc(64);
+    memcpy(u, "http://127.0.0.1:", 17);
+    var n = 17 + fmt_int_buf(port, u + 17);
+    store8(u + n, 0);
+    return u;
+}
+
+# A static resolver: every name is 127.0.0.1:<ctx>.
+fn _t_static(ctx, name): i64 {
+    return sandhi_service_new(name, "127.0.0.1", ctx, 0x0100007F);
+}
+
+# ---- S7-11: a wedged daimon does not hold the chain --------------------
+
+# A daimon that accepts and never answers: the chain's daimon lookup gives up
+# at its bound and the static resolver answers. Through 1.14.0 the lookup had
+# no bound and held the chain until the peer went away. Mutation: no bound on
+# the lookup waits for the stub to give up (4 s).
+fn test_daimon_bounded() {
+    var t = _t_stub_start(46341);
+    if (t == 0) { assert_eq(1, 1, "daimon/bounded: loopback unavailable — skipped"); return 0; }
+    _t_stub_silent = 1;
+    var keep = _sandhi_daimon_timeout_ms;
+    _sandhi_daimon_timeout_ms = 300;
+    var c = sandhi_discovery_chain_new();
+    sandhi_discovery_chain_add(c, sandhi_discovery_daimon_resolver(_t_base(46341)));
+    sandhi_discovery_chain_add(c, sandhi_resolver_new(&_t_static, 7777));
+    var t0 = clock_now_ms();
+    var svc = sandhi_discovery_chain_resolve(c, "worker");
+    var ms = clock_now_ms() - t0;
+    _sandhi_daimon_timeout_ms = keep;
+    _t_stub_end(t);
+    assert_neq(svc, 0, "daimon/bounded: the chain resolved");
+    if (svc != 0) { assert_eq(sandhi_service_port(svc), 7777, "daimon/bounded: through the next resolver"); }
+    assert_lt(ms, 2000, "daimon/bounded: at the daimon's bound, not when it gave up");
+    return 0;
+}
+
+# ---- S7-09: a daimon lookup keeps nothing on the global heap -----------
+
+# 200 lookups whose context carries an arena reset after each: the global
+# heap does not grow. Through 1.14.0 the exchange and the parse ran on the
+# global heap (~18 KB a lookup). Mutation: sandhi_http_get(url, 0) grows it.
+fn test_daimon_heap() {
+    var t = _t_stub_start(46342);
+    if (t == 0) { assert_eq(1, 1, "daimon/heap: loopback unavailable — skipped"); return 0; }
+    _t_stub_resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 21\r\nConnection: close\r\n\r\n{\"host\":\"h\",\"port\":1}";
+    var ar = arena_allocator_growable(131072);
+    var ctx = _sandhi_discovery_daimon_ctx_new_a(default_alloc(), _t_base(46342));
+    store64(ctx + SANDHI_DAIMON_CTX_OFF_ALLOC, ar);
+    _sandhi_daimon_lookup(ctx, "svc");
+    reset_via(ar);
+    var g0 = alloc_used();
+    var ok = 0;
+    var i = 0;
+    while (i < 200) {
+        var s = _sandhi_daimon_lookup(ctx, "svc");
+        if (s != 0 && sandhi_service_port(s) == 1) { ok = ok + 1; }
+        reset_via(ar);
+        i = i + 1;
+    }
+    var g1 = alloc_used();
+    _t_stub_end(t);
+    assert_eq(ok, 200, "daimon/heap: every lookup answered");
+    assert_eq(g1 - g0, 0, "daimon/heap: 200 lookups grew the global heap by 0 bytes");
+    return 0;
+}
+
+# ---- S7-20: a resolver's results and context own their strings ---------
+
+fn test_discovery_copies() {
+    var nb[32];
+    memcpy(&nb, "printer", 8);
+    var svc = _sandhi_local_service_a(default_alloc(), &nb, _t_ip(10, 0, 0, 1));
+    memcpy(&nb, "XXXXXXX", 8);
+    _t_streq(sandhi_service_name(svc), "printer", "discovery/copies: an mDNS service keeps its own name");
+    _t_streq(sandhi_service_host(svc), "printer.local", "discovery/copies: its host is the .local name");
+    assert_eq(sandhi_service_port(svc), 0, "discovery/copies: its port is 0 (an mDNS address names none)");
+    var bb[64];
+    memcpy(&bb, "http://127.0.0.1:9000", 22);
+    var r = sandhi_discovery_daimon_resolver_a(default_alloc(), &bb);
+    memcpy(&bb, "http://evil.example:1", 22);
+    _t_streq(load64(sandhi_resolver_ctx(r) + SANDHI_DAIMON_CTX_OFF_BASE), "http://127.0.0.1:9000", "discovery/copies: a daimon resolver keeps its own base URL");
+    assert_eq(sandhi_discovery_daimon_resolver_a(default_alloc(), 0), 0, "discovery/copies: a 0 base URL builds no resolver");
+    return 0;
+}
+
+# ---- S7-16: register's documented error kind ---------------------------
+
+fn test_register_remote() {
+    var t = _t_stub_start(46343);
+    if (t == 0) { assert_eq(1, 1, "register/remote: loopback unavailable — skipped"); return 0; }
+    _t_stub_resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    var rc = sandhi_discovery_register(_t_base(46343), "svc", "10.0.0.1", 8080);
+    _t_stub_end(t);
+    assert_eq(rc, SANDHI_ERR_REMOTE, "register/remote: a non-2xx register is REMOTE, as daimon.cyr documents");
+    return 0;
+}
+
+# ================================================================
+# Runner
+# ================================================================
+
+fn main() {
+    test_group("discovery/mdns/parse");
+    test_mdns_parse();
+    test_group("discovery/mdns/matcher_live");
+    test_mdns_matcher_live();
+    test_group("discovery/mdns/bind_shared");
+    test_mdns_bind_shared();
+    test_group("discovery/mdns/heap");
+    test_mdns_heap();
+    test_group("discovery/daimon/bounded");
+    test_daimon_bounded();
+    test_group("discovery/daimon/heap");
+    test_daimon_heap();
+    test_group("discovery/copies");
+    test_discovery_copies();
+    test_group("discovery/register/remote");
+    test_register_remote();
+    return assert_summary();
+}
+
+var exit_code = main();
+syscall(60, exit_code);

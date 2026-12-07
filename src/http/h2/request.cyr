@@ -147,9 +147,20 @@ fn sandhi_h2_request_encode_headers_a(a, h2c, method, scheme, path, authority,
 }
 
 # The encode, into an `hbuf` of `cap` bytes.
+#
+# 1.14.1 — a block on a conn that owes the peer a Dynamic Table Size Update
+# (`SANDHI_H2_CONN_OFF_ENC_UPDATE`, after the peer lowered its
+# SETTINGS_HEADER_TABLE_SIZE) starts with it (RFC 7541 §4.2). The sender
+# clears the debt once the block is on the wire.
 fn _h2_encode_headers_cap_a(a, h2c, method, scheme, path, authority,
   user_headers, hbuf, cap): i64 {
     var off = 0;
+    var owed = 0;
+    if (h2c != 0) { owed = load64(h2c + SANDHI_H2_CONN_OFF_ENC_UPDATE); }
+    if (owed != 0) {
+        if (_h2_hbuf_fits(off, 8, cap) == 0) { return _SANDHI_H2_ERR_MALFORMED; }
+        off = sandhi_hpack_encode_table_size_update(hbuf, off, owed - 1);
+    }
     if (_h2_hbuf_fits(off, strlen(method) + 16, cap) == 0)    { return _SANDHI_H2_ERR_MALFORMED; }
     off = _h2_emit_method(h2c, method, hbuf, off);
     if (_h2_hbuf_fits(off, strlen(scheme) + 16, cap) == 0)    { return _SANDHI_H2_ERR_MALFORMED; }
@@ -232,7 +243,18 @@ fn sandhi_h2_request_encode_headers(h2c, method, scheme, path, authority,
 # value (e.g. `te: gzip`) must be dropped — the spec says a request
 # with TE != "trailers" is malformed. We drop instead of erroring so
 # the request still ships.
+#
+# 1.14.1 — `host`, `content-length` and any name starting with ':' are
+# dropped too, as the HTTP/1.1 builder drops Host and Content-Length
+# (`_sandhi_client_user_header_is_reserved`). Through 1.14.0 a caller's
+# `content-length` went out beside DATA of another length (the H2.CL desync
+# at an intermediary that downgrades to HTTP/1.1), a `host` could contradict
+# :authority (RFC 9113 §8.3.1), and a `:path` header became a second
+# pseudo-header after the regular fields (S5-12).
 fn _h2_header_is_forbidden(name, value): bool {
+    if (name == 0 || load8(name) == 58)               { return true; }
+    if (_h2_streq_ci(name, "host") == 1)              { return true; }
+    if (_h2_streq_ci(name, "content-length") == 1)    { return true; }
     if (_h2_streq_ci(name, "connection") == 1)        { return true; }
     if (_h2_streq_ci(name, "keep-alive") == 1)        { return true; }
     if (_h2_streq_ci(name, "proxy-connection") == 1)  { return true; }
@@ -307,49 +329,112 @@ fn sandhi_h2_request_send_a(a, h2c, method, scheme, path, authority,
       user_headers, body, body_len, st);
 }
 
-# The send, reporting into `state_out` how far it got: 0 nothing written,
-# 1 the request is on the wire but its body was cut short by an early
-# answer (the stream is still open on our side), 2 the request is complete.
+# Send state: nothing reached the wire.
+const _SANDHI_H2_SENT_NONE    = 0;
+# Send state: the request is on the wire, its body not all sent.
+const _SANDHI_H2_SENT_PARTIAL = 1;
+# Send state: the request is complete on the wire.
+const _SANDHI_H2_SENT_ALL     = 2;
+# Send state: a write failed inside the header block.
+const _SANDHI_H2_SENT_BROKEN  = 3;
+
+# The most frames that carry nothing for the exchange one exchange reads.
+const _SANDHI_H2_IDLE_FRAME_CAP = 1000;
+
+# The send, reporting into `state_out` how far it got (`_SANDHI_H2_SENT_*`):
+# nothing written; the request on the wire with its body not all sent (the
+# peer answered early, which leaves the stream open on our side, or a body
+# write failed); the request complete; or a write that failed inside the
+# header block, which the peer cannot have processed (the block never
+# completed). A frame that "carries nothing" (`_SANDHI_H2_IDLE_FRAME_CAP`)
+# is a PING, SETTINGS, PRIORITY, an unknown type, an empty DATA or
+# CONTINUATION, or a RST_STREAM for another stream.
+#
+# 1.14.1:
+#   - The state leaves "nothing written" before the first frame write, so a
+#     write that fails retires the conn (S5-03). Through 1.14.0 it was set
+#     only once a whole header block had been sent: a conn the peer reset
+#     while it sat idle stayed pooled, and every later request on its route
+#     failed the same write.
+#   - Past the last client stream id (RFC 9113 §5.1.1) nothing is sent and
+#     `_SANDHI_H2_ERR_BAD_STREAM` answers, for the exchange to retire the conn
+#     (S5-14); through 1.14.0 the frame encoder refused the id, nothing
+#     retired the conn, and every request on it failed.
+#   - The frames go out from one buffer allocated per request (S5-18):
+#     through 1.14.0 each frame, the body's DATA included, was copied into a
+#     new allocation from `a`, so a POST of N bytes cost N more.
+#   - A HEADERS or CONTINUATION frame carries at most 16,384 octets whatever
+#     the peer's MAX_FRAME_SIZE (`_SANDHI_H2_SEND_FRAME_MAX`).
 fn _sandhi_h2_request_send_ex_a(a, h2c, method, scheme, path, authority,
   user_headers, body, body_len, state_out): i64 {
-    store64(state_out, 0);
+    store64(state_out, _SANDHI_H2_SENT_NONE);
     var lcell = alloc_via(a, 8);
     if (lcell == 0) { return _SANDHI_H2_ERR_MALFORMED; }
-    var need = _h2_req_sizes(method, scheme, path, authority, user_headers, lcell);
+    var need = _h2_req_sizes(method, scheme, path, authority, user_headers, lcell) + 8;
     var limit = load64(h2c + SANDHI_H2_CONN_OFF_PEER_HDR_LIST);
     if (limit > 0 && load64(lcell) > limit) { return _SANDHI_H2_ERR_HDR_LIST; }
+    if (load64(h2c + SANDHI_H2_CONN_OFF_NEXT_SID) > _SANDHI_H2_SID_MAX) { return _SANDHI_H2_ERR_BAD_STREAM; }
     var hbuf = alloc_via(a, need);
     if (hbuf == 0) { return _SANDHI_H2_ERR_MALFORMED; }
     var hlen = _h2_encode_headers_cap_a(a, h2c, method, scheme, path,
       authority, user_headers, hbuf, need);
     if (hlen <= 0) { return _SANDHI_H2_ERR_MALFORMED; }
+    var fbuf = alloc_via(a, _h2_tx_size(h2c, hlen, body, body_len));
+    if (fbuf == 0) { return _SANDHI_H2_ERR_MALFORMED; }
 
     var stream_id = sandhi_h2_conn_next_stream_id(h2c);
     var has_body = 0;
     if (body_len > 0 && body != 0) { has_body = 1; }
 
-    var hr = _h2_send_header_block_a(a, h2c, stream_id, hbuf, hlen, has_body == 0);
+    store64(state_out, _SANDHI_H2_SENT_BROKEN);
+    var hr = _h2_send_header_block_sc(h2c, fbuf, stream_id, hbuf, hlen, has_body == 0);
     if (hr < 0) { return hr; }
-    store64(state_out, 2);
+    store64(h2c + SANDHI_H2_CONN_OFF_ENC_UPDATE, 0);
+    store64(state_out, _SANDHI_H2_SENT_ALL);
     if (has_body == 1) {
-        store64(state_out, 1);
-        var br = _h2_send_body_a(a, h2c, stream_id, body, body_len);
+        store64(state_out, _SANDHI_H2_SENT_PARTIAL);
+        var br = _h2_send_body_sc(a, h2c, fbuf, stream_id, body, body_len);
         if (br < 0) { return br; }
-        if (br == 1) { store64(state_out, 2); }
+        if (br == 1) { store64(state_out, _SANDHI_H2_SENT_ALL); }
     }
     return stream_id;
+}
+
+# The most a frame sandhi sends may carry: the peer's MAX_FRAME_SIZE, but
+# never past `_SANDHI_H2_SEND_FRAME_MAX`.
+fn _h2_send_frame_max(h2c): i64 {
+    var m = sandhi_h2_conn_peer_max_frame(h2c);
+    if (m > _SANDHI_H2_SEND_FRAME_MAX) { m = _SANDHI_H2_SEND_FRAME_MAX; }
+    return m;
+}
+
+# The size of the frame buffer a request needs: the 9-byte header and its
+# largest frame, a header block of `hlen` or the body, cut to the frame size.
+fn _h2_tx_size(h2c, hlen, body, body_len): i64 {
+    var n = hlen;
+    if (body != 0 && body_len > n) { n = body_len; }
+    var m = _h2_send_frame_max(h2c);
+    if (n > m) { n = m; }
+    return SANDHI_H2_FRAME_HEADER_SIZE + n;
 }
 
 # HEADERS, then CONTINUATION frames while the block is longer than the
 # peer's MAX_FRAME_SIZE (RFC 7540 §6.10); END_HEADERS on the last.
 fn _h2_send_header_block_a(a, h2c, sid, hbuf, hlen, end_stream): i64 {
-    var max = sandhi_h2_conn_peer_max_frame(h2c);
+    var fbuf = alloc_via(a, _h2_tx_size(h2c, hlen, 0, 0));
+    if (fbuf == 0) { return _SANDHI_H2_ERR_TRUNCATED; }
+    return _h2_send_header_block_sc(h2c, fbuf, sid, hbuf, hlen, end_stream);
+}
+
+# The same through the frame buffer `fbuf` (`_h2_tx_size` bytes).
+fn _h2_send_header_block_sc(h2c, fbuf, sid, hbuf, hlen, end_stream): i64 {
+    var max = _h2_send_frame_max(h2c);
     var n = hlen;
     if (n > max) { n = max; }
     var flags = 0;
     if (end_stream == 1) { flags = SANDHI_H2_FLAG_END_STREAM; }
     if (n == hlen) { flags = flags | SANDHI_H2_FLAG_END_HEADERS; }
-    var r = sandhi_h2_conn_send_frame_a(a, h2c, SANDHI_H2_FRAME_HEADERS, flags, sid, hbuf, n);
+    var r = _h2_send_frame_buf(h2c, fbuf, SANDHI_H2_FRAME_HEADERS, flags, sid, hbuf, n);
     if (r < 0) { return r; }
     var off = n;
     while (off < hlen) {
@@ -357,7 +442,7 @@ fn _h2_send_header_block_a(a, h2c, sid, hbuf, hlen, end_stream): i64 {
         if (n > max) { n = max; }
         var cf = 0;
         if (off + n == hlen) { cf = SANDHI_H2_FLAG_END_HEADERS; }
-        r = sandhi_h2_conn_send_frame_a(a, h2c, SANDHI_H2_FRAME_CONTINUATION, cf, sid, hbuf + off, n);
+        r = _h2_send_frame_buf(h2c, fbuf, SANDHI_H2_FRAME_CONTINUATION, cf, sid, hbuf + off, n);
         if (r < 0) { return r; }
         off = off + n;
     }
@@ -369,28 +454,44 @@ fn _h2_send_header_block_a(a, h2c, sid, hbuf, hlen, end_stream): i64 {
 # Returns 1 when all of it is sent, 0 when the peer answered first (that
 # frame is left pending), or a negative sentinel.
 fn _h2_send_body_a(a, h2c, sid, body, body_len): i64 {
-    var swin = alloc_via(a, 8);
-    if (swin == 0) { return _SANDHI_H2_ERR_TRUNCATED; }
-    store64(swin, sandhi_h2_conn_peer_init_window(h2c));
+    var fbuf = alloc_via(a, _h2_tx_size(h2c, 0, body, body_len));
+    if (fbuf == 0) { return _SANDHI_H2_ERR_TRUNCATED; }
+    return _h2_send_body_sc(a, h2c, fbuf, sid, body, body_len);
+}
+
+# The same through the frame buffer `fbuf`. The window wait reads into one
+# scratch buffer from `a`, allocated when the body first has to wait.
+fn _h2_send_body_sc(a, h2c, fbuf, sid, body, body_len): i64 {
+    var swin[8];
+    store64(&swin, sandhi_h2_conn_peer_init_window(h2c));
+    var idle[8];
+    store64(&idle, 0);
+    var rx[16];
+    store64(&rx, 0);
+    var res = 0;
     var sent = 0;
     while (sent < body_len) {
         var n = body_len - sent;
-        var mf = sandhi_h2_conn_peer_max_frame(h2c);
+        var mf = _h2_send_frame_max(h2c);
         if (n > mf) { n = mf; }
         var cw = load64(h2c + SANDHI_H2_CONN_OFF_SEND_WINDOW);
         if (n > cw) { n = cw; }
-        if (n > load64(swin)) { n = load64(swin); }
+        if (n > load64(&swin)) { n = load64(&swin); }
         if (n <= 0) {
-            var w = _h2_await_window_a(a, h2c, sid, swin);
+            if (res == 0) {
+                res = alloc_via(a, 16);
+                if (res == 0 || _h2_rx_scratch_a(a, &rx) < 0) { return _SANDHI_H2_ERR_TRUNCATED; }
+            }
+            var w = _h2_await_window_sc(a, h2c, sid, &swin, &rx, res, &idle);
             if (w < 0) { return w; }
             if (w == 1) { return 0; }
         } else {
             var flags = 0;
             if (sent + n == body_len) { flags = SANDHI_H2_FLAG_END_STREAM; }
-            var r = sandhi_h2_conn_send_frame_a(a, h2c, SANDHI_H2_FRAME_DATA, flags, sid, body + sent, n);
+            var r = _h2_send_frame_buf(h2c, fbuf, SANDHI_H2_FRAME_DATA, flags, sid, body + sent, n);
             if (r < 0) { return r; }
             store64(h2c + SANDHI_H2_CONN_OFF_SEND_WINDOW, cw - n);
-            store64(swin, load64(swin) - n);
+            store64(&swin, load64(&swin) - n);
             sent = sent + n;
         }
     }
@@ -404,9 +505,26 @@ fn _h2_send_body_a(a, h2c, sid, body, body_len): i64 {
 # by the difference, §6.9.2) and PING; returns DATA on other streams to the
 # connection window. Negative on a read error.
 fn _h2_await_window_a(a, h2c, sid, swin): i64 {
+    var rx = alloc_via(a, 16);
     var res = alloc_via(a, 16);
-    if (res == 0) { return _SANDHI_H2_ERR_TRUNCATED; }
-    var n = sandhi_h2_conn_recv_frame_a(a, h2c, res);
+    if (rx == 0 || res == 0 || _h2_rx_scratch_a(a, rx) < 0) { return _SANDHI_H2_ERR_TRUNCATED; }
+    var idle[8];
+    store64(&idle, 0);
+    return _h2_await_window_sc(a, h2c, sid, swin, rx, res, &idle);
+}
+
+# The same, reading into the scratch `rx` (`_h2_rx_scratch_a`) with the
+# result cell `res` (both outlive the call: a frame left pending is read
+# from them), and counting frames that carry nothing at `idle_cell`.
+#
+# 1.14.1 — DATA on a stream sandhi has no exchange on is a connection error
+# (RFC 9113 §5.1; the conn's every earlier stream is closed), refused as
+# `_SANDHI_H2_ERR_MALFORMED`; through 1.14.0 its window was granted back, so
+# a peer could stream DATA nothing ever read. And past
+# `_SANDHI_H2_IDLE_FRAME_CAP` frames that carry nothing the wait is refused
+# the same way (S5-05).
+fn _h2_await_window_sc(a, h2c, sid, swin, rx, res, idle_cell): i64 {
+    var n = _h2_recv_frame_sc(a, h2c, rx, res);
     if (n < 0) { return n; }
     var hdr = load64(res);
     var payload = load64(res + 8);
@@ -423,22 +541,28 @@ fn _h2_await_window_a(a, h2c, sid, swin): i64 {
         }
         return 0;
     }
-    if (ftype == SANDHI_H2_FRAME_SETTINGS && fsid == 0) {
+    if (fsid == sid || (ftype == SANDHI_H2_FRAME_GOAWAY && fsid == 0)) {
+        store64(h2c + SANDHI_H2_CONN_OFF_PENDING, res);
+        return 1;
+    }
+    if (ftype == SANDHI_H2_FRAME_DATA) { return _SANDHI_H2_ERR_MALFORMED; }
+    store64(idle_cell, load64(idle_cell) + 1);
+    if (load64(idle_cell) > _SANDHI_H2_IDLE_FRAME_CAP) { return _SANDHI_H2_ERR_MALFORMED; }
+    if (ftype == SANDHI_H2_FRAME_SETTINGS) {
+        if (fsid != 0) { return _SANDHI_H2_ERR_MALFORMED; }
         var before = sandhi_h2_conn_peer_init_window(h2c);
         var sr = _h2_handle_settings_a(a, h2c, hdr, payload);
         if (sr < 0) { return sr; }
         store64(swin, load64(swin) + sandhi_h2_conn_peer_init_window(h2c) - before);
         return 0;
     }
-    if (ftype == SANDHI_H2_FRAME_PING && fsid == 0) {
+    if (ftype == SANDHI_H2_FRAME_PING) {
+        if (fsid != 0) { return _SANDHI_H2_ERR_MALFORMED; }
         return _h2_handle_ping_a(a, h2c, hdr, payload);
     }
-    if (ftype == SANDHI_H2_FRAME_DATA && fsid != sid) {
-        return _h2_conn_data_received_a(a, h2c, flen);
-    }
-    if (fsid == sid || (ftype == SANDHI_H2_FRAME_GOAWAY && fsid == 0)) {
-        store64(h2c + SANDHI_H2_CONN_OFF_PENDING, res);
-        return 1;
+    if (ftype == SANDHI_H2_FRAME_HEADERS || ftype == SANDHI_H2_FRAME_CONTINUATION
+      || ftype == SANDHI_H2_FRAME_PUSH_PROMISE || ftype == SANDHI_H2_FRAME_GOAWAY) {
+        return _SANDHI_H2_ERR_MALFORMED;
     }
     return 0;
 }
@@ -448,4 +572,3 @@ fn sandhi_h2_request_send(h2c, method, scheme, path, authority,
     return sandhi_h2_request_send_a(default_alloc(), h2c, method, scheme, path, authority,
       user_headers, body, body_len);
 }
-

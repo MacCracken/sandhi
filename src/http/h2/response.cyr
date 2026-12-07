@@ -1,8 +1,8 @@
 # sandhi/http/h2/response — receive + decode an HTTP/2 response.
 #
 # Reads frames in a loop, dispatches by type and stream-id, decodes
-# the HEADERS+CONTINUATION block via HPACK once END_HEADERS is seen,
-# accumulates DATA payloads until END_STREAM, then returns a
+# each header block via HPACK as its END_HEADERS arrives, accumulates
+# DATA payloads until END_STREAM, then returns a
 # `sandhi_response` struct (the same shape `_sandhi_http_dispatch`
 # produces) so callers can stay protocol-agnostic.
 #
@@ -10,49 +10,125 @@
 #   - SETTINGS (non-ACK): apply + ACK back.
 #   - SETTINGS (ACK): record that our SETTINGS were ACK'd.
 #   - PING (non-ACK): echo back with the ACK flag.
-#   - GOAWAY: surface as SANDHI_ERR_REMOTE; stream is dead.
+#   - GOAWAY: when it is a graceful one (NO_ERROR) whose last-stream-id
+#     covers our stream, keep reading: the peer still finishes it (1.14.1).
+#     Otherwise surface SANDHI_ERR_REMOTE; the stream is dead. Either way
+#     the conn takes no further exchange.
 #   - WINDOW_UPDATE on stream 0: grows the conn's send window.
 #   - PUSH_PROMISE: refused as SANDHI_ERR_PROTOCOL. sandhi's SETTINGS turn
 #     push off, and a promise's header block would have to be decoded to
 #     keep HPACK in step.
-#   - PRIORITY: silently accepted.
+#   - PRIORITY (5 octets, on a stream) and frames of unknown type: ignored.
 #
-# Flow control (1.13.6): DATA on any stream counts against the
-# connection's receive window, and DATA on our stream against the
-# stream's; each is returned with WINDOW_UPDATE once half the default
-# window is outstanding. Through 1.13.5 none was ever returned, so a pooled
-# conn stalled for good once its responses added up to 65,535 octets.
+# Flow control (1.13.6): DATA counts against the connection's receive
+# window and the stream's; each is returned with WINDOW_UPDATE once half the
+# default window is outstanding. Through 1.13.5 none was ever returned, so a
+# pooled conn stalled for good once its responses added up to 65,535 octets.
 #
 # Stream-level frames on our stream:
-#   - HEADERS: append payload to header block; on END_HEADERS,
-#     decode via HPACK. END_STREAM here = empty-body response.
-#   - CONTINUATION: append payload; on END_HEADERS, decode.
+#   - HEADERS: open a header block; CONTINUATION frames add to it, and on
+#     END_HEADERS it is decoded via HPACK. END_STREAM on the HEADERS ends
+#     the stream once its block is complete.
 #   - DATA: append to body; on END_STREAM, finish.
-#   - RST_STREAM: peer aborted — surface SANDHI_ERR_REMOTE with
-#     the error code attached as err_message.
+#   - RST_STREAM: peer aborted — surface SANDHI_ERR_REMOTE.
 #
-# Frames on other stream-ids are ignored — sandhi's first cut is
-# single-stream-per-connection so anything else is concurrent
-# stream chatter we can drop (their DATA still counts against the
-# connection window). Bite 6 (multiplex via pool) tracks per-stream
-# state.
+# 1.14.1 — the reader is a state machine over the header blocks (S5-01,
+# S5-02, S5-15):
+#   - Each block is decoded when its END_HEADERS arrives. Through 1.14.0 the
+#     blocks were concatenated and decoded once the stream ended, so a
+#     RST_STREAM after a HEADERS block left that block undecoded on a conn
+#     that stayed pooled: the peer's table had its incremental entries and
+#     sandhi's did not, and later responses, often another thread's,
+#     resolved indices to the wrong fields with SANDHI_OK.
+#   - A HEADERS frame without END_HEADERS admits only CONTINUATION frames
+#     on its stream until the block ends (RFC 9113 §6.10), and its
+#     END_STREAM takes effect then. Through 1.14.0 END_STREAM ended the
+#     exchange at once: the CONTINUATION frames were left in the socket for
+#     the next exchange to skip, and their fields were lost.
+#   - Informational (1xx) blocks are discarded, a block after the final one
+#     is the trailers (it must end the stream, may carry no pseudo-header,
+#     and the fields RFC 9110 §6.5.1 keeps out of trailers are dropped), and
+#     a block must carry exactly one 3-digit :status, before its fields.
+#     Through 1.14.0 a 103's fields leaked into the final response and a
+#     trailer :status replaced the final status.
+#   - A field name that is not lower case, a field that is
+#     connection-specific (RFC 9113 §8.2.2), or a value carrying CR or LF
+#     makes the response malformed (V-rest-03): through 1.14.0 they were
+#     kept, or dropped without a word.
+#   - The body must be as long as a content-length says, unless the request
+#     was HEAD or the status is 204 or 304 (RFC 9113 §8.1.1, S5-13).
+#   - Frames that carry nothing for the exchange are counted, up to
+#     `_SANDHI_H2_IDLE_FRAME_CAP`, and read into one scratch buffer (S5-05).
+#     DATA, HEADERS or CONTINUATION for a stream sandhi has no exchange on
+#     is a connection error (RFC 9113 §5.1): every earlier stream on the conn
+#     is closed.
+#
+# A failure leaves the conn's HPACK state in step only when the peer reset
+# the stream (SANDHI_ERR_REMOTE without GOAWAY); every other failure retires
+# the conn (`_sandhi_h2_exchange_a`).
 #
 # Bite 5c of 0.8.0.
 
-# Buffer caps. Generous defaults; consumers with bigger needs use
-# Bite 7's options surface.
-const _SANDHI_H2_HBLOCK_CAP = 16384;
-const _SANDHI_H2_BODY_CAP   = 1048576;  # 1 MB
+# First size and cap of the header-block and body buffers.
+const _SANDHI_H2_HBLOCK_FIRST = 4096;
+const _SANDHI_H2_HBLOCK_CAP   = 65536;
+const _SANDHI_H2_BODY_FIRST   = 16384;
+const _SANDHI_H2_BODY_CAP     = 1048576;  # 1 MB
 # The largest decoded response header list, sized as RFC 7540 §6.5.2 sizes
 # SETTINGS_MAX_HEADER_LIST_SIZE (each field's name + value octets + 32).
 const _SANDHI_H2_HDR_LIST_CAP = 65536;
+# The most informational (1xx) responses one exchange reads.
+const _SANDHI_H2_INFO_CAP = 16;
+
+# What an exchange learned, for the `_auto` dispatch's retry: the flag bits
+# below, gathered in a word the exchange fills.
+
+# Nothing of the request reached the wire.
+const _SANDHI_H2X_NOT_SENT    = 1;
+# The peer did not process the request (RFC 9113 §8.7).
+const _SANDHI_H2X_UNPROCESSED = 2;
+# A frame of the request's stream arrived.
+const _SANDHI_H2X_STREAM_SEEN = 4;
+# The connection ended under the exchange.
+const _SANDHI_H2X_CONN_FAILED = 8;
+
+# The reader's state block, `_H2RX_SIZE` bytes on the reader's stack.
+const _H2RX_SID      = 0;
+const _H2RX_PHASE    = 8;
+const _H2RX_BLK_OPEN = 16;
+const _H2RX_BLK_ES   = 24;
+const _H2RX_HB       = 32;
+const _H2RX_HB_LEN   = 48;
+const _H2RX_HB_TOTAL = 56;
+const _H2RX_BD       = 64;
+const _H2RX_BODY_LEN = 80;
+const _H2RX_MAX_BODY = 88;
+const _H2RX_STATUS   = 96;
+const _H2RX_HEADERS  = 104;
+const _H2RX_LIST     = 112;
+const _H2RX_UNACKED  = 120;
+const _H2RX_IDLE     = 128;
+const _H2RX_INFO     = 136;
+const _H2RX_N1XX     = 144;
+const _H2RX_FAIL     = 152;
+const _H2RX_MSG      = 160;
+const _H2RX_IS_HEAD  = 168;
+const _H2RX_FRAG     = 176;
+const _H2RX_SIZE     = 184;
+# Reader phase: the final response's headers are still to come.
+const _H2RX_PH_HEAD = 0;
+# Reader phase: the final headers are in; DATA or the trailers follow.
+const _H2RX_PH_BODY = 1;
+# Reader phase: the stream has ended.
+const _H2RX_PH_DONE = 2;
 
 # ================================================================
 # Helpers
 # ================================================================
 
 # Parse the :status pseudo-header value (cstr like "200") to an int.
-# Returns 0 on malformed.
+# Returns 0 on malformed. 1.14.1 — exactly three digits, 100..999 (RFC 9110
+# §15); through 1.14.0 any digit string was taken ("0200", "2000").
 fn _h2_parse_status(s): i64 {
     if (s == 0) { return 0; }
     var n = 0;
@@ -60,9 +136,11 @@ fn _h2_parse_status(s): i64 {
     while (load8(s + i) != 0) {
         var c = load8(s + i);
         if (c < 48 || c > 57) { return 0; }
+        if (i == 3) { return 0; }
         n = n * 10 + (c - 48);
         i = i + 1;
     }
+    if (i != 3 || n < 100) { return 0; }
     return n;
 }
 
@@ -73,22 +151,68 @@ fn _h2_is_pseudo(name): bool {
     return false;
 }
 
-# Append `n` bytes from `src` to `dst+dst_off`. Caller pre-allocated.
-fn _h2_buf_append(dst, dst_off, src, n): i64 {
+# 1 when `name` is a field name an h2 message may carry (RFC 9113 §8.2.1):
+# not empty, and no octet that is a control, a space, upper case, a colon,
+# DEL or past 0x7f. 1.14.1
+fn _h2_field_name_ok(name): bool {
+    if (name == 0 || load8(name) == 0) { return false; }
     var i = 0;
-    while (i < n) {
-        store8(dst + dst_off + i, load8(src + i));
+    while (load8(name + i) != 0) {
+        var c = load8(name + i);
+        if (c <= 32 || c >= 127 || c == 58) { return false; }
+        if (c >= 65 && c <= 90) { return false; }
         i = i + 1;
     }
+    return true;
+}
+
+# 1 when `name` is a connection-specific field, which no h2 response may
+# carry (RFC 9113 §8.2.2). 1.14.1
+fn _h2_field_is_conn_specific(name): bool {
+    if (streq(name, "connection") == 1)        { return true; }
+    if (streq(name, "keep-alive") == 1)        { return true; }
+    if (streq(name, "proxy-connection") == 1)  { return true; }
+    if (streq(name, "transfer-encoding") == 1) { return true; }
+    if (streq(name, "upgrade") == 1)           { return true; }
+    if (streq(name, "te") == 1)                { return true; }
+    return false;
+}
+
+# Append `n` bytes from `src` to `dst+dst_off`. Caller pre-allocated.
+fn _h2_buf_append(dst, dst_off, src, n): i64 {
+    if (n > 0) { memcpy(dst + dst_off, src, n); }
     return dst_off + n;
 }
 
-# Decode the accumulated HEADERS block into `headers_out`, allocating
-# every transient cell + decoded name/value cstr from `a`. Returns
-# status (0 on bad/missing), or `_SANDHI_H2_ERR_HDR_LIST` when the
-# decoded list outgrows `_SANDHI_H2_HDR_LIST_CAP`; the HPACK decode
-# dynamic-table side effects also route through `a` (see hpack.cyr's
-# decode_field_a).
+# Grow the buffer described by `cell` ({ptr @0, capacity @8}, the capacity
+# not counting the `extra` bytes the allocation carries past it) through `a`
+# until it holds `need` bytes, doubling, never past `max`. 1 when it holds
+# them, 0 when `need` is over `max`, -1 when the allocator refused. 1.14.1
+fn _h2_buf_reserve_a(a, cell, need, max, extra): i64 {
+    var cap = load64(cell + 8);
+    if (need <= cap) { return 1; }
+    if (need > max) { return 0; }
+    var ncap = cap * 2;
+    if (ncap < need) { ncap = need; }
+    if (ncap > max) { ncap = max; }
+    var nb = realloc_via(a, load64(cell), cap + extra, ncap + extra);
+    if (nb == 0) { return 0 - 1; }
+    store64(cell, nb);
+    store64(cell + 8, ncap);
+    return 1;
+}
+
+# Decode one header block into `headers_out`, allocating every decoded
+# name/value cstr from `a`; the HPACK decode table's side effects are the
+# conn's (see hpack.cyr's decode_field_a). `trailers` 0: a response block,
+# which must carry exactly one 3-digit :status before its fields; answers
+# that status. `trailers` 1: a trailer block, which may carry no
+# pseudo-header and whose fields RFC 9110 §6.5.1 keeps out of trailers are
+# dropped; answers 1. Either answers 0 for a malformed block, or
+# `_SANDHI_H2_ERR_HDR_LIST` when the decoded list, counted on from
+# `list_cell` across the exchange's blocks, outgrows
+# `_SANDHI_H2_HDR_LIST_CAP`. A Dynamic Table Size Update is taken only
+# before the block's first field, and at most two (RFC 7541 §4.2).
 #
 # 1.13.7 (CYRIUS-2026-0044) — the decoded list is bounded. Each indexed
 # reference copies a table entry of up to 4 KiB, so through 1.13.6 a
@@ -96,36 +220,58 @@ fn _h2_buf_append(dst, dst_off, src, n): i64 {
 # with the decode table grown past 4096), kept for the life of the process
 # on the default allocator. Counting stops the decode at the field that
 # crosses the cap.
-fn _h2_decode_response_headers_a(a, h2c, hblock, hblock_len, headers_out): i64 {
+fn _h2_decode_block_a(a, h2c, hblock, hblock_len, headers_out, trailers, list_cell): i64 {
     var dec = sandhi_h2_conn_dec_table(h2c);
-    var off = alloc_via(a, 8);
-    var no  = alloc_via(a, 8);
-    var vo  = alloc_via(a, 8);
-    if (off == 0 || no == 0 || vo == 0) { return 0; }
-    store64(off, 0);
+    var cells[24];
+    store64(&cells, 0);
     var status = 0;
-    var list_size = 0;
-    while (load64(off) < hblock_len) {
-        var r = sandhi_hpack_decode_field_a(a, dec, hblock, hblock_len, off, no, vo);
+    var n_status = 0;
+    var fields = 0;
+    var regular = 0;
+    var updates = 0;
+    var list_size = load64(list_cell);
+    while (load64(&cells) < hblock_len) {
+        var r = sandhi_hpack_decode_field_a(a, dec, hblock, hblock_len, &cells, &cells + 8, &cells + 16);
         if (r < 0) { return 0; }
         if (r == _SANDHI_HPACK_TBL_UPDATE) {
-            # Dynamic-table-size-update — already applied to the
-            # decode table by sandhi_hpack_decode_field_a.
+            # Already applied to the decode table by decode_field_a.
+            updates = updates + 1;
+            if (fields > 0 || updates > 2) { return 0; }
         } else {
-            var name = load64(no);
-            var value = load64(vo);
+            fields = fields + 1;
+            var name = load64(&cells + 8);
+            var value = load64(&cells + 16);
             list_size = list_size + strlen(name) + strlen(value) + 32;
+            store64(list_cell, list_size);
             if (list_size > _SANDHI_H2_HDR_LIST_CAP) { return _SANDHI_H2_ERR_HDR_LIST; }
             if (_h2_is_pseudo(name) == 1) {
-                if (streq(name, ":status") == 1) {
-                    status = _h2_parse_status(value);
-                }
+                if (trailers == 1 || regular > 0) { return 0; }
+                if (streq(name, ":status") == 0) { return 0; }
+                n_status = n_status + 1;
+                status = _h2_parse_status(value);
+                if (status == 0 || n_status > 1) { return 0; }
             } else {
-                sandhi_headers_add_a(a, headers_out, name, value);
+                regular = regular + 1;
+                if (_h2_field_name_ok(name) == 0) { return 0; }
+                if (_h2_field_is_conn_specific(name) == 1) { return 0; }
+                if (trailers == 0 || _sandhi_resp_trailer_forbidden(name) == 0) {
+                    # -1: a CR or LF in the value (headers.cyr refuses it).
+                    if (sandhi_headers_add_a(a, headers_out, name, value) < 0) { return 0; }
+                }
             }
         }
     }
+    if (trailers == 1) { return 1; }
     return status;
+}
+
+# Decode a response header block into `headers_out`: its status, 0 when it
+# is malformed or carries no :status, or `_SANDHI_H2_ERR_HDR_LIST` past
+# `_SANDHI_H2_HDR_LIST_CAP` (see `_h2_decode_block_a`).
+fn _h2_decode_response_headers_a(a, h2c, hblock, hblock_len, headers_out): i64 {
+    var list[8];
+    store64(&list, 0);
+    return _h2_decode_block_a(a, h2c, hblock, hblock_len, headers_out, 0, &list);
 }
 
 fn _h2_decode_response_headers(h2c, hblock, hblock_len, headers_out): i64 {
@@ -136,14 +282,15 @@ fn _h2_decode_response_headers(h2c, hblock, hblock_len, headers_out): i64 {
 # Connection-level frame handlers
 # ================================================================
 
-# Returns 0 on success, negative on send-fail. Scratch and the ACK frame
-# come from `a` (1.13.6; through 1.13.5 they went on the global heap).
+# Returns 0 on success, negative on a malformed SETTINGS or a failed ACK.
+# The ACK goes out from the stack (1.14.1; 1.13.6 took scratch and the ACK
+# frame from `a`, through 1.13.5 the global heap).
 fn _h2_handle_settings_a(a, h2c, hdr, payload): i64 {
     var flags = sandhi_h2_hdr_flags(hdr);
     if ((flags & SANDHI_H2_FLAG_ACK) != 0) {
-        # Empty ACK from peer — our SETTINGS got through. Nothing
-        # else to do here; conn struct could record it but the
-        # accessor isn't currently surfaced.
+        # Empty ACK from peer — our SETTINGS got through. One with a payload
+        # is a FRAME_SIZE_ERROR (RFC 9113 §6.5).
+        if (sandhi_h2_hdr_length(hdr) != 0) { return _SANDHI_H2_ERR_MALFORMED; }
         return 0;
     }
     var ar = sandhi_h2_conn_apply_settings_payload_a(a, h2c, payload, sandhi_h2_hdr_length(hdr));
@@ -166,10 +313,9 @@ fn _h2_conn_window_grant(h2c, inc): i64 {
 
 # Send a WINDOW_UPDATE returning `inc` octets on `sid` (0: the connection).
 fn _h2_send_window_update_a(a, h2c, sid, inc): i64 {
-    var pl = alloc_via(a, 4);
-    if (pl == 0) { return _SANDHI_H2_ERR_TRUNCATED; }
-    sandhi_h2_window_update_encode(pl, 0, inc);
-    return sandhi_h2_conn_send_frame_a(a, h2c, SANDHI_H2_FRAME_WINDOW_UPDATE, 0, sid, pl, 4);
+    var pl[8];
+    sandhi_h2_window_update_encode(&pl, 0, inc);
+    return _h2_send_ctl(h2c, SANDHI_H2_FRAME_WINDOW_UPDATE, 0, sid, &pl, 4);
 }
 
 # Count `flen` DATA octets against the connection's receive window, and
@@ -204,7 +350,6 @@ fn _h2_headers_fragment(fflags, payload, flen, off_out): i64 {
 
 fn _h2_handle_ping_a(a, h2c, hdr, payload): i64 {
     var flags = sandhi_h2_hdr_flags(hdr);
-    if ((flags & SANDHI_H2_FLAG_ACK) != 0) { return 0; }
     # 1.9.13 — validate the declared length before echoing it.
     #
     # RFC 7540 §6.7: a PING frame carries exactly 8 octets, and one of any other
@@ -213,10 +358,11 @@ fn _h2_handle_ping_a(a, h2c, hdr, payload): i64 {
     # read past the end of the payload buffer the frame reader sized from that
     # declared length, and an oversized one was silently accepted rather than
     # refused. Small read, but it is an out-of-bounds read a remote peer chooses
-    # the size of, and refusing is also what the spec requires.
+    # the size of, and refusing is also what the spec requires. 1.14.1 — a PING
+    # ACK is held to the same length.
     if (sandhi_h2_hdr_length(hdr) != 8) { return _SANDHI_H2_ERR_MALFORMED; }
-    return sandhi_h2_conn_send_frame_a(a, h2c, SANDHI_H2_FRAME_PING,
-      SANDHI_H2_FLAG_ACK, 0, payload, 8);
+    if ((flags & SANDHI_H2_FLAG_ACK) != 0) { return 0; }
+    return _h2_send_ctl(h2c, SANDHI_H2_FRAME_PING, SANDHI_H2_FLAG_ACK, 0, payload, 8);
 }
 
 fn _h2_handle_ping(h2c, hdr, payload): i64 {
@@ -224,164 +370,400 @@ fn _h2_handle_ping(h2c, hdr, payload): i64 {
 }
 
 # ================================================================
-# Public: receive a complete response on `stream_id`
+# The reader's frame steps (1.14.1)
 # ================================================================
 
-# Receive a complete h2 response on `stream_id`, allocating the
-# header-block scratch, body buffer, per-frame result cell, decoded
-# headers + body, and resp struct from `a`. The recv path is one of
-# the heaviest alloc sites in the codebase (a 1 MB body buffer + per-
-# frame 16-byte result cells in a tight loop) — routing through `a`
-# lets a per-request arena reset reclaim everything in one shot.
-fn sandhi_h2_response_recv_a(a, h2c, stream_id): i64 {
-    var hblock = alloc_via(a, _SANDHI_H2_HBLOCK_CAP);
-    var hblock_len = 0;
+# Fail the exchange in the reader's state `rs` with `kind` (and `msg`, or
+# 0). Answers -1.
+fn _h2_rx_fail(rs, kind, msg): i64 {
+    if (load64(rs + _H2RX_FAIL) == SANDHI_OK) {
+        store64(rs + _H2RX_FAIL, kind);
+        store64(rs + _H2RX_MSG, msg);
+    }
+    return 0 - 1;
+}
+
+# Fail on the sentinel `code` from a frame handler or a frame read. The
+# conn failing is CONNECT before any of the answer arrived, and PROTOCOL
+# once it had begun (the answer is cut short), as the HTTP/1.1 path reports
+# a truncated body.
+fn _h2_rx_fail_code(rs, code): i64 {
+    if (code == _SANDHI_H2_ERR_IO) {
+        var info = load64(rs + _H2RX_INFO) | _SANDHI_H2X_CONN_FAILED;
+        store64(rs + _H2RX_INFO, info);
+        if ((info & _SANDHI_H2X_STREAM_SEEN) != 0) {
+            return _h2_rx_fail(rs, SANDHI_ERR_PROTOCOL, "h2: the connection closed in the middle of the response");
+        }
+    }
+    return _h2_rx_fail(rs, _h2_err_kind(code), 0);
+}
+
+# Count a frame that carried nothing for the exchange. 0, or -1 past
+# `_SANDHI_H2_IDLE_FRAME_CAP`.
+fn _h2_rx_idle(rs): i64 {
+    var n = load64(rs + _H2RX_IDLE) + 1;
+    store64(rs + _H2RX_IDLE, n);
+    if (n > _SANDHI_H2_IDLE_FRAME_CAP) {
+        return _h2_rx_fail(rs, SANDHI_ERR_PROTOCOL,
+          "h2: the peer sent more than 1000 frames that carry nothing for the exchange");
+    }
+    return 0;
+}
+
+# A response header block is complete: the final response's headers, or an
+# informational response (discarded). 0 to read on, 1 when the stream ended.
+fn _h2_rx_head_block_a(a, h2c, rs): i64 {
+    var hl = sandhi_headers_new_a(a);
+    if (hl == 0) { return _h2_rx_fail(rs, SANDHI_ERR_INTERNAL, 0); }
+    var st = _h2_decode_block_a(a, h2c, load64(rs + _H2RX_HB), load64(rs + _H2RX_HB_LEN), hl, 0, rs + _H2RX_LIST);
+    if (st == _SANDHI_H2_ERR_HDR_LIST) {
+        return _h2_rx_fail(rs, SANDHI_ERR_PROTOCOL, "h2: the response header list exceeds 65536 octets");
+    }
+    if (st <= 0) { return _h2_rx_fail(rs, SANDHI_ERR_PROTOCOL, "h2: a malformed response header block"); }
+    if (st < 200) {
+        # 1xx: no END_STREAM (RFC 9113 §8.1), and no 101 (§8.6).
+        if (st == 101 || load64(rs + _H2RX_BLK_ES) == 1) {
+            return _h2_rx_fail(rs, SANDHI_ERR_PROTOCOL, "h2: a malformed informational response");
+        }
+        store64(rs + _H2RX_N1XX, load64(rs + _H2RX_N1XX) + 1);
+        if (load64(rs + _H2RX_N1XX) > _SANDHI_H2_INFO_CAP) {
+            return _h2_rx_fail(rs, SANDHI_ERR_PROTOCOL, "h2: more than 16 informational responses");
+        }
+        return 0;
+    }
+    store64(rs + _H2RX_HEADERS, hl);
+    store64(rs + _H2RX_STATUS, st);
+    store64(rs + _H2RX_PHASE, _H2RX_PH_BODY);
+    # A declared length past the cap fails now, as on the HTTP/1.1 path.
+    var cl = sandhi_headers_get(hl, "content-length");
+    if (cl != 0) {
+        var n = _sandhi_resp_parse_clen(cl);
+        if (n < 0) { return _h2_rx_fail(rs, SANDHI_ERR_PROTOCOL, 0); }
+        if (n > load64(rs + _H2RX_MAX_BODY) && load64(rs + _H2RX_IS_HEAD) == 0
+          && st != 204 && st != 304) {
+            return _h2_rx_fail(rs, SANDHI_ERR_PROTOCOL,
+              _sandhi_http_cap_msg_a(a, n, load64(rs + _H2RX_MAX_BODY)));
+        }
+    }
+    if (load64(rs + _H2RX_BLK_ES) == 1) {
+        store64(rs + _H2RX_PHASE, _H2RX_PH_DONE);
+        return 1;
+    }
+    return 0;
+}
+
+# A header block is complete (END_HEADERS): decode it. 0 to read on, 1 when
+# the stream ended, -1 on failure.
+fn _h2_rx_block_done_a(a, h2c, rs): i64 {
+    store64(rs + _H2RX_BLK_OPEN, 0);
+    if (load64(rs + _H2RX_PHASE) == _H2RX_PH_HEAD) { return _h2_rx_head_block_a(a, h2c, rs); }
+    # The trailers: they end the stream (RFC 9113 §8.1).
+    if (load64(rs + _H2RX_BLK_ES) == 0) {
+        return _h2_rx_fail(rs, SANDHI_ERR_PROTOCOL, "h2: a trailer block that does not end the stream");
+    }
+    var r = _h2_decode_block_a(a, h2c, load64(rs + _H2RX_HB), load64(rs + _H2RX_HB_LEN),
+      load64(rs + _H2RX_HEADERS), 1, rs + _H2RX_LIST);
+    if (r == _SANDHI_H2_ERR_HDR_LIST) {
+        return _h2_rx_fail(rs, SANDHI_ERR_PROTOCOL, "h2: the response header list exceeds 65536 octets");
+    }
+    if (r <= 0) { return _h2_rx_fail(rs, SANDHI_ERR_PROTOCOL, "h2: a malformed trailer block"); }
+    store64(rs + _H2RX_PHASE, _H2RX_PH_DONE);
+    return 1;
+}
+
+# Add `n` octets of header block at `frag` to the open block; on
+# END_HEADERS decode it.
+fn _h2_rx_block_bytes_a(a, h2c, rs, frag, n, fflags): i64 {
+    var total = load64(rs + _H2RX_HB_TOTAL) + n;
+    if (total > _SANDHI_H2_HBLOCK_CAP) {
+        return _h2_rx_fail(rs, SANDHI_ERR_PROTOCOL, "h2: the response header block exceeds 65536 octets");
+    }
+    var len = load64(rs + _H2RX_HB_LEN);
+    var hr = _h2_buf_reserve_a(a, rs + _H2RX_HB, len + n, _SANDHI_H2_HBLOCK_CAP, 0);
+    if (hr < 0) { return _h2_rx_fail(rs, SANDHI_ERR_INTERNAL, 0); }
+    if (hr == 0) {
+        return _h2_rx_fail(rs, SANDHI_ERR_PROTOCOL, "h2: the response header block exceeds 65536 octets");
+    }
+    store64(rs + _H2RX_HB_LEN, _h2_buf_append(load64(rs + _H2RX_HB), len, frag, n));
+    store64(rs + _H2RX_HB_TOTAL, total);
+    if ((fflags & SANDHI_H2_FLAG_END_HEADERS) != 0) { return _h2_rx_block_done_a(a, h2c, rs); }
+    if (n == 0) { return _h2_rx_idle(rs); }
+    return 0;
+}
+
+# A DATA frame. 0 to read on, 1 when the stream ended, -1 on failure.
+fn _h2_rx_data_a(a, h2c, rs, fflags, fsid, payload, flen): i64 {
+    if (fsid != load64(rs + _H2RX_SID)) {
+        return _h2_rx_fail(rs, SANDHI_ERR_PROTOCOL, "h2: DATA on a stream with no exchange");
+    }
+    store64(rs + _H2RX_INFO, load64(rs + _H2RX_INFO) | _SANDHI_H2X_STREAM_SEEN);
+    var wr = _h2_conn_data_received_a(a, h2c, flen);
+    if (wr < 0) { return _h2_rx_fail_code(rs, wr); }
+    if (load64(rs + _H2RX_PHASE) != _H2RX_PH_BODY) {
+        return _h2_rx_fail(rs, SANDHI_ERR_PROTOCOL, "h2: DATA outside the response body");
+    }
+    # PADDED flag means the first byte is a pad-length
+    # and that many trailing bytes are pad. RFC 7540 §6.1.
+    var data_off = 0;
+    var data_len = flen;
+    if ((fflags & SANDHI_H2_FLAG_PADDED) != 0) {
+        if (flen < 1) { return _h2_rx_fail(rs, SANDHI_ERR_PROTOCOL, 0); }
+        var pad = load8(payload);
+        if (1 + pad > flen) { return _h2_rx_fail(rs, SANDHI_ERR_PROTOCOL, 0); }
+        data_off = 1;
+        data_len = flen - 1 - pad;
+    }
+    var max_body = load64(rs + _H2RX_MAX_BODY);
+    var body_len = load64(rs + _H2RX_BODY_LEN);
+    var br = _h2_buf_reserve_a(a, rs + _H2RX_BD, body_len + data_len, max_body, 1);
+    if (br < 0) { return _h2_rx_fail(rs, SANDHI_ERR_INTERNAL, 0); }
+    if (br == 0) {
+        return _h2_rx_fail(rs, SANDHI_ERR_PROTOCOL, _sandhi_http_cap_msg_a(a, 0 - 1, max_body));
+    }
+    store64(rs + _H2RX_BODY_LEN, _h2_buf_append(load64(rs + _H2RX_BD), body_len, payload + data_off, data_len));
+    if ((fflags & SANDHI_H2_FLAG_END_STREAM) != 0) {
+        store64(rs + _H2RX_PHASE, _H2RX_PH_DONE);
+        return 1;
+    }
+    if (flen == 0) { return _h2_rx_idle(rs); }
+    # The stream's window, returned likewise while it stays open.
+    var un = load64(rs + _H2RX_UNACKED) + flen;
+    if (un >= _SANDHI_H2_WINDOW_RETURN_AT) {
+        var sr = _h2_send_window_update_a(a, h2c, fsid, un);
+        if (sr < 0) { return _h2_rx_fail_code(rs, sr); }
+        un = 0;
+    }
+    store64(rs + _H2RX_UNACKED, un);
+    return 0;
+}
+
+# A HEADERS frame: open a header block on our stream.
+fn _h2_rx_headers_a(a, h2c, rs, fflags, fsid, payload, flen): i64 {
+    if (fsid != load64(rs + _H2RX_SID)) {
+        return _h2_rx_fail(rs, SANDHI_ERR_PROTOCOL, "h2: HEADERS on a stream with no exchange");
+    }
+    store64(rs + _H2RX_INFO, load64(rs + _H2RX_INFO) | _SANDHI_H2X_STREAM_SEEN);
+    if (load64(rs + _H2RX_PHASE) == _H2RX_PH_DONE) { return _h2_rx_fail(rs, SANDHI_ERR_PROTOCOL, 0); }
+    var n = _h2_headers_fragment(fflags, payload, flen, rs + _H2RX_FRAG);
+    if (n < 0) { return _h2_rx_fail(rs, SANDHI_ERR_PROTOCOL, 0); }
+    store64(rs + _H2RX_BLK_OPEN, 1);
+    store64(rs + _H2RX_HB_LEN, 0);
+    store64(rs + _H2RX_BLK_ES, 0);
+    if ((fflags & SANDHI_H2_FLAG_END_STREAM) != 0) { store64(rs + _H2RX_BLK_ES, 1); }
+    return _h2_rx_block_bytes_a(a, h2c, rs, payload + load64(rs + _H2RX_FRAG), n, fflags);
+}
+
+# A GOAWAY: the conn takes no further exchange. A graceful one (NO_ERROR)
+# whose last-stream-id covers our stream lets the stream finish (RFC 9113
+# §6.8); one that does not cover it says the request was not processed.
+fn _h2_rx_goaway(h2c, rs, payload, flen): i64 {
+    store64(h2c + SANDHI_H2_CONN_OFF_GOAWAY, 1);
+    var cells[16];
+    if (sandhi_h2_goaway_decode(payload, flen, 0, &cells, &cells + 8) < 0) {
+        return _h2_rx_fail(rs, SANDHI_ERR_PROTOCOL, 0);
+    }
+    var info = load64(rs + _H2RX_INFO) | _SANDHI_H2X_CONN_FAILED;
+    if (load64(&cells) < load64(rs + _H2RX_SID)) {
+        store64(rs + _H2RX_INFO, info | _SANDHI_H2X_UNPROCESSED);
+        return _h2_rx_fail(rs, SANDHI_ERR_REMOTE, "h2: the peer is going away and did not process the request");
+    }
+    if (load64(&cells + 8) != 0) {
+        store64(rs + _H2RX_INFO, info);
+        return _h2_rx_fail(rs, SANDHI_ERR_REMOTE, 0);
+    }
+    return 0;
+}
+
+# A RST_STREAM. On our stream it ends the exchange (REFUSED_STREAM: the
+# request was not processed, RFC 9113 §8.7); on another it is ignored.
+fn _h2_rx_rst(rs, fsid, payload, flen): i64 {
+    if (fsid == 0 || flen != 4) { return _h2_rx_fail(rs, SANDHI_ERR_PROTOCOL, 0); }
+    if (fsid != load64(rs + _H2RX_SID)) { return _h2_rx_idle(rs); }
+    var info = load64(rs + _H2RX_INFO) | _SANDHI_H2X_STREAM_SEEN;
+    if (sandhi_h2_rst_stream_decode(payload, flen, 0) == SANDHI_H2_ERR_REFUSED_STREAM) {
+        info = info | _SANDHI_H2X_UNPROCESSED;
+    }
+    store64(rs + _H2RX_INFO, info);
+    return _h2_rx_fail(rs, SANDHI_ERR_REMOTE, 0);
+}
+
+# One frame for the reader state `rs`. 0 to read on, 1 when the stream
+# ended, -1 on failure (the kind in the state). The response's own frames and
+# the connection's are handled here; the frame's bytes are not kept.
+fn _h2_rx_frame_a(a, h2c, rs, hdr, payload): i64 {
+    var ftype = sandhi_h2_hdr_type(hdr);
+    var fflags = sandhi_h2_hdr_flags(hdr);
+    var fsid = sandhi_h2_hdr_stream_id(hdr);
+    var flen = sandhi_h2_hdr_length(hdr);
+    if (load64(rs + _H2RX_BLK_OPEN) == 1) {
+        # §6.10: a block in progress admits only its CONTINUATION frames.
+        if (ftype != SANDHI_H2_FRAME_CONTINUATION || fsid != load64(rs + _H2RX_SID)) {
+            return _h2_rx_fail(rs, SANDHI_ERR_PROTOCOL, "h2: a header block was interrupted");
+        }
+        return _h2_rx_block_bytes_a(a, h2c, rs, payload, flen, fflags);
+    }
+    if (ftype == SANDHI_H2_FRAME_DATA) { return _h2_rx_data_a(a, h2c, rs, fflags, fsid, payload, flen); }
+    if (ftype == SANDHI_H2_FRAME_HEADERS) { return _h2_rx_headers_a(a, h2c, rs, fflags, fsid, payload, flen); }
+    if (ftype == SANDHI_H2_FRAME_CONTINUATION || ftype == SANDHI_H2_FRAME_PUSH_PROMISE) {
+        return _h2_rx_fail(rs, SANDHI_ERR_PROTOCOL, 0);
+    }
+    if (ftype == SANDHI_H2_FRAME_RST_STREAM) { return _h2_rx_rst(rs, fsid, payload, flen); }
+    if (ftype == SANDHI_H2_FRAME_WINDOW_UPDATE) {
+        if (flen != 4) { return _h2_rx_fail(rs, SANDHI_ERR_PROTOCOL, 0); }
+        if (fsid == 0) {
+            if (_h2_conn_window_grant(h2c, sandhi_h2_window_update_decode(payload, flen, 0)) < 0) {
+                return _h2_rx_fail(rs, SANDHI_ERR_PROTOCOL, 0);
+            }
+            return 0;
+        }
+        # Our stream's send window: nothing more is sent on it. Another
+        # stream's carries nothing.
+        if (fsid == load64(rs + _H2RX_SID)) { return 0; }
+        return _h2_rx_idle(rs);
+    }
+    if (ftype == SANDHI_H2_FRAME_GOAWAY) {
+        if (fsid != 0) { return _h2_rx_fail(rs, SANDHI_ERR_PROTOCOL, 0); }
+        return _h2_rx_goaway(h2c, rs, payload, flen);
+    }
+    if (ftype == SANDHI_H2_FRAME_SETTINGS || ftype == SANDHI_H2_FRAME_PING) {
+        if (fsid != 0) { return _h2_rx_fail(rs, SANDHI_ERR_PROTOCOL, 0); }
+        var hr = 0;
+        if (ftype == SANDHI_H2_FRAME_SETTINGS) { hr = _h2_handle_settings_a(a, h2c, hdr, payload); }
+        else { hr = _h2_handle_ping_a(a, h2c, hdr, payload); }
+        if (hr < 0) { return _h2_rx_fail_code(rs, hr); }
+        return _h2_rx_idle(rs);
+    }
+    if (ftype == SANDHI_H2_FRAME_PRIORITY) {
+        if (fsid == 0 || flen != 5) { return _h2_rx_fail(rs, SANDHI_ERR_PROTOCOL, 0); }
+    }
+    # PRIORITY, and a frame of a type this endpoint does not know (ignored,
+    # RFC 9113 §4.1).
+    return _h2_rx_idle(rs);
+}
+
+# Set up the reader state `rs` (`_H2RX_SIZE` bytes) for `stream_id`, its
+# buffers from `a`. 0, or -1 on OOM.
+#
+# The header block grows from _SANDHI_H2_HBLOCK_FIRST as it arrives, up to
+# _SANDHI_H2_HBLOCK_CAP (the decoded list's own bound); the body grows from
+# _SANDHI_H2_BODY_FIRST up to `max_body`: the request's max_response_bytes on
+# the `_auto` path, _SANDHI_H2_BODY_CAP on the manual `sandhi_h2_request`.
+# 1.14.1 — through 1.14.0 both were reserved whole before the first frame
+# (16 KB and 1 MiB + 1 per exchange) and the body cap ignored
+# max_response_bytes.
+fn _h2_rx_init_a(a, rs, stream_id, max_body, is_head): i64 {
+    var i = 0;
+    while (i < _H2RX_SIZE) { store64(rs + i, 0); i = i + 8; }
+    store64(rs + _H2RX_SID, stream_id);
+    store64(rs + _H2RX_MAX_BODY, max_body);
+    store64(rs + _H2RX_IS_HEAD, is_head);
+    var first = _SANDHI_H2_BODY_FIRST;
+    if (first > max_body) { first = max_body; }
+    store64(rs + _H2RX_HB, alloc_via(a, _SANDHI_H2_HBLOCK_FIRST));
+    store64(rs + _H2RX_HB + 8, _SANDHI_H2_HBLOCK_FIRST);
     # 1.9.12 — `+ 1` so the NUL terminator is always writable.
     #
     # The public contract (src/http/response.cyr's struct doc, and
     # docs/guides/getting-started.md) says `sandhi_http_body(r)` is
     # NUL-terminated, and both HTTP/1.1 producers honour it by allocating
     # `len + 1` (`_sandhi_resp_body_copy_a`, `_sandhi_resp_decode_chunked_a`).
-    # h2 allocated exactly the cap, and the accumulator admits `body_len ==
-    # _SANDHI_H2_BODY_CAP` (its guard is strictly-greater), so a body of exactly
-    # 1 MiB left the terminator unwritten — correctly, since writing it would
-    # have been the out-of-bounds store the guard below exists to prevent — and
-    # handed a NON-terminated buffer to a caller told it was terminated. One
-    # extra byte removes the special case entirely.
-    var body = alloc_via(a, _SANDHI_H2_BODY_CAP + 1);
-    if (hblock == 0 || body == 0) { return _sandhi_resp_err_a(a, SANDHI_ERR_INTERNAL); }
-    var body_len = 0;
-    var headers_complete = 0;
-    var stream_complete = 0;
-    var fail_kind = SANDHI_OK;
-    var stream_unacked = 0;
-    var frag_off = alloc_via(a, 8);
-    if (frag_off == 0) { return _sandhi_resp_err_a(a, SANDHI_ERR_INTERNAL); }
+    # h2 allocated exactly the cap, and the accumulator admits a body of the
+    # cap's length, so a body of exactly 1 MiB left the terminator unwritten
+    # and handed a NON-terminated buffer to a caller told it was terminated.
+    # One extra byte, kept through every growth, removes the special case.
+    store64(rs + _H2RX_BD, alloc_via(a, first + 1));
+    store64(rs + _H2RX_BD + 8, first);
+    if (load64(rs + _H2RX_HB) == 0 || load64(rs + _H2RX_BD) == 0) { return 0 - 1; }
+    return 0;
+}
 
-    while (stream_complete == 0 && fail_kind == SANDHI_OK) {
-        var result = alloc_via(a, 16);
-        if (result == 0) { fail_kind = SANDHI_ERR_INTERNAL; }
-        var n = 0;
-        if (result != 0) { n = sandhi_h2_conn_recv_frame_a(a, h2c, result); }
-        if (n == _SANDHI_H2_ERR_TIMEOUT) { fail_kind = SANDHI_ERR_TIMEOUT; }
-        elif (n < 0) { fail_kind = SANDHI_ERR_PROTOCOL; }
-        elif (result != 0) {
-            var hdr = load64(result + 0);
-            var payload = load64(result + 8);
-            var ftype = sandhi_h2_hdr_type(hdr);
-            var fflags = sandhi_h2_hdr_flags(hdr);
-            var fsid = sandhi_h2_hdr_stream_id(hdr);
-            var flen = sandhi_h2_hdr_length(hdr);
-
-            if (ftype == SANDHI_H2_FRAME_SETTINGS && fsid == 0) {
-                if (_h2_handle_settings_a(a, h2c, hdr, payload) < 0) {
-                    fail_kind = SANDHI_ERR_CONNECT;
-                }
-            } elif (ftype == SANDHI_H2_FRAME_PING && fsid == 0) {
-                if (_h2_handle_ping_a(a, h2c, hdr, payload) < 0) {
-                    fail_kind = SANDHI_ERR_CONNECT;
-                }
-            } elif (ftype == SANDHI_H2_FRAME_GOAWAY && fsid == 0) {
-                store64(h2c + SANDHI_H2_CONN_OFF_GOAWAY, 1);
-                fail_kind = SANDHI_ERR_REMOTE;
-            } elif (ftype == SANDHI_H2_FRAME_WINDOW_UPDATE && fsid == 0) {
-                if (flen != 4) { fail_kind = SANDHI_ERR_PROTOCOL; }
-                elif (_h2_conn_window_grant(h2c, sandhi_h2_window_update_decode(payload, flen, 0)) < 0) {
-                    fail_kind = SANDHI_ERR_PROTOCOL;
-                }
-            } elif (ftype == SANDHI_H2_FRAME_PUSH_PROMISE) {
-                fail_kind = SANDHI_ERR_PROTOCOL;
-            } elif (ftype == SANDHI_H2_FRAME_RST_STREAM && fsid == stream_id) {
-                fail_kind = SANDHI_ERR_REMOTE;
-            } elif (ftype == SANDHI_H2_FRAME_HEADERS && fsid == stream_id) {
-                var flen2 = _h2_headers_fragment(fflags, payload, flen, frag_off);
-                if (flen2 < 0 || hblock_len + flen2 > _SANDHI_H2_HBLOCK_CAP) {
-                    fail_kind = SANDHI_ERR_PROTOCOL;
-                } else {
-                    hblock_len = _h2_buf_append(hblock, hblock_len, payload + load64(frag_off), flen2);
-                    if ((fflags & SANDHI_H2_FLAG_END_HEADERS) != 0) {
-                        headers_complete = 1;
-                    }
-                    if ((fflags & SANDHI_H2_FLAG_END_STREAM) != 0) {
-                        stream_complete = 1;
-                    }
-                }
-            } elif (ftype == SANDHI_H2_FRAME_CONTINUATION && fsid == stream_id) {
-                if (hblock_len + flen > _SANDHI_H2_HBLOCK_CAP) {
-                    fail_kind = SANDHI_ERR_PROTOCOL;
-                } else {
-                    hblock_len = _h2_buf_append(hblock, hblock_len, payload, flen);
-                    if ((fflags & SANDHI_H2_FLAG_END_HEADERS) != 0) {
-                        headers_complete = 1;
-                    }
-                }
-            } elif (ftype == SANDHI_H2_FRAME_DATA && fsid != stream_id) {
-                if (_h2_conn_data_received_a(a, h2c, flen) < 0) { fail_kind = SANDHI_ERR_PROTOCOL; }
-            } elif (ftype == SANDHI_H2_FRAME_DATA && fsid == stream_id) {
-                if (_h2_conn_data_received_a(a, h2c, flen) < 0) { fail_kind = SANDHI_ERR_PROTOCOL; }
-                # PADDED flag means the first byte is a pad-length
-                # and that many trailing bytes are pad. RFC 7540 §6.1.
-                var data_off = 0;
-                var data_len = flen;
-                if ((fflags & SANDHI_H2_FLAG_PADDED) != 0) {
-                    if (flen < 1) { fail_kind = SANDHI_ERR_PROTOCOL; }
-                    else {
-                        var pad = load8(payload);
-                        if (1 + pad > flen) { fail_kind = SANDHI_ERR_PROTOCOL; }
-                        else {
-                            data_off = 1;
-                            data_len = flen - 1 - pad;
-                        }
-                    }
-                }
-                if (fail_kind == SANDHI_OK) {
-                    if (body_len + data_len > _SANDHI_H2_BODY_CAP) {
-                        fail_kind = SANDHI_ERR_PROTOCOL;
-                    } else {
-                        body_len = _h2_buf_append(body, body_len, payload + data_off, data_len);
-                        if ((fflags & SANDHI_H2_FLAG_END_STREAM) != 0) {
-                            stream_complete = 1;
-                        } else {
-                            # The stream's window, returned likewise while it stays open.
-                            stream_unacked = stream_unacked + flen;
-                            if (stream_unacked >= _SANDHI_H2_WINDOW_RETURN_AT) {
-                                if (_h2_send_window_update_a(a, h2c, stream_id, stream_unacked) < 0) {
-                                    fail_kind = SANDHI_ERR_PROTOCOL;
-                                }
-                                stream_unacked = 0;
-                            }
-                        }
-                    }
-                }
-            }
-            # PRIORITY / stream WINDOW_UPDATE / other-stream frames:
-            # silently ignored. Bite 6 changes that for multiplex.
+# The response once the reader is done: its failure, or the response with
+# its length checked against a content-length (S5-13). A stream that has
+# not ended (the frames stopped short of it) is PROTOCOL.
+fn _h2_rx_finish_a(a, rs): i64 {
+    var fk = load64(rs + _H2RX_FAIL);
+    if (fk != SANDHI_OK) {
+        if (load64(rs + _H2RX_MSG) != 0) { return _sandhi_resp_err_msg_a(a, fk, load64(rs + _H2RX_MSG)); }
+        return _sandhi_resp_err_a(a, fk);
+    }
+    if (load64(rs + _H2RX_PHASE) != _H2RX_PH_DONE) { return _sandhi_resp_err_a(a, SANDHI_ERR_PROTOCOL); }
+    var headers = load64(rs + _H2RX_HEADERS);
+    var status = load64(rs + _H2RX_STATUS);
+    var body_len = load64(rs + _H2RX_BODY_LEN);
+    var is_head = load64(rs + _H2RX_IS_HEAD);
+    if (sandhi_headers_smuggle_dup(headers) == 1) { return _sandhi_resp_err_a(a, SANDHI_ERR_PROTOCOL); }
+    var cl = sandhi_headers_get(headers, "content-length");
+    if (cl != 0 && is_head != 1 && status != 204 && status != 304) {
+        var n = _sandhi_resp_parse_clen(cl);
+        # The manual verbs do not know the method: with no body, a HEAD's
+        # answer cannot be told from a short one, so only a body is checked.
+        if (n < 0 || (n != body_len && (is_head == 0 || body_len > 0))) {
+            return _sandhi_resp_err_msg_a(a, SANDHI_ERR_PROTOCOL,
+              "h2: the response body is not the length its content-length declares");
         }
     }
-
-    if (fail_kind != SANDHI_OK) { return _sandhi_resp_err_a(a, fail_kind); }
-
-    # Decode the accumulated header block.
-    var headers = sandhi_headers_new_a(a);
-    # 1.2.8 OOM guard: `_h2_decode_response_headers_a` calls
-    # `sandhi_headers_add_a(a, headers, ...)` which calls
-    # `vec_push_a(a, h=null, ...)` → SIGSEGV. Bail with INTERNAL.
-    if (headers == 0) { return _sandhi_resp_err_a(a, SANDHI_ERR_INTERNAL); }
-    var status = _h2_decode_response_headers_a(a, h2c, hblock, hblock_len, headers);
-    if (status == _SANDHI_H2_ERR_HDR_LIST) {
-        return _sandhi_resp_err_msg_a(a, SANDHI_ERR_PROTOCOL,
-          "h2: the response header list exceeds 65536 octets");
-    }
-    if (status <= 0) { return _sandhi_resp_err_a(a, SANDHI_ERR_PROTOCOL); }
-
     # Null-terminate body for cstr-style consumers. Unconditional since
-    # 1.9.12 — the buffer is `_SANDHI_H2_BODY_CAP + 1` bytes, so index
+    # 1.9.12 — the buffer always carries one byte past its capacity, so index
     # `body_len` is in bounds even at the cap.
+    var body = load64(rs + _H2RX_BD);
     store8(body + body_len, 0);
     return _sandhi_resp_new_a(a, status, body, body_len, headers, SANDHI_OK);
+}
+
+# ================================================================
+# Public: receive a complete response on `stream_id`
+# ================================================================
+
+# Receive a complete h2 response on `stream_id`, allocating the
+# header-block scratch, body buffer, frame scratch, decoded
+# headers + body, and resp struct from `a`, so a per-request arena reset
+# reclaims everything in one shot. The body may grow to
+# _SANDHI_H2_BODY_CAP (1 MiB).
+fn sandhi_h2_response_recv_a(a, h2c, stream_id): i64 {
+    return _sandhi_h2_response_recv_max_a(a, h2c, stream_id, _SANDHI_H2_BODY_CAP);
+}
+
+# The same with the body bounded by `max_body` bytes (> 0). 1.14.1
+fn _sandhi_h2_response_recv_max_a(a, h2c, stream_id, max_body): i64 {
+    var info[8];
+    store64(&info, 0);
+    return _h2_response_recv_ex_a(a, h2c, stream_id, max_body, 2, &info);
+}
+
+# The reader. `is_head` is 1 when the request was HEAD, 0 when it was not,
+# 2 when the caller does not know; what it learned for a retry goes into
+# the word at `info_cell` (`_SANDHI_H2X_*`). 1.14.1
+fn _h2_response_recv_ex_a(a, h2c, stream_id, max_body, is_head, info_cell): i64 {
+    var rs[184];
+    if (_h2_rx_init_a(a, &rs, stream_id, max_body, is_head) != 0) {
+        return _sandhi_resp_err_a(a, SANDHI_ERR_INTERNAL);
+    }
+    var sc[16];
+    if (_h2_rx_scratch_a(a, &sc) < 0) { return _sandhi_resp_err_a(a, SANDHI_ERR_INTERNAL); }
+    var res[16];
+    while (load64(&rs + _H2RX_PHASE) != _H2RX_PH_DONE && load64(&rs + _H2RX_FAIL) == SANDHI_OK) {
+        var n = _h2_recv_frame_sc(a, h2c, &sc, &res);
+        if (n < 0) { _h2_rx_fail_code(&rs, n); }
+        else { _h2_rx_frame_a(a, h2c, &rs, load64(&res), load64(&res + 8)); }
+    }
+    store64(info_cell, load64(info_cell) | load64(&rs + _H2RX_INFO));
+    return _h2_rx_finish_a(a, &rs);
+}
+
+# What a GOAWAY on the connection means for the exchange on `stream_id`:
+# SANDHI_OK to keep reading when it is graceful (NO_ERROR) and its
+# last-stream-id covers the stream, which the peer then still finishes
+# (RFC 9113 §6.8); SANDHI_ERR_REMOTE when the stream was not covered or the
+# peer reports an error; SANDHI_ERR_PROTOCOL for a malformed payload.
+# 1.14.1 — through 1.14.0 every GOAWAY failed the exchange in flight.
+fn _h2_goaway_kind(payload, flen, stream_id): i64 {
+    var cells[16];
+    if (sandhi_h2_goaway_decode(payload, flen, 0, &cells, &cells + 8) < 0) { return SANDHI_ERR_PROTOCOL; }
+    if (load64(&cells + 8) != 0) { return SANDHI_ERR_REMOTE; }
+    if (load64(&cells) < stream_id) { return SANDHI_ERR_REMOTE; }
+    return SANDHI_OK;
 }
 
 fn sandhi_h2_response_recv(h2c, stream_id): i64 {
     return sandhi_h2_response_recv_a(default_alloc(), h2c, stream_id);
 }
-

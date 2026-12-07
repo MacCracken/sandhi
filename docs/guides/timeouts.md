@@ -12,7 +12,9 @@ sandhi's HTTP client has four independent timeout knobs. Attach them to a reques
 | `write_ms`   | each `send()` via `SO_SNDTIMEO`                     | blocking      |
 | `total_ms`   | monotonic deadline across the whole request/response | no deadline  |
 
-All four are in milliseconds. `0` means "no limit" for that knob.
+All four are in milliseconds. `0` means "no limit" for that knob, and so does a
+negative value (since 1.14.1: through 1.14.0 a negative `read_ms`, `write_ms` or
+`connect_ms` with no `total_ms` failed every fresh request as `SANDHI_ERR_TIMEOUT`).
 
 `connect_ms` engages a non-blocking-connect + `poll()` path when >0. When `0`, the
 kernel's default `SYN` retry can take up to ~75 s on a dropped-SYN blackhole — set
@@ -25,7 +27,10 @@ the underlying syscall returns `EAGAIN`; sandhi maps that to `SANDHI_ERR_TIMEOUT
 deadline before its next syscall. Per-phase knobs clamp against it: the effective
 `connect_ms` is `min(connect_ms, deadline - now)`; if the deadline has already
 passed when a phase is about to start, the request returns `SANDHI_ERR_TIMEOUT`
-without issuing the syscall.
+without issuing the syscall. It bounds the DNS lookup too (not on Windows, whose
+system resolver takes no timeout), and since 1.14.1 the TLS handshake as a whole and
+each TLS read and write as a whole: a server that sends its handshake or a record a byte
+at a time can no longer hold a request past its deadline.
 
 ## Usage
 
@@ -77,7 +82,17 @@ tracing via `sandhi_trace_enable(1)`; spans mark each phase.)
    `deadline - now <= 0`, return `TIMEOUT` without attempting the syscall.
 3. After connect: `SO_RCVTIMEO`/`SO_SNDTIMEO` applied to the fd per `read_ms`/`write_ms`.
 4. On each `recv()` in the response loop: check deadline first; if passed,
-   return `TIMEOUT`.
+   return `TIMEOUT`. Otherwise the socket's `SO_RCVTIMEO` is armed with the time left
+   (or `read_ms`, when sooner).
+
+Over TLS the TLS layer reads and writes whole records, so the knobs act a little
+differently. With `total_ms` set, each TLS read and write (and the handshake) is
+bounded as a whole by what is left of the deadline, and `read_ms` / `write_ms` do not
+apply separately: a peer that stays silent is cut off at `total_ms`, not `read_ms`.
+Without `total_ms`, `read_ms` / `write_ms` bound each socket read and write inside the
+TLS layer, as on plaintext: a slow peer that keeps sending never trips them. (A TLS
+inactivity timeout under a deadline needs a stdlib primitive; it is listed in
+`docs/development/issues/2026-12-07-stdlib-asks-from-the-1-14-1-audit.md`.)
 
 Per-hop reset: when redirect following is enabled, each redirect hop gets a **fresh
 `total_ms` budget** — the deadline is recomputed per hop. If you want a hard
@@ -95,6 +110,12 @@ apply normally — they're set on the fd. `total_ms` still bounds the outer loop
   `connect_ms` tight so a DNS/SYN black-hole still fails fast.
 - **Never-stall server-sent events stream**: use `sandhi_http_stream_opts` with
   the same option shape — `total_ms` bounds the whole stream lifetime, not per-event.
+  Since 1.14.1 it bounds a stream's (and a download's) DNS lookup, connect and TLS
+  handshake too, and a download's `total_ms` bounds each hop as a whole, headers and
+  body.
+- **RPC verbs** (`sandhi_wd_*`, `sandhi_ap_*`, `sandhi_rpc_mcp_*`) take no options and
+  are unbounded by default. Register options for an endpoint with
+  `sandhi_rpc_set_default_options(base_url, opts)` (1.14.1; see `tls-policy.md`).
 
 ## Idle turns on a stream (1.10.5)
 

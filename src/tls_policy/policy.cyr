@@ -78,7 +78,10 @@ fn sandhi_tls_policy_new_default(): i64 {
 }
 
 # Pinned policy allocated from `a`. The caller-supplied hex is dup'd
-# into `a` so the policy is self-contained against arena reset.
+# into `a` so the policy is self-contained against arena reset. The pin is
+# the SHA-256 of the peer's SubjectPublicKeyInfo as 64 hex digits (any case;
+# ':', spaces, tabs and line ends ignored). Any other value (a SHA-1 or a
+# base64 pin) builds a policy that fails every open closed.
 fn sandhi_tls_policy_new_pinned_a(a, spki_hex): i64 {
     var p = _sandhi_tls_policy_empty_a(a);
     if (p == 0) { return 0; }

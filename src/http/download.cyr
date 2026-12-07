@@ -20,9 +20,12 @@
 #
 # Sink contract:
 #   fn sink(ctx, buf, len) -> int
-#     return  1  to keep consuming the body
+#     return >0  to keep consuming the body (the `len` bytes count as
+#                written; 1.14.1: any positive value, so a sink returning
+#                the bytes it wrote works too)
 #     return  0  to stop early, cleanly (stopped_by_cb = 1)
 #     return <0  to abort with an I/O error (err_kind = INTERNAL)
+#   `buf` is lent to the sink: valid until it returns.
 #
 # Result struct (32 bytes):
 #   +0   http_status     (int — final-hop status; 0 if no status seen)
@@ -33,15 +36,20 @@
 # Only a 2xx final response streams to the sink. A non-2xx final (a 4xx,
 # or an unfollowable 3xx) returns its status with err_kind=REMOTE and
 # writes NOTHING to the sink — a download must never splatter an error
-# page into the destination fd.
+# page into the destination fd. Interim 1xx heads are skipped (1.14.1).
+# A body is exactly its Content-Length when one is declared: bytes past
+# it are not written, a malformed one is PROTOCOL (1.14.1).
 #
 # Note: the download path deliberately IGNORES `opts.max_response_bytes`.
 # That field bounds an in-memory body buffer in the buffered client
 # (default 256 KiB); a streaming download has no such buffer, and the
 # whole point here is to lift that bound. A consumer that wants a size
 # ceiling enforces it in the sink (return <0 once too many bytes arrive)
-# or bounds wall-clock via `opts.total_ms`. The timeout matrix + redirect
-# cap + TLS policy ARE honored.
+# or bounds wall-clock via `opts.total_ms`, which bounds each hop as a
+# whole: its DNS lookup, connect, TLS handshake, header block and body
+# (1.14.1; through 1.14.0 the body started a fresh `total_ms`, S6-08). The
+# timeout matrix + redirect cap + TLS policy ARE honored; `max_hops` 0
+# follows no redirect, as the buffered follower does (1.14.1; it meant 10).
 
 enum SandhiDownloadOff {
     SANDHI_DL_OFF_STATUS  = 0;
@@ -64,19 +72,20 @@ const _SANDHI_DL_MAX_HOPS   = 10;
 #   +24  body_sb     (stream-buffer holding bytes already read past the
 #                     header terminator — the start of the body)
 #   +32  chunked     (1 if Transfer-Encoding: chunked)
-#   +40  clen        (Content-Length value, >0 when a positive length was
-#                     declared; 0 when absent / zero / malformed)
+#   +40  clen        (declared Content-Length, or -1 when none was)
 #   +48  err         (SandhiErrorKind when conn == 0)
+#   +56  deadline    (the hop's total_ms deadline in ms, 0 = none)
 enum SandhiDlHopOff {
-    SANDHI_DL_HOP_CONN    = 0;
-    SANDHI_DL_HOP_STATUS  = 8;
-    SANDHI_DL_HOP_HEADERS = 16;
-    SANDHI_DL_HOP_BODY    = 24;
-    SANDHI_DL_HOP_CHUNKED = 32;
-    SANDHI_DL_HOP_CLEN    = 40;
-    SANDHI_DL_HOP_ERR     = 48;
+    SANDHI_DL_HOP_CONN     = 0;
+    SANDHI_DL_HOP_STATUS   = 8;
+    SANDHI_DL_HOP_HEADERS  = 16;
+    SANDHI_DL_HOP_BODY     = 24;
+    SANDHI_DL_HOP_CHUNKED  = 32;
+    SANDHI_DL_HOP_CLEN     = 40;
+    SANDHI_DL_HOP_ERR      = 48;
+    SANDHI_DL_HOP_DEADLINE = 56;
 }
-const _SANDHI_DL_HOP_SIZE = 56;
+const _SANDHI_DL_HOP_SIZE = 64;
 
 # ----------------------------------------------------------------
 # Result struct
@@ -124,67 +133,52 @@ fn _sandhi_dl_fd_sink(ctx, buf, len): i64 {
 # the returned hop's body-buffer. Honors opts timeouts + TLS policy.
 # ----------------------------------------------------------------
 
+# Give back the hop's working memory: its body buffer, freelist blocks since
+# 1.14.1 (two 256 KiB buffers per hop were reserved from `a` and kept). The
+# hop's clen is -1 for no Content-Length (it was 0 for absent and malformed
+# alike) and its deadline is kept for the body (S6-08). Idempotent.
+fn _sandhi_dl_hop_release(hop): i64 {
+    if (hop == 0) { return 0; }
+    _sandhi_sb_free(load64(hop + SANDHI_DL_HOP_BODY));
+    store64(hop + SANDHI_DL_HOP_BODY, 0);
+    return 0;
+}
+
+# 1.14.1 — the request is built before the connection is opened (an
+# allocator that cannot fit it is INTERNAL with nothing opened; S3-03,
+# S6-11: through 1.14.0 a tight `_a` arena SIGSEGVed on a null request after
+# the open, leaking the conn), the open is the client's own
+# (`_sandhi_stream_open_a`: DNS, connect and the TLS handshake bounded by
+# `total_ms`, IPv6 when the host has no IPv4; S6-01, S3-02), and the hop's
+# deadline is kept for its body (S6-08).
 fn _sandhi_dl_open_drain_a(a, url, headers, opts): i64 {
     var hop = alloc_via(a, _SANDHI_DL_HOP_SIZE);
     if (hop == 0) { return 0; }
-    store64(hop + SANDHI_DL_HOP_CONN, 0);
+    var i = 0;
+    while (i < _SANDHI_DL_HOP_SIZE) { store64(hop + i, 0); i = i + 8; }
     store64(hop + SANDHI_DL_HOP_ERR, SANDHI_ERR_INTERNAL);
+    store64(hop + SANDHI_DL_HOP_CLEN, 0 - 1);
 
     var u = sandhi_url_parse_a(a, url);
     if (u == 0) { store64(hop + SANDHI_DL_HOP_ERR, SANDHI_ERR_PARSE); return hop; }
 
-    var addr = _sandhi_client_resolve_a(a, sandhi_url_host(u));
-    if (addr == 0 - 1) { store64(hop + SANDHI_DL_HOP_ERR, SANDHI_ERR_DISCOVERY); return hop; }
+    var deadline_ms = _sandhi_stream_deadline(opts);
+    store64(hop + SANDHI_DL_HOP_DEADLINE, deadline_ms);
+    var req = _sandhi_stream_build_req_a(a, u, "GET", headers, 0);
+    if (req == 0) { return hop; }
 
-    var use_tls = 0;
-    if (sandhi_url_scheme(u) == SANDHI_URL_HTTPS) { use_tls = 1; }
-    var read_ms = sandhi_http_options_get_read_ms(opts);
-    var write_ms = sandhi_http_options_get_write_ms(opts);
-    var connect_ms = sandhi_http_options_get_connect_ms(opts);
-    var total_ms = sandhi_http_options_get_total_ms(opts);
-    var deadline_ms = 0;
-    if (total_ms > 0) { deadline_ms = clock_now_ms() + total_ms; }
-    var eff_connect = _sandhi_http_clamp_ms(connect_ms, deadline_ms);
-    if (eff_connect == 0 - 1) { store64(hop + SANDHI_DL_HOP_ERR, SANDHI_ERR_TIMEOUT); return hop; }
-
-    # TLS policy — same pre/post-open hook dance as the stream path.
+    # TLS policy — the same pre/post-open bracketing as the stream path.
     # A pinned host is enforced fail-closed; a pinned host that 30x's
     # cross-authority fails closed on the next hop's SPKI (safe default).
-    var policy = sandhi_http_options_get_tls_policy(opts);
-    var has_policy = 0;
-    if (policy != 0 && use_tls == 1) { has_policy = 1; }
-    # 1.10.7 — this open's own request context (see stream.cyr).
-    var rc = _sandhi_reqctx_new_a(a);
-    if (rc == 0) { store64(hop + SANDHI_DL_HOP_ERR, SANDHI_ERR_INTERNAL); return hop; }
-    store64(rc + SANDHI_REQCTX_OFF_CRED_DIGEST, _sandhi_compute_cred_digest(headers));
-    if (has_policy == 1) {
-        if (_sandhi_policy_pre_open_a(a, policy, rc) != 0) {
-            store64(hop + SANDHI_DL_HOP_ERR, SANDHI_ERR_TLS);
-            return hop;
-        }
-    }
-    var conn = _sandhi_conn_open_fully_timed_ctx_a(a, addr, sandhi_url_port(u), use_tls,
-      sandhi_url_host(u), eff_connect, read_ms, write_ms, rc);
-    if (has_policy == 1) {
-        conn = _sandhi_policy_post_open_a(a, conn, policy, rc);
-    }
-    if (conn == 0) {
-        var oe = _sandhi_reqctx_err(rc);
-        if (oe == SANDHI_CONN_OPEN_TIMEOUT) { store64(hop + SANDHI_DL_HOP_ERR, SANDHI_ERR_TIMEOUT); return hop; }
-        if (oe == SANDHI_CONN_OPEN_TLS)     { store64(hop + SANDHI_DL_HOP_ERR, SANDHI_ERR_TLS); return hop; }
-        store64(hop + SANDHI_DL_HOP_ERR, SANDHI_ERR_CONNECT);
-        return hop;
-    }
+    var oe[8];
+    var conn = _sandhi_stream_open_a(a, u, "GET", req, headers, opts, deadline_ms, &oe);
+    if (conn == 0) { store64(hop + SANDHI_DL_HOP_ERR, load64(&oe)); return hop; }
 
-    var full_path = _sandhi_client_full_path_a(a, u);
-    var host_hdr = _sandhi_client_host_header_a(a, u);
-    var hs = headers;
-    if (hs == 0) { hs = sandhi_headers_new_a(a); }
-    var req = _sandhi_client_build_request_a(a, "GET", full_path, host_hdr, hs, 0);
     var req_data = str_data(req);
     # 1.14.0 — the write and the header reads are bounded by the deadline.
     var sent[8];
     store64(&sent, 0);
+    var write_ms = sandhi_http_options_get_write_ms(opts);
     var sw = _sandhi_conn_send_all_dl(conn, req_data, strlen(req_data), write_ms, deadline_ms, &sent);
     if (sw == 0 - _SANDHI_EAGAIN) {
         sandhi_conn_close(conn);
@@ -197,7 +191,7 @@ fn _sandhi_dl_open_drain_a(a, url, headers, opts): i64 {
         return hop;
     }
 
-    return _sandhi_dl_drain_headers_dl_a(a, hop, conn, read_ms, deadline_ms);
+    return _sandhi_dl_drain_headers_dl_a(a, hop, conn, sandhi_http_options_get_read_ms(opts), deadline_ms);
 }
 
 # Drain the header block off an open conn into the hop struct. Split out
@@ -207,70 +201,43 @@ fn _sandhi_dl_drain_headers_a(a, hop, conn): i64 {
 }
 
 # The same, each read bounded by `deadline_ms` (0 = none) or `read_ms`.
+#
+# 1.14.1 — the head is read into a buffer that starts at one read and grows
+# toward _SANDHI_DL_WORK_CAP (through 1.14.0 two 256 KiB buffers were
+# reserved per hop and kept, S6-10), interim 1xx heads are skipped and an
+# LF-only head is accepted (S6-19, S6-13), and a malformed Content-Length is
+# PROTOCOL: it was read as "none", so the body streamed to EOF as SANDHI_OK
+# where the buffered client refuses it (V-server-02).
 fn _sandhi_dl_drain_headers_dl_a(a, hop, conn, read_ms, deadline_ms): i64 {
-    var header_sb = _sandhi_sb_new_a(a, _SANDHI_DL_WORK_CAP);
-    var scratch = alloc_via(a, _SANDHI_DL_READ_CHUNK);
-    if (header_sb == 0 || scratch == 0) {
+    var buf = _sandhi_sb_new_fl(_SANDHI_DL_WORK_CAP + _SANDHI_DL_READ_CHUNK, _SANDHI_DL_READ_CHUNK);
+    var scratch = fl_alloc(_SANDHI_DL_READ_CHUNK);
+    if (buf == 0 || scratch == 0) {
+        _sandhi_sb_free(buf);
+        if (scratch != 0) { fl_free(scratch); }
         sandhi_conn_close(conn);
         store64(hop + SANDHI_DL_HOP_ERR, SANDHI_ERR_INTERNAL);
         return hop;
     }
-    var header_end = 0 - 1;
-    while (header_end < 0) {
-        var n = _sandhi_conn_recv_dl(conn, scratch, _SANDHI_DL_READ_CHUNK, read_ms, deadline_ms);
-        if (n == 0 - _SANDHI_EAGAIN) {
-            sandhi_conn_close(conn);
-            store64(hop + SANDHI_DL_HOP_ERR, SANDHI_ERR_TIMEOUT);
-            return hop;
-        }
-        if (n < 0) { sandhi_conn_close(conn); store64(hop + SANDHI_DL_HOP_ERR, SANDHI_ERR_CONNECT); return hop; }
-        if (n == 0) { sandhi_conn_close(conn); store64(hop + SANDHI_DL_HOP_ERR, SANDHI_ERR_PROTOCOL); return hop; }
-        if (_sandhi_sb_append(header_sb, scratch, n) < 0) {
-            sandhi_conn_close(conn); store64(hop + SANDHI_DL_HOP_ERR, SANDHI_ERR_PROTOCOL); return hop;
-        }
-        header_end = _sandhi_stream_headers_end(header_sb);
-    }
-
-    var hp = _sandhi_sb_ptr(header_sb);
-    var status = _sandhi_resp_status(hp, header_end);
-    if (status == 0) { sandhi_conn_close(conn); store64(hop + SANDHI_DL_HOP_ERR, SANDHI_ERR_PROTOCOL); return hop; }
-
-    var sline_end = _sandhi_resp_eol(hp, 0, header_end);
-    var hstart = sline_end;
-    if (hstart < header_end && load8(hp + hstart) == 13) { hstart = hstart + 1; }
-    if (hstart < header_end && load8(hp + hstart) == 10) { hstart = hstart + 1; }
-    var hend = _sandhi_resp_headers_end(hp, header_end);
-    if (hend < 0) { hend = header_end; }
-    var headers = sandhi_headers_parse_a(a, hp + hstart, hend - hstart);
-
-    # 1.9.12 P1 — OOM here answers 0, and both `sandhi_headers_get(0, ...)` and
-    # `_sandhi_resp_is_chunked(0)` below are `vec_len(0)` → SIGSEGV. Closes the
-    # conn on the way out like every other failure exit in this function, so the
-    # guard cannot leak the socket it is bailing on. Sibling of the same fix in
-    # `src/http/response.cyr` and `src/http/stream.cyr`.
-    if (headers == 0) {
+    var he = _sandhi_stream_read_head(conn, buf, scratch, _SANDHI_DL_WORK_CAP, read_ms, deadline_ms);
+    fl_free(scratch);
+    var hd[24];
+    var status = 0;
+    if (he >= 0) { status = _sandhi_stream_parse_head_a(a, _sandhi_sb_ptr(buf), he, &hd); }
+    else { status = he; }
+    if (status < 0) {
+        _sandhi_sb_free(buf);
         sandhi_conn_close(conn);
-        store64(hop + SANDHI_DL_HOP_ERR, SANDHI_ERR_INTERNAL);
+        store64(hop + SANDHI_DL_HOP_ERR, 0 - status);
         return hop;
     }
-
-    # Stash leftover body bytes (past the \r\n\r\n) for the body loop.
-    var body_sb = _sandhi_sb_new_a(a, _SANDHI_DL_WORK_CAP);
-    if (body_sb == 0) { sandhi_conn_close(conn); store64(hop + SANDHI_DL_HOP_ERR, SANDHI_ERR_INTERNAL); return hop; }
-    var total = _sandhi_sb_len(header_sb);
-    if (total > header_end) {
-        _sandhi_sb_append(body_sb, hp + header_end, total - header_end);
-    }
-
-    var clen = _sandhi_resp_parse_clen(sandhi_headers_get(headers, "Content-Length"));
-    if (clen < 0) { clen = 0; }
-
+    # The bytes past the head stay in the buffer: the start of the body.
+    _sandhi_sb_consume(buf, he);
     store64(hop + SANDHI_DL_HOP_CONN, conn);
     store64(hop + SANDHI_DL_HOP_STATUS, status);
-    store64(hop + SANDHI_DL_HOP_HEADERS, headers);
-    store64(hop + SANDHI_DL_HOP_BODY, body_sb);
-    store64(hop + SANDHI_DL_HOP_CHUNKED, _sandhi_resp_is_chunked(headers));
-    store64(hop + SANDHI_DL_HOP_CLEN, clen);
+    store64(hop + SANDHI_DL_HOP_HEADERS, load64(&hd));
+    store64(hop + SANDHI_DL_HOP_BODY, buf);
+    store64(hop + SANDHI_DL_HOP_CHUNKED, load64(&hd + 8));
+    store64(hop + SANDHI_DL_HOP_CLEN, load64(&hd + 16));
     store64(hop + SANDHI_DL_HOP_ERR, SANDHI_OK);
     return hop;
 }
@@ -281,82 +248,109 @@ fn _sandhi_dl_drain_headers_dl_a(a, hop, conn, read_ms, deadline_ms): i64 {
 # ----------------------------------------------------------------
 
 # Emit [ptr, ptr+len) through the sink, updating the running byte count.
-# Returns the sink's verdict (1 continue / 0 clean-stop / <0 error).
+# Returns the sink's verdict (>0 continue / 0 clean-stop / <0 error).
+#
+# 1.14.1 — any positive answer counts the bytes. Only exactly 1 did, while
+# the loops went on for any positive value, so a sink returning the bytes it
+# wrote got the whole body, and a Content-Length download then read past its
+# end and reported PROTOCOL with bytes_written 0 (S6-16).
 fn _sandhi_dl_emit(cb, ctx, ptr, len, written_cell): i64 {
     if (len <= 0) { return 1; }
     var r = fncall3(cb, ctx, ptr, len);
-    if (r == 1) { store64(written_cell, load64(written_cell) + len); }
+    if (r > 0) { store64(written_cell, load64(written_cell) + len); }
     return r;
 }
 
-# Chunked body → sink. Reuses the stream.cyr chunked decoder, flushing
-# (and resetting) a fixed-size work buffer each pass so resident memory
-# stays bounded regardless of body size.
+# Chunked body → sink. Reuses the stream.cyr chunked decoder, flushing a
+# one-read work buffer to the sink as it fills, so resident memory stays
+# bounded regardless of body size.
+#
+# 1.14.1 — the work buffer is one read (it was 256 KiB, reserved per
+# download and kept, S6-10), and the decoder runs until it needs more bytes
+# before the next read.
 fn _sandhi_dl_stream_chunked_a(a, conn, body_sb, scratch, status, cb, ctx, deadline_ms, read_ms): i64 {
-    var written = alloc_via(a, 8);
-    var decoded = _sandhi_sb_new_a(a, _SANDHI_DL_WORK_CAP);
-    var chunk_state = _sandhi_chunk_state_new_a(a);
-    if (written == 0 || decoded == 0 || chunk_state == 0) {
-        return _sandhi_dl_result_a(a, status, 0, SANDHI_ERR_INTERNAL, 0);
-    }
-    store64(written, 0);
+    var written[8];
+    store64(&written, 0);
+    var decoded = _sandhi_sb_new_fl(_SANDHI_DL_READ_CHUNK, _SANDHI_DL_READ_CHUNK);
+    if (decoded == 0) { return _sandhi_dl_result_a(a, status, 0, SANDHI_ERR_INTERNAL, 0); }
+    var chunk_state[16];
+    store64(&chunk_state + SANDHI_CHUNK_OFF_REM, 0 - 1);
+    store64(&chunk_state + SANDHI_CHUNK_OFF_DONE, 0);
+    var err = SANDHI_OK;
+    var stopped = 0;
     loop {
-        store64(decoded + SANDHI_SB_OFF_LEN, 0);
-        # 1.9.12 P1 — refuse a malformed chunk header instead of decoding on.
-        if (_sandhi_stream_decode_chunked_into(body_sb, chunk_state, decoded) != 0) {
-            return _sandhi_dl_result_a(a, status, load64(written), SANDHI_ERR_PROTOCOL, 0);
-        }
-        var dlen = _sandhi_sb_len(decoded);
-        if (dlen > 0) {
-            var v = _sandhi_dl_emit(cb, ctx, _sandhi_sb_ptr(decoded), dlen, written);
-            if (v == 0) { return _sandhi_dl_result_a(a, status, load64(written), SANDHI_OK, 1); }
-            if (v < 0)  { return _sandhi_dl_result_a(a, status, load64(written), SANDHI_ERR_INTERNAL, 0); }
-        }
-        if (_sandhi_chunk_done(chunk_state) == 1) {
-            return _sandhi_dl_result_a(a, status, load64(written), SANDHI_OK, 0);
-        }
-        if (deadline_ms > 0 && clock_now_ms() >= deadline_ms) {
-            return _sandhi_dl_result_a(a, status, load64(written), SANDHI_ERR_TIMEOUT, 0);
-        }
+        err = _sandhi_dl_drain_decoded(body_sb, &chunk_state, decoded, cb, ctx, &written);
+        if (err == 0 - 1) { err = SANDHI_OK; stopped = 1; break; }
+        if (err != SANDHI_OK) { break; }
+        if (_sandhi_chunk_done(&chunk_state) == 1) { break; }
+        if (_sandhi_sb_len(body_sb) > _SANDHI_DL_WORK_CAP) { err = SANDHI_ERR_PROTOCOL; break; }
+        if (deadline_ms > 0 && clock_now_ms() >= deadline_ms) { err = SANDHI_ERR_TIMEOUT; break; }
         var n = _sandhi_conn_recv_dl(conn, scratch, _SANDHI_DL_READ_CHUNK, read_ms, deadline_ms);
-        if (n == 0 - _SANDHI_EAGAIN) { return _sandhi_dl_result_a(a, status, load64(written), SANDHI_ERR_TIMEOUT, 0); }
-        if (n < 0) { return _sandhi_dl_result_a(a, status, load64(written), SANDHI_ERR_CONNECT, 0); }
-        if (n == 0) {
-            # Connection closed before the terminal 0-chunk — truncated.
-            return _sandhi_dl_result_a(a, status, load64(written), SANDHI_ERR_PROTOCOL, 0);
-        }
-        if (_sandhi_sb_append(body_sb, scratch, n) < 0) {
-            return _sandhi_dl_result_a(a, status, load64(written), SANDHI_ERR_PROTOCOL, 0);
-        }
+        if (n == 0 - _SANDHI_EAGAIN) { err = SANDHI_ERR_TIMEOUT; break; }
+        if (n < 0) { err = SANDHI_ERR_CONNECT; break; }
+        # Connection closed before the terminal 0-chunk — truncated.
+        if (n == 0) { err = SANDHI_ERR_PROTOCOL; break; }
+        var ap = _sandhi_sb_append(body_sb, scratch, n);
+        if (ap == 0 - 2) { err = SANDHI_ERR_INTERNAL; break; }
+        if (ap < 0) { err = SANDHI_ERR_PROTOCOL; break; }
     }
-    return _sandhi_dl_result_a(a, status, load64(written), SANDHI_OK, 0);
+    _sandhi_sb_free(decoded);
+    return _sandhi_dl_result_a(a, status, load64(&written), err, stopped);
 }
 
-# Plain (Content-Length / close-delimited) body → sink. clen > 0 acts as
-# an early stop (so a keep-alive server that ignores Connection: close
-# doesn't hang); otherwise the loop drains until EOF.
+# Decode what `body_sb` holds into `decoded`, flushing it to the sink each
+# time, until the decoder needs more bytes. SANDHI_OK, -1 when the sink
+# stopped the download, or the error: PROTOCOL for malformed framing (1.9.12
+# P1: refused, never decoded on), INTERNAL for no memory or a sink error.
+fn _sandhi_dl_drain_decoded(body_sb, chunk_state, decoded, cb, ctx, written_cell): i64 {
+    loop {
+        store64(decoded + SANDHI_SB_OFF_LEN, 0);
+        var b0 = _sandhi_sb_len(body_sb);
+        var d = _sandhi_stream_decode_chunked_into(body_sb, chunk_state, decoded);
+        if (d == 0 - 1) { return SANDHI_ERR_PROTOCOL; }
+        if (d < 0) { return SANDHI_ERR_INTERNAL; }
+        var dlen = _sandhi_sb_len(decoded);
+        if (dlen > 0) {
+            var v = _sandhi_dl_emit(cb, ctx, _sandhi_sb_ptr(decoded), dlen, written_cell);
+            if (v == 0) { return 0 - 1; }
+            if (v < 0)  { return SANDHI_ERR_INTERNAL; }
+        }
+        if (_sandhi_chunk_done(chunk_state) == 1) { return SANDHI_OK; }
+        if (_sandhi_sb_len(body_sb) == b0) { return SANDHI_OK; }
+    }
+    return SANDHI_OK;
+}
+
+# Plain (Content-Length / close-delimited) body → sink. clen > 0 is the
+# body's length: the loop stops there, so a keep-alive server that ignores
+# Connection: close does not hang; otherwise the loop drains until EOF.
+#
+# 1.14.1 — no byte past `clen` reaches the sink. The bytes behind the
+# header block and each read were emitted whole, so a trailing CRLF, a
+# pipelined tail or injected bytes landed in the destination and the
+# download reported SANDHI_OK with more bytes than declared (S6-07).
 fn _sandhi_dl_stream_plain_a(a, conn, body_sb, scratch, status, cb, ctx, deadline_ms, clen, read_ms): i64 {
-    var written = alloc_via(a, 8);
-    if (written == 0) { return _sandhi_dl_result_a(a, status, 0, SANDHI_ERR_INTERNAL, 0); }
-    store64(written, 0);
+    var written[8];
+    store64(&written, 0);
 
     var lead = _sandhi_sb_len(body_sb);
+    if (clen > 0 && lead > clen) { lead = clen; }
     if (lead > 0) {
-        var v0 = _sandhi_dl_emit(cb, ctx, _sandhi_sb_ptr(body_sb), lead, written);
-        if (v0 == 0) { return _sandhi_dl_result_a(a, status, load64(written), SANDHI_OK, 1); }
-        if (v0 < 0)  { return _sandhi_dl_result_a(a, status, load64(written), SANDHI_ERR_INTERNAL, 0); }
+        var v0 = _sandhi_dl_emit(cb, ctx, _sandhi_sb_ptr(body_sb), lead, &written);
+        if (v0 == 0) { return _sandhi_dl_result_a(a, status, load64(&written), SANDHI_OK, 1); }
+        if (v0 < 0)  { return _sandhi_dl_result_a(a, status, load64(&written), SANDHI_ERR_INTERNAL, 0); }
     }
 
     loop {
-        if (clen > 0 && load64(written) >= clen) {
-            return _sandhi_dl_result_a(a, status, load64(written), SANDHI_OK, 0);
+        if (clen > 0 && load64(&written) >= clen) {
+            return _sandhi_dl_result_a(a, status, load64(&written), SANDHI_OK, 0);
         }
         if (deadline_ms > 0 && clock_now_ms() >= deadline_ms) {
-            return _sandhi_dl_result_a(a, status, load64(written), SANDHI_ERR_TIMEOUT, 0);
+            return _sandhi_dl_result_a(a, status, load64(&written), SANDHI_ERR_TIMEOUT, 0);
         }
         var n = _sandhi_conn_recv_dl(conn, scratch, _SANDHI_DL_READ_CHUNK, read_ms, deadline_ms);
-        if (n == 0 - _SANDHI_EAGAIN) { return _sandhi_dl_result_a(a, status, load64(written), SANDHI_ERR_TIMEOUT, 0); }
-        if (n < 0) { return _sandhi_dl_result_a(a, status, load64(written), SANDHI_ERR_CONNECT, 0); }
+        if (n == 0 - _SANDHI_EAGAIN) { return _sandhi_dl_result_a(a, status, load64(&written), SANDHI_ERR_TIMEOUT, 0); }
+        if (n < 0) { return _sandhi_dl_result_a(a, status, load64(&written), SANDHI_ERR_CONNECT, 0); }
         if (n == 0) {
             # 1.9.12 P1 — EOF is only "the end" for a CLOSE-DELIMITED body.
             #
@@ -369,25 +363,29 @@ fn _sandhi_dl_stream_plain_a(a, conn, body_sb, scratch, status, cb, ctx, deadlin
             # answers PROTOCOL for its equivalent "closed before the terminal
             # 0-chunk" case; the plain loop was the asymmetric one.
             #
-            # `clen == 0` still means close-delimited (no Content-Length, or a
-            # zero/malformed one) and keeps the clean-EOF semantics unchanged.
-            # A 204/304 never reaches here — only a 2xx body streams — and a
-            # download is always a GET, so the HEAD/304 ambiguity that makes the
-            # same clamp unfixable in `_sandhi_resp_frame_a` does not arise.
-            if (clen > 0 && load64(written) < clen) {
-                return _sandhi_dl_result_a(a, status, load64(written), SANDHI_ERR_PROTOCOL, 0);
+            # `clen == 0` here means close-delimited (no Content-Length) and
+            # keeps the clean-EOF semantics. A 204/304 never reaches here — only
+            # a 2xx body streams — and a download is always a GET, so the
+            # HEAD/304 ambiguity that makes the same clamp unfixable in
+            # `_sandhi_resp_frame_a` does not arise.
+            if (clen > 0 && load64(&written) < clen) {
+                return _sandhi_dl_result_a(a, status, load64(&written), SANDHI_ERR_PROTOCOL, 0);
             }
-            return _sandhi_dl_result_a(a, status, load64(written), SANDHI_OK, 0);
+            return _sandhi_dl_result_a(a, status, load64(&written), SANDHI_OK, 0);
         }
-        var v = _sandhi_dl_emit(cb, ctx, scratch, n, written);
-        if (v == 0) { return _sandhi_dl_result_a(a, status, load64(written), SANDHI_OK, 1); }
-        if (v < 0)  { return _sandhi_dl_result_a(a, status, load64(written), SANDHI_ERR_INTERNAL, 0); }
+        var take = n;
+        if (clen > 0 && take > clen - load64(&written)) { take = clen - load64(&written); }
+        var v = _sandhi_dl_emit(cb, ctx, scratch, take, &written);
+        if (v == 0) { return _sandhi_dl_result_a(a, status, load64(&written), SANDHI_OK, 1); }
+        if (v < 0)  { return _sandhi_dl_result_a(a, status, load64(&written), SANDHI_ERR_INTERNAL, 0); }
     }
-    return _sandhi_dl_result_a(a, status, load64(written), SANDHI_OK, 0);
+    return _sandhi_dl_result_a(a, status, load64(&written), SANDHI_OK, 0);
 }
 
 # Stream the final hop's body. Only a 2xx streams to the sink; any other
-# status returns its code with err=REMOTE and writes nothing.
+# status returns its code with err=REMOTE and writes nothing. A declared
+# Content-Length of 0, and a 204, are an empty body (1.14.1: one with
+# Content-Length 0 was read until the server closed).
 fn _sandhi_dl_stream_body_a(a, hop, cb, ctx, opts): i64 {
     var status = load64(hop + SANDHI_DL_HOP_STATUS);
     if (status < 200 || status >= 300) {
@@ -397,18 +395,26 @@ fn _sandhi_dl_stream_body_a(a, hop, cb, ctx, opts): i64 {
     var body_sb = load64(hop + SANDHI_DL_HOP_BODY);
     var chunked = load64(hop + SANDHI_DL_HOP_CHUNKED);
     var clen = load64(hop + SANDHI_DL_HOP_CLEN);
-    var total_ms = sandhi_http_options_get_total_ms(opts);
-    var deadline_ms = 0;
-    if (total_ms > 0) { deadline_ms = clock_now_ms() + total_ms; }
+    if (status == 204 || (chunked == 0 && clen == 0)) {
+        return _sandhi_dl_result_a(a, status, 0, SANDHI_OK, 0);
+    }
+    if (clen < 0) { clen = 0; }
+    # The hop's deadline, set before its DNS lookup: one `total_ms` for the
+    # whole hop (S6-08).
+    var deadline_ms = load64(hop + SANDHI_DL_HOP_DEADLINE);
 
-    var scratch = alloc_via(a, _SANDHI_DL_READ_CHUNK);
+    var scratch = fl_alloc(_SANDHI_DL_READ_CHUNK);
     if (scratch == 0) { return _sandhi_dl_result_a(a, status, 0, SANDHI_ERR_INTERNAL, 0); }
 
     var read_ms = sandhi_http_options_get_read_ms(opts);
+    var out = 0;
     if (chunked == 1) {
-        return _sandhi_dl_stream_chunked_a(a, conn, body_sb, scratch, status, cb, ctx, deadline_ms, read_ms);
+        out = _sandhi_dl_stream_chunked_a(a, conn, body_sb, scratch, status, cb, ctx, deadline_ms, read_ms);
+    } else {
+        out = _sandhi_dl_stream_plain_a(a, conn, body_sb, scratch, status, cb, ctx, deadline_ms, clen, read_ms);
     }
-    return _sandhi_dl_stream_plain_a(a, conn, body_sb, scratch, status, cb, ctx, deadline_ms, clen, read_ms);
+    fl_free(scratch);
+    return out;
 }
 
 # ----------------------------------------------------------------
@@ -433,12 +439,14 @@ fn _sandhi_dl_stream_body_a(a, hop, cb, ctx, opts): i64 {
 # these public entries withheld it.
 #
 # Cross-authority redirects strip Authorization/Cookie exactly as the
-# buffered client does (`_sandhi_strip_sensitive_headers_a` below) — that
-# code was already correct, it simply never had anything to strip.
+# buffered client does (`_sandhi_strip_sensitive_headers_ok_a` below) — that
+# code was already correct, it simply never had anything to strip. Each hop's
+# working memory is given back when the hop is done (1.14.1). 1.14.1 — a
+# stripped copy that does not fit in `a` ends the download as INTERNAL;
+# through 1.14.0 the next hop went out with no headers at all (S4-07).
 fn sandhi_http_download_sink_headers_a(a, url, cb, ctx, headers, opts): i64 {
     var follow = sandhi_http_options_follow(opts);
     var max_hops = sandhi_http_options_hops(opts);
-    if (max_hops <= 0) { max_hops = _SANDHI_DL_MAX_HOPS; }
     var u = url;
     var h = headers;
     var hops = 0;
@@ -454,19 +462,25 @@ fn sandhi_http_download_sink_headers_a(a, url, cb, ctx, headers, opts): i64 {
         var next = _sandhi_dl_redirect_target_a(a, hop, u, follow, hops, max_hops);
         if (next != 0) {
             sandhi_conn_close(conn);
+            _sandhi_dl_hop_release(hop);
             # https→http downgrade is signalled by _redirect_target as a
             # sentinel (the same URL pointer it was handed) — refuse it.
             if (next == u) {
                 return _sandhi_dl_result_a(a, status, 0, SANDHI_ERR_TLS, 0);
             }
             if (_sandhi_url_same_authority(u, next) == 0) {
-                h = _sandhi_strip_sensitive_headers_a(a, h);
+                var nh[8];
+                if (_sandhi_strip_sensitive_headers_ok_a(a, h, &nh) == 0) {
+                    return _sandhi_dl_result_a(a, status, 0, SANDHI_ERR_INTERNAL, 0);
+                }
+                h = load64(&nh);
             }
             u = next;
             hops = hops + 1;
         } else {
             out = _sandhi_dl_stream_body_a(a, hop, cb, ctx, opts);
             sandhi_conn_close(conn);
+            _sandhi_dl_hop_release(hop);
             break;
         }
     }
@@ -492,6 +506,7 @@ fn sandhi_http_download_sink(url, cb, ctx, opts): i64 {
 # Returns the special sentinel `cur_url` (the same pointer passed in) to
 # signal an https→http downgrade refusal, which the caller surfaces as
 # SANDHI_ERR_TLS. Split out to keep the driver under the local-count cap.
+# `max_hops` <= 0 follows none (1.14.1; it meant 10, S6-19).
 fn _sandhi_dl_redirect_target_a(a, hop, cur_url, follow, hops, max_hops): i64 {
     if (follow != 1) { return 0; }
     var status = load64(hop + SANDHI_DL_HOP_STATUS);

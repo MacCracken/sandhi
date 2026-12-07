@@ -37,135 +37,249 @@ fn sandhi_h2_request_a(a, h2c, method, url, user_headers, body, body_len): i64 {
     return _sandhi_h2_exchange_a(a, h2c, method, url, user_headers, body, body_len, 0);
 }
 
-# The exchange. `tm` is 0 to keep the socket's timeouts (the manual verb),
-# or a 24-byte {read_ms, write_ms, total_ms} of the request's own, applied
-# for this exchange under the conn's lock (the `_auto` path, 1.13.6).
+# The exchange. `tm` is 0 to keep the socket's timeouts and the 1 MiB body
+# cap (the manual verb), or a 40-byte {read_ms, write_ms, total_ms,
+# max_response_bytes, deadline} of the request's own, applied for this
+# exchange under the conn's lock (the `_auto` path; the timeouts 1.13.6, the
+# cap 1.14.1, a cap <= 0 meaning the HTTP/1.1 default of 256 KiB; the
+# deadline, in clock_now_ms(), 1.14.1: 0 starts total_ms here).
 fn _sandhi_h2_exchange_a(a, h2c, method, url, user_headers, body, body_len, tm): i64 {
-    var u = sandhi_url_parse_a(a, url);
-    if (u == 0) { return _sandhi_resp_err_a(a, SANDHI_ERR_PARSE); }
+    var info[8];
+    return _sandhi_h2_exchange_ex_a(a, h2c, method, url, user_headers, body, body_len, tm, &info);
+}
 
-    var scheme = "http";
-    if (sandhi_url_scheme(u) == SANDHI_URL_HTTPS) { scheme = "https"; }
+# `:authority` per RFC 9113 §8.3.1 — like Host but for h2 — into `a`: the
+# port only if non-default, as `_sandhi_client_host_header_a` does, and an
+# IPv6 literal in brackets. 0 on OOM.
+#
+# 1.14.1:
+#   - Built with one allocation, checked (V-client-02): through 1.14.0 a
+#     string builder's result was used unchecked, and an allocation failure
+#     on a URL with a port was a load from address 0.
+#   - An IPv6 literal (the URL parser strips its brackets) is bracketed
+#     again (S5-17): through 1.14.0 "https://[::1]:8443/" went out as
+#     ":authority: ::1:8443".
+fn _h2_authority_a(a, u): i64 {
     var host = sandhi_url_host(u);
     var port = sandhi_url_port(u);
-    var path = sandhi_url_path(u);
-
-    # `:authority` per RFC 7540 §8.1.2.3 — like Host but for h2. We
-    # include the port only if non-default, matching how Bite 1's
-    # `_sandhi_client_host_header` handles the Host header.
     var default_port = 80;
     if (sandhi_url_scheme(u) == SANDHI_URL_HTTPS) { default_port = 443; }
-    var authority = host;
-    if (port != default_port) {
-        # Built in `a` (1.13.6; through 1.13.5 the builder went on the global heap).
-        var sb = str_builder_new_a(a);
-        if (sb == 0) { return _sandhi_resp_err_a(a, SANDHI_ERR_INTERNAL); }
-        str_builder_add_cstr_a(a, sb, host);
-        str_builder_add_cstr_a(a, sb, ":");
-        str_builder_add_int_a(a, sb, port);
-        authority = str_data(str_builder_build_a(a, sb));
+    var hlen = strlen(host);
+    var v6 = 0;
+    var i = 0;
+    while (i < hlen) {
+        if (load8(host + i) == 58) { v6 = 1; }
+        i = i + 1;
     }
+    var digits[24];
+    var dlen = 0;
+    if (port != default_port) { dlen = fmt_int_buf(port, &digits); }
+    var out = alloc_via(a, hlen + 2 + 1 + dlen + 1);
+    if (out == 0) { return 0; }
+    var o = 0;
+    if (v6 == 1) { store8(out, 91); o = 1; }   # '['
+    memcpy(out + o, host, hlen);
+    o = o + hlen;
+    if (v6 == 1) { store8(out + o, 93); o = o + 1; }   # ']'
+    if (dlen > 0) {
+        store8(out + o, 58);   # ':'
+        memcpy(out + o + 1, &digits, dlen);
+        o = o + 1 + dlen;
+    }
+    store8(out + o, 0);
+    return out;
+}
 
-    # Path: encode like the 1.1 client — path + "?query" if present.
+# The request path: the URL's path, and "?query" when it has one, in `a`.
+# 0 on OOM.
+fn _h2_full_path_a(a, u): i64 {
+    var path = sandhi_url_path(u);
     var query = sandhi_url_query(u);
-    var full_path = path;
-    if (query != 0) {
-        var pathlen = strlen(path);
-        var qlen = strlen(query);
-        var fp = alloc_via(a, pathlen + 1 + qlen + 1);
-        if (fp == 0) { return _sandhi_resp_err_a(a, SANDHI_ERR_INTERNAL); }
-        memcpy(fp, path, pathlen);
-        store8(fp + pathlen, 63);  # '?'
-        memcpy(fp + pathlen + 1, query, qlen);
-        store8(fp + pathlen + 1 + qlen, 0);
-        full_path = fp;
-    }
+    if (query == 0) { return path; }
+    var pathlen = strlen(path);
+    var qlen = strlen(query);
+    var fp = alloc_via(a, pathlen + 1 + qlen + 1);
+    if (fp == 0) { return 0; }
+    memcpy(fp, path, pathlen);
+    store8(fp + pathlen, 63);  # '?'
+    memcpy(fp + pathlen + 1, query, qlen);
+    store8(fp + pathlen + 1 + qlen, 0);
+    return fp;
+}
 
-    # 1.13.3 — one exchange at a time on the conn. The pool hands every caller
-    # for a route this same conn, and through 1.13.2 two threads' exchanges
-    # interleaved: the stream-id counter, both HPACK tables, the frame writes and
-    # the response reads are all the conn's, and the response reader drops
-    # frames for other streams, so one thread consumed and discarded another's
-    # answer. The lock covers the send and the read of its response.
-    #
-    # 1.13.6 — a conn whose exchange failed after the request reached the wire
-    # is retired: marked dead, detached, and closed after the lock. Its stream
-    # may have frames still in the socket, which the next exchange would skip
-    # (a HEADERS block among them, so its HPACK decoder would drift from the
-    # peer's); through 1.13.5 it stayed pooled. A peer's RST_STREAM ends only
-    # the stream, so that conn stays. An exchange that finds its conn retired
-    # (or detached by a pool close) fails without writing.
+# Wait, until the deadline `dl`, for no exchange to hold the conn `c` (its
+# in-exchange flag clear): 0, or -1 once `dl` has passed. lib/sync.cyr has no
+# timed lock, so a request with a deadline polls the flag (every 1 ms, then
+# every 4 ms) rather than block in the lock behind another request's
+# exchange for as long as that one takes. 1.14.1 (S5-06)
+fn _h2_conn_wait_idle(c, dl): i64 {
+    var n = 0;
+    while (load64(c + SANDHI_H2_CONN_OFF_IN_EXCH) != 0) {
+        if (clock_now_ms() >= dl) { return 0 - 1; }
+        if (n < 16) { sleep_ms(1); } else { sleep_ms(4); }
+        n = n + 1;
+    }
+    return 0;
+}
+
+# The exchange's deadline from its `tm` (0 = none): the request's own when
+# the `_auto` dispatch set one, else now + total_ms.
+fn _h2_exchange_deadline(tm): i64 {
+    if (tm == 0) { return 0; }
+    var dl = load64(tm + 32);
+    if (dl == 0 && load64(tm + 16) > 0) { dl = clock_now_ms() + load64(tm + 16); }
+    return dl;
+}
+
+# The exchange, reporting what it learned for the `_auto` dispatch's retry
+# into the word at `info_cell` (`_SANDHI_H2X_*`).
+#
+# 1.13.3 — one exchange at a time on the conn. The pool hands every caller
+# for a route this same conn, and through 1.13.2 two threads' exchanges
+# interleaved: the stream-id counter, both HPACK tables, the frame writes and
+# the response reads are all the conn's, and the response reader drops
+# frames for other streams, so one thread consumed and discarded another's
+# answer. The lock covers the send and the read of its response.
+#
+# 1.13.6 — a conn whose exchange failed after the request reached the wire
+# is retired: marked dead, detached, and closed after the lock. Its stream
+# may have frames still in the socket, which the next exchange would skip
+# (a HEADERS block among them, so its HPACK decoder would drift from the
+# peer's); through 1.13.5 it stayed pooled. A peer's RST_STREAM ends only
+# the stream, so that conn stays. An exchange that finds its conn retired
+# (or detached by a pool close) fails without writing.
+#
+# 1.14.1:
+#   - The deadline is taken before the lock, so the time spent waiting for
+#     another exchange on the conn is the request's (S5-06): the wait ends
+#     at the deadline (`_h2_conn_wait_idle`), and a request that finds it
+#     spent fails as TIMEOUT without writing. Through 1.14.0 a request queued
+#     behind a slow exchange started its total_ms when it got the conn.
+#   - A write that fails retires the conn (S5-03), and so do a refused
+#     stream (REFUSED_STREAM) and spent stream ids (S5-14, S5-09).
+#   - What the request's fate says about a retry is reported: not sent, not
+#     processed (RFC 9113 §8.7), the connection failing under it, or a frame
+#     of its stream arriving (S5-08, S5-09).
+fn _sandhi_h2_exchange_ex_a(a, h2c, method, url, user_headers, body, body_len, tm, info_cell): i64 {
+    store64(info_cell, 0);
+    var u = sandhi_url_parse_a(a, url);
+    if (u == 0) { return _sandhi_resp_err_a(a, SANDHI_ERR_PARSE); }
+    if (_sandhi_hdr_is_token(method) == 0) { return _sandhi_resp_err_a(a, SANDHI_ERR_PARSE); }
+    var scheme = "http";
+    if (sandhi_url_scheme(u) == SANDHI_URL_HTTPS) { scheme = "https"; }
+    var authority = _h2_authority_a(a, u);
+    var full_path = _h2_full_path_a(a, u);
+    if (authority == 0 || full_path == 0) { return _sandhi_resp_err_a(a, SANDHI_ERR_INTERNAL); }
+    var is_head = 0;
+    if (streq(method, "HEAD") == 1) { is_head = 1; }
+    var dl = _h2_exchange_deadline(tm);
+    if (dl > 0 && _h2_conn_wait_idle(h2c, dl) < 0) { return _sandhi_resp_err_a(a, SANDHI_ERR_TIMEOUT); }
+
     _sandhi_h2_conn_lock(h2c);
+    store64(h2c + SANDHI_H2_CONN_OFF_IN_EXCH, 1);
     if (_sandhi_h2_conn_usable(h2c) == 0) {
+        store64(h2c + SANDHI_H2_CONN_OFF_IN_EXCH, 0);
         _sandhi_h2_conn_unlock(h2c);
-        return _sandhi_resp_err_a(a, SANDHI_ERR_PROTOCOL);
+        store64(info_cell, _SANDHI_H2X_NOT_SENT);
+        return _sandhi_resp_err_msg_a(a, SANDHI_ERR_PROTOCOL,
+          "h2: the connection was retired before the request was sent");
     }
-    if (tm != 0) { _h2_exchange_arm(h2c, tm); }
-    var st = alloc_via(a, 8);
-    var stream_id = _SANDHI_H2_ERR_MALFORMED;
-    if (st != 0) {
-        stream_id = _sandhi_h2_request_send_ex_a(a, h2c, method, scheme, full_path,
-          authority, user_headers, body, body_len, st);
+    if (dl > 0 && clock_now_ms() >= dl) {
+        store64(h2c + SANDHI_H2_CONN_OFF_IN_EXCH, 0);
+        _sandhi_h2_conn_unlock(h2c);
+        return _sandhi_resp_err_a(a, SANDHI_ERR_TIMEOUT);
     }
+    if (tm != 0) { _h2_exchange_arm_dl(h2c, tm, dl); }
+    var st[8];
+    var info[8];
+    store64(&info, 0);
     var r = 0;
     var retire = 0;
+    var stream_id = _sandhi_h2_request_send_ex_a(a, h2c, method, scheme, full_path,
+      authority, user_headers, body, body_len, &st);
+    var state = load64(&st);
     if (stream_id < 0) {
         r = _sandhi_resp_err_a(a, _h2_send_err_kind(stream_id));
         if (stream_id == _SANDHI_H2_ERR_HDR_LIST) {
             r = _sandhi_resp_err_msg_a(a, SANDHI_ERR_PROTOCOL,
               "h2: the header list exceeds the peer's SETTINGS_MAX_HEADER_LIST_SIZE");
         }
-        if (st != 0 && load64(st) != 0) { retire = 1; }
+        if (state != _SANDHI_H2_SENT_NONE) { retire = 1; }
+        if (state == _SANDHI_H2_SENT_BROKEN) { store64(&info, _SANDHI_H2X_UNPROCESSED); }
+        if (stream_id == _SANDHI_H2_ERR_BAD_STREAM && state == _SANDHI_H2_SENT_NONE) {
+            # RFC 9113 §5.1.1: no stream id left; a new conn takes the request.
+            retire = 1;
+            store64(&info, _SANDHI_H2X_UNPROCESSED);
+            r = _sandhi_resp_err_msg_a(a, SANDHI_ERR_PROTOCOL, "h2: the connection's stream ids are spent");
+        }
+        if (stream_id == _SANDHI_H2_ERR_IO) { store64(&info, load64(&info) | _SANDHI_H2X_CONN_FAILED); }
     } else {
-        r = sandhi_h2_response_recv_a(a, h2c, stream_id);
+        var max_body = _SANDHI_H2_BODY_CAP;
+        if (tm != 0) {
+            max_body = load64(tm + 24);
+            if (max_body <= 0) { max_body = _SANDHI_HTTP_RESP_BUF_SIZE; }
+        }
+        r = _h2_response_recv_ex_a(a, h2c, stream_id, max_body, is_head, &info);
         var ek = sandhi_http_err_kind(r);
         if (ek != SANDHI_OK) {
-            if (ek != SANDHI_ERR_REMOTE || sandhi_h2_conn_goaway_received(h2c) == 1) { retire = 1; }
-        } elif (load64(st) == 1) {
+            if (ek != SANDHI_ERR_REMOTE || sandhi_h2_conn_goaway_received(h2c) == 1
+              || (load64(&info) & _SANDHI_H2X_UNPROCESSED) != 0) {
+                retire = 1;
+            }
+        } elif (sandhi_h2_conn_goaway_received(h2c) == 1) {
+            # 1.14.1 — a graceful GOAWAY let this stream finish; the conn
+            # carries nothing more, so it is closed now rather than at the
+            # pool's next take.
+            retire = 1;
+        } elif (state == _SANDHI_H2_SENT_PARTIAL) {
             # The peer answered before the body was all sent: end our side
             # (RFC 7540 §8.1, RST_STREAM with NO_ERROR).
-            var rp = alloc_via(a, 4);
-            if (rp == 0) { retire = 1; }
-            else {
-                sandhi_h2_rst_stream_encode(rp, 0, 0);
-                if (sandhi_h2_conn_send_frame_a(a, h2c, SANDHI_H2_FRAME_RST_STREAM, 0, stream_id, rp, 4) < 0) {
-                    retire = 1;
-                }
-            }
+            var rp[8];
+            sandhi_h2_rst_stream_encode(&rp, 0, 0);
+            if (_h2_send_ctl(h2c, SANDHI_H2_FRAME_RST_STREAM, 0, stream_id, &rp, 4) < 0) { retire = 1; }
         }
     }
+    # 1.14.1 — past the last stream id the conn takes no further request.
+    if (load64(h2c + SANDHI_H2_CONN_OFF_NEXT_SID) > _SANDHI_H2_SID_MAX) { retire = 1; }
     store64(h2c + SANDHI_H2_CONN_OFF_PENDING, 0);
     store64(h2c + SANDHI_H2_CONN_OFF_EXCH_READ_MS, 0);
+    store64(h2c + SANDHI_H2_CONN_OFF_EXCH_WRITE_MS, 0);
     store64(h2c + SANDHI_H2_CONN_OFF_EXCH_DEADLINE, 0);
+    store64(h2c + SANDHI_H2_CONN_OFF_IN_EXCH, 0);
     var doomed = 0;
     if (retire == 1) { doomed = _sandhi_h2_conn_detach_locked(h2c); }
     _sandhi_h2_conn_unlock(h2c);
     if (doomed != 0) { sandhi_conn_close(doomed); }
+    store64(info_cell, load64(&info));
     return r;
 }
 
 # Apply a request's own timeouts to the conn for one exchange (the caller
 # holds the conn's lock): the socket's read and write timeouts, and the
-# read timeout + deadline every frame read is bounded by. 0 = none, as on
-# the HTTP/1.1 path.
+# read and write timeouts + deadline every frame read and write is bounded
+# by. 0 = none, as on the HTTP/1.1 path.
 fn _h2_exchange_arm(h2c, tm): i64 {
+    return _h2_exchange_arm_dl(h2c, tm, _h2_exchange_deadline(tm));
+}
+
+# The same with the deadline `dl` already worked out. 1.14.1
+fn _h2_exchange_arm_dl(h2c, tm, dl): i64 {
     var conn = sandhi_h2_conn_underlying(h2c);
     var fd = sandhi_conn_fd(conn);
     var read_ms = load64(tm);
-    var total_ms = load64(tm + 16);
+    var write_ms = load64(tm + 8);
     _h2_sock_timeout_ms(fd, read_ms, _SANDHI_SO_RCVTIMEO);
-    _h2_sock_timeout_ms(fd, load64(tm + 8), _SANDHI_SO_SNDTIMEO);
+    _h2_sock_timeout_ms(fd, write_ms, _SANDHI_SO_SNDTIMEO);
     store64(h2c + SANDHI_H2_CONN_OFF_EXCH_READ_MS, read_ms);
-    var dl = 0;
-    if (total_ms > 0) { dl = clock_now_ms() + total_ms; }
+    store64(h2c + SANDHI_H2_CONN_OFF_EXCH_WRITE_MS, write_ms);
     store64(h2c + SANDHI_H2_CONN_OFF_EXCH_DEADLINE, dl);
     return 0;
 }
 
-# The response error kind for a request-send sentinel.
+# The response error kind for a request-send sentinel: TIMEOUT, CONNECT for
+# a failed write (1.14.1; it was PROTOCOL, S5-07), else PROTOCOL.
 fn _h2_send_err_kind(code): i64 {
-    if (code == _SANDHI_H2_ERR_TIMEOUT) { return SANDHI_ERR_TIMEOUT; }
-    return SANDHI_ERR_PROTOCOL;
+    return _h2_err_kind(code);
 }
 
 fn sandhi_h2_request(h2c, method, url, user_headers, body, body_len): i64 {
@@ -202,9 +316,9 @@ fn sandhi_h2_request(h2c, method, url, user_headers, body, body_len): i64 {
 # of this open's own request context, 1.13.1); after handshake,
 # inspects what the server picked:
 #
-#   - h2 selected → do preface + SETTINGS exchange, cache the h2
-#     conn in the pool's h2_map via `sandhi_http_pool_put_h2`,
-#     return the h2c. Caller dispatches via `sandhi_h2_request`.
+#   - h2 selected → do preface + SETTINGS exchange, install the h2 conn
+#     in the pool's h2_map (`_sandhi_h2_pool_install`), return it.
+#     Caller dispatches via the exchange.
 #   - http/1.1 (or no ALPN) selected → put the bare TLS conn into
 #     the pool's 1.1 slot via `_sandhi_pool_put` and return 0. The
 #     1.1 path immediately below picks it up via `_sandhi_pool_take`
@@ -222,68 +336,98 @@ fn sandhi_h2_request(h2c, method, url, user_headers, body, body_len): i64 {
 # or 0 for the module globals; the open keys the session cache under its
 # credential digest.
 fn _sandhi_http_try_h2_promote_a(a, url, opts, host, port, pool, seed): i64 {
-    var addr = _sandhi_client_resolve_a(a, host);
-    var addr6 = 0;
-    if (addr == 0 - 1) {
-        addr6 = _sandhi_client_resolve_v6_a(a, host);
-        if (addr6 == 0) { return 0; }
-    }
-    var connect_ms = sandhi_http_options_get_connect_ms(opts);
-    var read_ms = sandhi_http_options_get_read_ms(opts);
-    var write_ms = sandhi_http_options_get_write_ms(opts);
+    var u = sandhi_url_parse_a(a, url);
+    if (u == 0) { return 0; }
+    var dl = 0;
+    var total_ms = sandhi_http_options_get_total_ms(opts);
+    if (total_ms > 0) { dl = clock_now_ms() + total_ms; }
+    var e[8];
+    return _h2_promote_dl_a(a, u, "GET", opts, host, port, pool, seed, dl, &e);
+}
 
-    # 1.10.7 — a context of its own (no hook armed), so this open never picks
-    # up a policy hook another thread armed and then pools the result.
-    # 1.13.1 — the h2 offer rides that context too, and so does the dispatch's
-    # credential digest: 1.10.7's fresh context had keyed this open's TLS
-    # session under no credentials (through 1.10.6 it read the module global).
+# The promotion under the request's deadline `dl` (clock_now_ms(); 0 =
+# none). The h2 conn to use, or 0, with the SANDHI_ERR_* kind of a failed
+# open or handshake at `err_cell` (SANDHI_OK when the server chose
+# HTTP/1.1, or the conn could not be pooled).
+#
+# 1.10.7 — a context of its own (no hook armed), so this open never picks
+# up a policy hook another thread armed and then pools the result.
+# 1.13.1 — the h2 offer rides that context too, and so does the dispatch's
+# credential digest: 1.10.7's fresh context had keyed this open's TLS
+# session under no credentials (through 1.10.6 it read the module global).
+#
+# 1.14.1 — the open is `_sandhi_http_open_a`'s, under the deadline: the DNS
+# lookup, the connect and the TLS handshake are bounded by it, and the read
+# and write timeouts clamped to it, and the preface and SETTINGS exchange
+# runs under it too (S5-04, S3-02). Through 1.14.0 the promotion resolved and
+# opened with the raw options, and waited for the peer's SETTINGS with no
+# deadline at all: with read_ms unset a silent server held a pooled HTTPS
+# request for as long as it liked, total_ms or not. The 0-RTT opt-in is off
+# for this open (h2 sends no early data). The conn is installed by
+# `_sandhi_h2_pool_install`, which revives the route's retired conn (S5-11).
+fn _h2_promote_dl_a(a, u, method, opts, host, port, pool, seed, dl, err_cell): i64 {
+    store64(err_cell, SANDHI_OK);
     var rc = _sandhi_reqctx_new_seeded_a(a, seed);
     if (rc == 0) { return 0; }
+    store64(rc + SANDHI_REQCTX_OFF_ALLOW_0RTT, 0);
     _sandhi_reqctx_set_alpn_h2(rc, 1);
-    var conn = 0;
-    if (addr6 != 0) {
-        conn = _sandhi_conn_open_v6_fully_timed_a(a, addr6, port, 1, host,
-          connect_ms, read_ms, write_ms, rc);
-    } else {
-        conn = _sandhi_conn_open_fully_timed_ctx_a(a, addr, port, 1, host,
-          connect_ms, read_ms, write_ms, rc);
+    var read_ms = sandhi_http_options_get_read_ms(opts);
+    var write_ms = sandhi_http_options_get_write_ms(opts);
+    var oe[8];
+    var conn = _sandhi_http_open_a(a, u, method, 0, sandhi_http_options_get_connect_ms(opts),
+      read_ms, write_ms, dl, 0, rc, &oe);
+    if (conn == 0) {
+        store64(err_cell, load64(&oe));
+        return 0;
     }
-
-    if (conn == 0) { return 0; }
-
-    if (sandhi_conn_alpn_is_h2(conn) == 1) {
-        # h2 conn lives in the pool — long-lived, uses pool's allocator
-        # via sandhi_h2_conn_new (h2 allocator is conn-bound).
-        var h2c = sandhi_h2_conn_new(conn);
-        if (h2c == 0) {
-            sandhi_conn_close(conn);
-            return 0;
-        }
-        if (sandhi_h2_conn_send_preface_and_settings_a(a, h2c) < 0) {
-            sandhi_conn_close(conn);
-            return 0;
-        }
-        if (sandhi_h2_conn_recv_peer_settings_a(a, h2c) < 0) {
-            sandhi_conn_close(conn);
-            return 0;
-        }
-        # A route the pool cannot key (no DNS name is that long) is not
-        # promoted: the 1.1 path below opens its own conn.
-        if (sandhi_http_pool_put_h2(pool, host, port, 1, h2c) != 0) {
-            sandhi_conn_close(conn);
-            return 0;
-        }
-        return h2c;
+    if (sandhi_conn_alpn_is_h2(conn) == 0) {
+        # 1.1 (or no ALPN) — donate the open conn to the 1.1 pool slot
+        # so the immediately-following `_sandhi_http_do` reuses it.
+        _sandhi_pool_put(pool, host, port, 1, conn);
+        return 0;
     }
-
-    # 1.1 (or no ALPN) — donate the open conn to the 1.1 pool slot
-    # so the immediately-following `_sandhi_http_do` reuses it.
-    _sandhi_pool_put(pool, host, port, 1, conn);
-    return 0;
+    var he[8];
+    var hs = _h2_conn_handshake_a(a, conn, read_ms, write_ms, dl, &he);
+    if (hs == 0) {
+        sandhi_conn_close(conn);
+        store64(err_cell, load64(&he));
+        return 0;
+    }
+    # A route the pool cannot key (no DNS name is that long) is not
+    # promoted: the 1.1 path below opens its own conn.
+    var h2c = _sandhi_h2_pool_install(pool, host, port, 1, hs, conn);
+    if (h2c == 0) { sandhi_conn_close(conn); }
+    return h2c;
 }
 
 fn _sandhi_http_try_h2_promote(url, opts, host, port, pool): i64 {
     return _sandhi_http_try_h2_promote_a(default_alloc(), url, opts, host, port, pool, 0);
+}
+
+# 1 when the pool can key the route (its host is no longer than a DNS name
+# can be), so a promotion's conn can be pooled. 1.14.1 (S5-20)
+fn _h2_route_keyable(host, port, tls): bool {
+    var kb[296];
+    if (_sandhi_pool_route_key_into(&kb, _SANDHI_POOL_KEY_CAP, host, port, tls) == 0) { return false; }
+    return true;
+}
+
+# 1 when an h2 exchange that failed with response `r` and the flags `info`
+# may be sent once more on another conn: nothing of it was sent, or the
+# peer says it did not process it (RFC 9113 §8.7), or, for an idempotent
+# method (`idem`) on a reused conn, the conn failed before any of the
+# answer arrived — the rule the HTTP/1.1 path's stale-conn retry keeps
+# (1.14.0). Never after a timeout. 1.14.1
+fn _h2_retry_ok(r, info, reused, idem): bool {
+    var ek = sandhi_http_err_kind(r);
+    if (ek == SANDHI_OK || ek == SANDHI_ERR_TIMEOUT) { return false; }
+    if ((info & _SANDHI_H2X_NOT_SENT) != 0) { return true; }
+    if ((info & _SANDHI_H2X_UNPROCESSED) != 0) { return true; }
+    if ((info & _SANDHI_H2X_CONN_FAILED) != 0 && (info & _SANDHI_H2X_STREAM_SEEN) == 0
+      && reused == 1 && idem == 1) {
+        return true;
+    }
+    return false;
 }
 
 # Per-hop dispatch — try h2 from pool, then ALPN-promote (TLS+pool
@@ -295,6 +439,18 @@ fn _sandhi_http_try_h2_promote(url, opts, host, port, pool): i64 {
 # 1.1 path uses `_sandhi_http_do_a(a, ...)`. `seed` is the dispatch's
 # request context (0-RTT opt-in + credential digest), or 0 for the
 # module globals.
+#
+# 1.14.1:
+#   - total_ms starts here, before the pool's h2 take, and the take, the
+#     promotion, the exchange and a 1.1 fallback all share it: the fallback
+#     gets what is left, and none once it is spent (S5-04). Through 1.14.0
+#     the promotion ran outside it and the fallback started a fresh one.
+#   - A request whose h2 conn could not take it (retired while the request
+#     waited for it, S5-08), that the peer did not process (a GOAWAY that
+#     does not cover it, REFUSED_STREAM, a header block cut off, spent
+#     stream ids), or, idempotent, whose pooled conn the peer had closed
+#     (S5-09) is sent once more: on the route's next h2 conn, a promotion,
+#     or the 1.1 path. Through 1.14.0 it failed, as PROTOCOL or REMOTE.
 fn _sandhi_http_auto_once_a(a, method, url, user_headers, body, body_len, opts, seed): i64 {
     # 1.9.12 P1 — the auto path must honour a TLS policy attached to `opts`.
     #
@@ -315,6 +471,8 @@ fn _sandhi_http_auto_once_a(a, method, url, user_headers, body, body_len, opts, 
     # `sandhi_http_request_auto_a` (retry.cyr:134,143).
     var policy = sandhi_http_options_get_tls_policy(opts);
     var pool = sandhi_http_options_get_pool(opts);
+    var total_ms = sandhi_http_options_get_total_ms(opts);
+    var deadline = 0;
     if (pool != 0) {
         var u = sandhi_url_parse_a(a, url);
         if (u != 0) {
@@ -333,28 +491,43 @@ fn _sandhi_http_auto_once_a(a, method, url, user_headers, body, body_len, opts, 
             # `has_policy` definition, so a policy on a plaintext URL stays the
             # no-op it has always been and plaintext pooling is unaffected.
             if (policy == 0 || tls == 0) {
+                if (total_ms > 0) { deadline = clock_now_ms() + total_ms; }
                 # 1.13.6 — the h2 path applies this request's own timeouts;
                 # through 1.13.5 it ran on whatever the conn's opener set.
-                var tm = alloc_via(a, 24);
+                var tm = alloc_via(a, 40);
                 if (tm == 0) { return _sandhi_resp_err_a(a, SANDHI_ERR_INTERNAL); }
                 store64(tm, sandhi_http_options_get_read_ms(opts));
                 store64(tm + 8, sandhi_http_options_get_write_ms(opts));
-                store64(tm + 16, sandhi_http_options_get_total_ms(opts));
-                var h2c = sandhi_http_pool_take_h2(pool, host, port, tls);
-                if (h2c != 0) {
-                    return _sandhi_h2_exchange_a(a, h2c, method, url, user_headers, body, body_len, tm);
-                }
-                # Try ALPN promotion only when the pool has nothing for
-                # this route in either map. If the 1.1 slot already has
-                # an idle conn, a previous promotion attempt landed there
-                # (server picked 1.1) — repeating it would burn a TLS
-                # handshake every request instead of reusing the idle
-                # 1.1 conn.
-                if (tls == 1 && _sandhi_pool_has_idle(pool, host, port, 1) == 0) {
-                    var promoted = _sandhi_http_try_h2_promote_a(a, url, opts, host, port, pool, seed);
-                    if (promoted != 0) {
-                        return _sandhi_h2_exchange_a(a, promoted, method, url, user_headers, body, body_len, tm);
+                store64(tm + 16, total_ms);
+                store64(tm + 24, sandhi_http_options_bytes(opts));   # 1.14.1
+                store64(tm + 32, deadline);                          # 1.14.1
+                var idem = 0;
+                if (_sandhi_method_is_idempotent(method) == 1) { idem = 1; }
+                var attempt = 0;
+                while (attempt < 2) {
+                    var h2c = sandhi_http_pool_take_h2(pool, host, port, tls);
+                    var reused = 0;
+                    if (h2c != 0) { reused = 1; }
+                    # Try ALPN promotion only when the pool has nothing for
+                    # this route in either map. If the 1.1 slot already has
+                    # an idle conn, a previous promotion attempt landed there
+                    # (server picked 1.1) — repeating it would burn a TLS
+                    # handshake every request instead of reusing the idle
+                    # 1.1 conn. A route the pool cannot key is not promoted
+                    # at all (1.14.1, S5-20).
+                    if (h2c == 0 && tls == 1 && _sandhi_pool_has_idle(pool, host, port, 1) == 0
+                      && _h2_route_keyable(host, port, tls) == 1) {
+                        var pe[8];
+                        h2c = _h2_promote_dl_a(a, u, method, opts, host, port, pool, seed, deadline, &pe);
+                        if (h2c == 0 && load64(&pe) == SANDHI_ERR_TIMEOUT) {
+                            return _sandhi_resp_err_a(a, SANDHI_ERR_TIMEOUT);
+                        }
                     }
+                    if (h2c == 0) { break; }
+                    var info[8];
+                    var r = _sandhi_h2_exchange_ex_a(a, h2c, method, url, user_headers, body, body_len, tm, &info);
+                    if (attempt == 1 || _h2_retry_ok(r, load64(&info), reused, idem) == 0) { return r; }
+                    attempt = attempt + 1;
                 }
             }
         }
@@ -363,7 +536,11 @@ fn _sandhi_http_auto_once_a(a, method, url, user_headers, body, body_len, opts, 
     var read_ms = sandhi_http_options_get_read_ms(opts);
     var write_ms = sandhi_http_options_get_write_ms(opts);
     var connect_ms = sandhi_http_options_get_connect_ms(opts);
-    var total_ms = sandhi_http_options_get_total_ms(opts);
+    # 1.14.1 — what is left of the request's time, when the h2 path took some.
+    if (deadline > 0) {
+        total_ms = deadline - clock_now_ms();
+        if (total_ms <= 0) { return _sandhi_resp_err_a(a, SANDHI_ERR_TIMEOUT); }
+    }
     # 1.9.12 P1 — a real request context, so the TLS policy reaches enforcement.
     #
     # The 0-RTT and cred-digest slots are copied from `seed`, built once per
@@ -384,7 +561,9 @@ fn _sandhi_http_auto_once(method, url, user_headers, body, body_len, opts): i64 
 }
 
 # Auto-path redirect driver. Same shape as `_sandhi_http_follow`:
-# per-hop locals reassigned in place to keep the frame small.
+# per-hop locals reassigned in place to keep the frame small. 1.14.1 — a
+# hop's headers that do not fit in `a` end the chain as INTERNAL; through
+# 1.14.0 a cross-authority hop then went out with no headers (S4-07).
 fn _sandhi_http_auto_follow_a(a, method, url, user_headers, body, body_len, opts, max_hops, seed): i64 {
     var m = method;
     var u = url;
@@ -405,7 +584,12 @@ fn _sandhi_http_auto_follow_a(a, method, url, user_headers, body, body_len, opts
             return r;
         }
 
-        h = _sandhi_http_hop_headers_a(a, seed, u, next, h);
+        var nh[8];
+        if (_sandhi_http_hop_headers_ok_a(a, seed, u, next, h, &nh) == 0) {
+            store64(r + SANDHI_RESP_OFF_ERR_KIND, SANDHI_ERR_INTERNAL);
+            return r;
+        }
+        h = load64(&nh);
 
         if (sandhi_http_status(r) == 303) { m = "GET"; b = 0; bl = 0; }
         u = next;
@@ -436,6 +620,11 @@ fn sandhi_http_request_auto_a(a, method, url, user_headers, body, body_len, opts
     # one request could be made eligible for 0-RTT by another's opt-in, or
     # key its TLS session under another's credentials. An OOM here is a
     # per-request failure -> INTERNAL.
+    #
+    # 1.14.1 — a method that is not a token is PARSE before anything is
+    # opened: the h2 promotion connected first, and only the 1.1 request line
+    # refused it (S4-16, S7-18).
+    if (_sandhi_hdr_is_token(method) == 0) { return _sandhi_resp_err_a(a, SANDHI_ERR_PARSE); }
     var seed = _sandhi_reqctx_new_a(a);
     if (seed == 0) { return _sandhi_resp_err_a(a, SANDHI_ERR_INTERNAL); }
     store64(seed + SANDHI_REQCTX_OFF_ALLOW_0RTT, sandhi_http_options_get_allow_0rtt(opts));

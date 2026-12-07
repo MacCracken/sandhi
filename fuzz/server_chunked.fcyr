@@ -1,0 +1,300 @@
+# Fuzz: the server's request framing step (`_hsv_request_step`) over chunked
+# request bodies — the 1.14.0 decoder (`_hsv_chunked_scan`,
+# `_hsv_dechunk_request`) that rewrites the request in place, behind the head
+# check and the resumable header scan (1.14.1). Each case builds a chunked POST
+# (Transfer-Encoding spelling and spacing, other fields, chunk sizes in either
+# case with leading zeros, extensions, trailers) from its seed, and a quarter of
+# the cases get 1-3 byte-level mutations. The request is fed to the step whole,
+# and again in random pieces as a socket would deliver it, each into a buffer
+# with a canary past the byte the step may NUL. Fails (and fz_driver.cyr names
+# the case and seed) on a fault, an over-read (exit 134), a write past the
+# buffer (canary, exit 3), the two feeds disagreeing (exit 4), an answer that
+# is not a length or a sentinel (exit 5), for an unmutated case a decode that
+# is not exactly the chunks' data under `Content-Length: <n>` with no
+# Transfer-Encoding left (exit 6), or, for any case whose head the mutation
+# left alone, an answer other than an independent reference decoder's over the
+# body: complete with the same data, malformed, or incomplete (exit 7).
+# Stdlib auto-included via cyrius.cyml; sandhi modules below (single-pass order).
+
+include "src/tls_policy/session_cache.cyr"
+include "src/http/conn.cyr"
+include "src/server/mod.cyr"
+include "fuzz/fz_driver.cyr"
+
+const _SC_CAP = 24000;
+var _sc_req = 0;         # the built request
+var _sc_body = 0;        # the chunks' data, in order
+var _sc_blen = 0;
+var _sc_head = 0;        # the request head as built
+var _sc_hlen = 0;
+var _sc_ref = 0;         # the reference decoder's output
+
+fn _sc_put(b, p, s, n) {
+    if (p + n > _SC_CAP) { return p; }
+    memcpy(b + p, s, n);
+    return p + n;
+}
+
+fn _sc_puts(b, p, s) {
+    return _sc_put(b, p, s, strlen(s));
+}
+
+# Append `v` in hex (upper or lower case, `zeros` leading zeros).
+fn _sc_hex(b, p, v, upper, zeros) {
+    var tmp[24];
+    var n = 0;
+    if (v == 0) { store8(&tmp, 48); n = 1; }
+    while (v > 0) {
+        var d = v & 15;
+        var c = 48 + d;
+        if (d >= 10) {
+            c = 87 + d;
+            if (upper == 1) { c = 55 + d; }
+        }
+        store8(&tmp + n, c);
+        n = n + 1;
+        v = v >> 4;
+    }
+    var z = 0;
+    while (z < zeros) { p = _sc_put(b, p, "0", 1); z = z + 1; }
+    while (n > 0) {
+        n = n - 1;
+        p = _sc_put(b, p, &tmp + n, 1);
+    }
+    return p;
+}
+
+# A chunk extension, or nothing.
+fn _sc_ext(b, p) {
+    var k = fz_below(8);
+    if (k == 0) { return _sc_puts(b, p, ";a=b"); }
+    if (k == 1) { return _sc_puts(b, p, ";x"); }
+    if (k == 2) { return _sc_puts(b, p, " ;q=\"v\""); }
+    if (k == 3) { return _sc_puts(b, p, "\t;n=1;m"); }
+    return p;
+}
+
+# Build case k's request into _sc_req, its chunks' data into _sc_body: the
+# request's length.
+fn _sc_build(k) {
+    var b = _sc_req;
+    var p = _sc_puts(b, 0, "POST /up HTTP/1.1\r\nHost: h\r\n");
+    if (fz_one_in(3) == 1) { p = _sc_puts(b, p, "X-Before: 1\r\n"); }
+    var te = fz_below(6);
+    if (te == 0) { p = _sc_puts(b, p, "Transfer-Encoding: chunked\r\n"); }
+    if (te == 1) { p = _sc_puts(b, p, "transfer-encoding:Chunked\r\n"); }
+    if (te == 2) { p = _sc_puts(b, p, "Transfer-Encoding:  CHUNKED \r\n"); }
+    if (te == 3) { p = _sc_puts(b, p, "TRANSFER-ENCODING: chunked\t\r\n"); }
+    if (te == 4) { p = _sc_puts(b, p, "Transfer-Encoding: chunked\r\n"); }
+    if (te == 5) { p = _sc_puts(b, p, "Transfer-encoding: chunked \t\r\n"); }
+    if (fz_one_in(3) == 1) { p = _sc_puts(b, p, "X-After: two words\r\n"); }
+    p = _sc_puts(b, p, "\r\n");
+    memcpy(_sc_head, b, p);
+    _sc_hlen = p;
+    _sc_blen = 0;
+    var chunks = fz_below(8);
+    var c = 0;
+    while (c < chunks && p < _SC_CAP - 4200) {
+        var sz = 1 + fz_below(64);
+        if (fz_one_in(5) == 1) { sz = 1 + fz_below(3000); }
+        p = _sc_hex(b, p, sz, fz_below(2), fz_below(3));
+        p = _sc_ext(b, p);
+        p = _sc_puts(b, p, "\r\n");
+        var i = 0;
+        while (i < sz) {
+            var ch = fz_below(256);
+            store8(b + p + i, ch);
+            store8(_sc_body + _sc_blen + i, ch);
+            i = i + 1;
+        }
+        p = p + sz;
+        _sc_blen = _sc_blen + sz;
+        p = _sc_puts(b, p, "\r\n");
+        c = c + 1;
+    }
+    p = _sc_hex(b, p, 0, 0, fz_below(2));
+    p = _sc_ext(b, p);
+    p = _sc_puts(b, p, "\r\n");
+    var tr = fz_below(3);
+    while (tr > 0) { p = _sc_puts(b, p, "X-Trailer: t\r\n"); tr = tr - 1; }
+    p = _sc_puts(b, p, "\r\n");
+    if (fz_one_in(4) == 1) { p = _sc_puts(b, p, "GET /next HTTP/1.1\r\n"); }
+    return p;
+}
+
+# The first LF in src[from, n), or n.
+fn _sc_nl(src, from, n) {
+    var i = from;
+    while (i < n && load8(src + i) != 10) { i = i + 1; }
+    return i;
+}
+
+# Value of hex digit `c`, or -1.
+fn _sc_hexval(c) {
+    if (c >= 48 && c <= 57) { return c - 48; }
+    if (c >= 97 && c <= 102) { return c - 87; }
+    if (c >= 65 && c <= 70) { return c - 55; }
+    return 0 - 1;
+}
+
+# The reference decode of a chunked body src[bo, n) per RFC 9112 §7.1 and the
+# limits the server sets (a size or trailer line of at most 4096 bytes, a size
+# of at most 0x7FFFFFFF; extensions and trailer fields are skipped): the data
+# into _sc_ref and its length, -1 malformed, or -2 when more bytes are needed.
+fn _sc_ref_decode(src, bo, n) {
+    var p = bo;
+    var out = 0;
+    loop {
+        var eol = _sc_nl(src, p, n);
+        if (eol >= n) {
+            if (n - p > 4096) { return 0 - 1; }
+            return 0 - 2;
+        }
+        if (eol - p > 4096) { return 0 - 1; }
+        if (eol == p || load8(src + eol - 1) != 13) { return 0 - 1; }
+        var e = eol - 1;
+        var i = p;
+        var size = 0;
+        while (i < e && _sc_hexval(load8(src + i)) >= 0) {
+            size = size * 16 + _sc_hexval(load8(src + i));
+            if (size > 0x7FFFFFFF) { return 0 - 1; }
+            i = i + 1;
+        }
+        if (i == p) { return 0 - 1; }
+        while (i < e && (load8(src + i) == 32 || load8(src + i) == 9)) { i = i + 1; }
+        if (i < e && load8(src + i) != 59) { return 0 - 1; }
+        p = eol + 1;
+        if (size == 0) {
+            loop {
+                var te = _sc_nl(src, p, n);
+                if (te >= n) {
+                    if (n - p > 4096) { return 0 - 1; }
+                    return 0 - 2;
+                }
+                if (te - p > 4096) { return 0 - 1; }
+                if (te == p || (te == p + 1 && load8(src + p) == 13)) { return out; }
+                p = te + 1;
+            }
+        }
+        if (n - p < size + 2) { return 0 - 2; }
+        if (load8(src + p + size) != 13 || load8(src + p + size + 1) != 10) { return 0 - 1; }
+        memcpy(_sc_ref + out, src + p, size);
+        out = out + size;
+        p = p + size + 2;
+    }
+    return 0 - 1;
+}
+
+# A buffer of `n + 1` bytes (the request and the NUL the step may write) and a
+# 16-byte canary after it, from `a`: the buffer, or 0.
+fn _sc_buf(a, n) {
+    var w = alloc_via(a, n + 1 + 16);
+    if (w == 0) { return 0; }
+    memset(w + n + 1, 0xA5, 16);
+    return w;
+}
+
+fn _sc_canary_ok(w, n) {
+    var i = 0;
+    while (i < 16) {
+        if (load8(w + n + 1 + i) != 0xA5) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# Feed `n` bytes of `src` into `w` and step: whole (pieces == 0) or in random
+# pieces. The step's answer.
+fn _sc_feed(w, src, n, pieces) {
+    var fr[32];
+    store64(&fr, 0 - 1);
+    if (pieces == 0) {
+        memcpy(w, src, n);
+        return _hsv_request_step(w, n, &fr);
+    }
+    var have = 0;
+    var r = 0;
+    while (have < n && r == 0) {
+        var step = 1 + fz_below(pieces);
+        if (have + step > n) { step = n - have; }
+        memcpy(w + have, src + have, step);
+        have = have + step;
+        r = _hsv_request_step(w, have, &fr);
+    }
+    return r;
+}
+
+fn _sc_case(k) {
+    var n = _sc_build(k);
+    var mutated = 0;
+    if (k % 4 == 3) {
+        n = fz_mutate(_sc_req, n, _SC_CAP);
+        mutated = 1;
+    }
+    fz_mix(n);
+    var a = fz_arena();
+    var w1 = _sc_buf(a, n);
+    var w2 = _sc_buf(a, n);
+    if (w1 == 0 || w2 == 0) { fz_mix(0 - 9); return 0; }
+    var pieces = 1 + fz_below(64);
+    if (fz_one_in(4) == 1) { pieces = 1; }
+    var r1 = _sc_feed(w1, _sc_req, n, 0);
+    var r2 = _sc_feed(w2, _sc_req, n, pieces);
+    fz_mix(r1);
+    if (_sc_canary_ok(w1, n) == 0 || _sc_canary_ok(w2, n) == 0) { syscall(60, 3); }
+    if (r1 != r2) { syscall(60, 4); }
+    if (r1 > n) { syscall(60, 5); }
+    if (r1 < 0 && r1 != SANDHI_SERVER_ERR_MALFORMED && r1 != SANDHI_SERVER_ERR_TOO_LARGE) { syscall(60, 5); }
+    if (r1 > 0) {
+        if (load8(w1 + r1) != 0 || load8(w2 + r1) != 0) { syscall(60, 5); }
+        if (memeq(w1, w2, r1) != 1) { syscall(60, 4); }
+        fz_mix_bytes(w1, r1);
+    }
+    if (mutated == 0) {
+        if (r1 <= 0) { syscall(60, 6); }
+        var bo = sandhi_server_body_offset(w1, r1);
+        if (bo < 0 || r1 - bo != _sc_blen) { syscall(60, 6); }
+        if (memeq(w1 + bo, _sc_body, _sc_blen) != 1) { syscall(60, 6); }
+        if (sandhi_server_content_length(w1, r1) != _sc_blen) { syscall(60, 6); }
+        if (sandhi_server_request_has_unsupported_te(w1, r1) != 0) { syscall(60, 6); }
+        if (sandhi_server_request_has_dup_smuggling_header(w1, r1) != 0) { syscall(60, 6); }
+    }
+    if (n >= _sc_hlen && memeq(_sc_req, _sc_head, _sc_hlen) == 1) {
+        var want = _sc_ref_decode(_sc_req, _sc_hlen, n);
+        fz_mix(want);
+        if (want == 0 - 1 && r1 != SANDHI_SERVER_ERR_MALFORMED) { syscall(60, 7); }
+        if (want == 0 - 2 && r1 != 0) { syscall(60, 7); }
+        if (want >= 0) {
+            if (r1 <= 0) { syscall(60, 7); }
+            var rb = sandhi_server_body_offset(w1, r1);
+            if (rb < 0 || r1 - rb != want) { syscall(60, 7); }
+            if (memeq(w1 + rb, _sc_ref, want) != 1) { syscall(60, 7); }
+            if (sandhi_server_content_length(w1, r1) != want) { syscall(60, 7); }
+        }
+    }
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    _sc_req = alloc(_SC_CAP + 64);
+    _sc_body = alloc(_SC_CAP + 64);
+    _sc_head = alloc(_SC_CAP + 64);
+    _sc_ref = alloc(_SC_CAP + 64);
+
+    # --- baselines: one chunked request decodes, whole and a byte at a time ---
+    var ok = "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+    var ol = strlen(ok);
+    var b1 = alloc(ol + 32);
+    var b2 = alloc(ol + 32);
+    var r1 = _sc_feed(b1, ok, ol, 0);
+    var r2 = _sc_feed(b2, ok, ol, 1);
+    if (r1 <= 0 || r1 != r2) { return 10; }
+    if (sandhi_server_content_length(b1, r1) != 5) { return 11; }
+
+    # --- the seeded mutation corpus ---
+    return fz_run("server chunked fuzz", 20000, &_sc_case);
+}
+
+var _ec = main();
+syscall(60, _ec);

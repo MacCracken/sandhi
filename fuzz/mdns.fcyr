@@ -1,0 +1,261 @@
+# Fuzz: _sandhi_local_mdns_answer — the mDNS resolvers' datagram parse
+# (untrusted LAN traffic: any host can send to 224.0.0.251:5353). 1.14.1.
+# A seeded corpus through fuzz/fz_driver.cyr: responses and queries (QR set
+# and clear, opcodes and rcodes), 0-2 questions, the wanted name's A records
+# with case variants and the cache-flush bit, CNAME chains from it (past the
+# 8-hop budget, and loops), unrelated records, answers spread over the three
+# record sections, compression pointers backward, forward and onto
+# themselves. A quarter of the cases are parsed as built and must answer
+# exactly what was planted; the rest get structured and byte-level mutations
+# and must keep the invariants: a query never answers, and an answer is an
+# address whose four bytes are in the datagram. A fault, an over-read (exit
+# 134) or a broken invariant fails, and the driver names the case and seed.
+# Stdlib auto-included via cyrius.cyml; sandhi modules below (single-pass order).
+
+include "src/version_str.cyr"
+include "src/error.cyr"
+include "src/obs/trace.cyr"
+include "src/obs/prof.cyr"
+include "src/http/headers.cyr"
+include "src/http/url.cyr"
+include "src/tls_policy/session_cache.cyr"
+include "src/http/conn.cyr"
+include "src/tls_policy/policy.cyr"
+include "src/tls_policy/fingerprint.cyr"
+include "src/tls_policy/apply.cyr"
+include "src/http/response.cyr"
+include "src/net/resolve.cyr"
+include "src/http/client.cyr"
+include "src/http/pool.cyr"
+include "src/rpc/json.cyr"
+include "src/discovery/service.cyr"
+include "src/discovery/chain.cyr"
+include "src/discovery/daimon.cyr"
+include "src/discovery/local.cyr"
+include "src/main.cyr"
+include "fuzz/fz_driver.cyr"
+
+const _MD_CAP = 4096;
+var _md_buf = 0;
+var _md_want = 0;       # the wanted name, wire format
+var _md_wlen = 0;
+var _md_expect = 0;     # what an unmutated case must answer (-1: nothing)
+var _md_names = 0;      # other names the generator uses
+const _MD_NNAMES = 5;
+
+fn _md_u16(b, p, v) {
+    store8(b + p, (v >> 8) & 0xff);
+    store8(b + p + 1, v & 0xff);
+    return p + 2;
+}
+
+# The dotted name `n` in wire format at `p`, letters in random case when
+# `mix` is set; the new end.
+fn _md_name(b, p, n, mix) {
+    var l = _sandhi_resolve_encode_labels(n, b + p);
+    if (mix == 1) {
+        var i = 0;
+        while (i < l) {
+            var c = load8(b + p + i);
+            if (c >= 97 && c <= 122 && fz_one_in(2) == 1) { store8(b + p + i, c - 32); }
+            i = i + 1;
+        }
+    }
+    return p + l;
+}
+
+# A record's fixed part: TYPE, CLASS (IN, cache-flush sometimes), TTL, RDLENGTH.
+fn _md_fixed(b, p, rtype, rdlen) {
+    p = _md_u16(b, p, rtype);
+    var cls = 1;
+    if (fz_one_in(3) == 1) { cls = 0x8001; }
+    p = _md_u16(b, p, cls);
+    p = _md_u16(b, p, 0);
+    p = _md_u16(b, p, 120);
+    return _md_u16(b, p, rdlen);
+}
+
+fn _md_a(b, p, n, ip) {
+    p = _md_name(b, p, n, 1);
+    p = _md_fixed(b, p, 1, 4);
+    store8(b + p, ip & 0xff);
+    store8(b + p + 1, (ip >> 8) & 0xff);
+    store8(b + p + 2, (ip >> 16) & 0xff);
+    store8(b + p + 3, (ip >> 24) & 0xff);
+    return p + 4;
+}
+
+fn _md_cname(b, p, n, target) {
+    p = _md_name(b, p, n, 1);
+    var t[256];
+    var tl = _sandhi_resolve_encode_labels(target, &t);
+    p = _md_fixed(b, p, 5, tl);
+    memcpy(b + p, &t, tl);
+    return p + tl;
+}
+
+# "c<k>.local" for chain link k, in `out`.
+fn _md_link(out, k) {
+    store8(out, 99);
+    var n = 1 + fmt_int_buf(k, out + 1);
+    memcpy(out + n, ".local", 7);
+    return out;
+}
+
+# Build case k's datagram; leaves the planted answer in _md_expect. Its length.
+fn _md_build() {
+    var b = _md_buf;
+    var hdr_ok = 1;
+    var f2 = 0x84;
+    var f3 = 0;
+    var r = fz_below(10);
+    if (r == 0) { f2 = 0x00; hdr_ok = 0; }          # a query (a Known-Answer one, say)
+    elif (r == 1) { f2 = 0x8C; hdr_ok = 0; }        # opcode 1
+    elif (r == 2) { f3 = 0x03; hdr_ok = 0; }        # rcode 3
+    elif (r == 3) { f2 = 0x86; }                    # TC set: still a response
+    var qd = fz_below(3);
+    var p = 12;
+    var q = 0;
+    while (q < qd) {
+        if (fz_one_in(2) == 1) { p = _md_name(b, p, "myservice.local", 1); }
+        else { p = _md_name(b, p, load64(_md_names + fz_below(_MD_NNAMES) * 8), 0); }
+        p = _md_u16(b, p, 1);
+        p = _md_u16(b, p, 1);
+        q = q + 1;
+    }
+    # Records: noise, then maybe the wanted name's answer (direct or through
+    # a chain), more noise.
+    var nrr = 0;
+    var nn = fz_below(4);
+    while (nn > 0) {
+        p = _md_a(b, p, load64(_md_names + fz_below(_MD_NNAMES) * 8), 0x0A000000 | fz_below(256));
+        nrr = nrr + 1;
+        nn = nn - 1;
+    }
+    var expect = 0 - 1;
+    var shape = fz_below(5);
+    var ip = 0x0A00000A | (fz_below(200) << 8) | (1 << 16);
+    var lk[32];
+    var lk2[32];
+    if (shape == 0 || shape == 1) {
+        p = _md_a(b, p, "myservice.local", ip);
+        nrr = nrr + 1;
+        expect = ip;
+    } elif (shape == 2) {
+        var hops = fz_below(11);
+        var prev = "myservice.local";
+        var k = 0;
+        while (k < hops) {
+            _md_link(&lk, k);
+            p = _md_cname(b, p, prev, &lk);
+            nrr = nrr + 1;
+            memcpy(&lk2, &lk, 32);
+            prev = &lk2;
+            k = k + 1;
+        }
+        p = _md_a(b, p, prev, ip);
+        nrr = nrr + 1;
+        if (hops <= _SANDHI_RESOLVE_MAX_CNAME_HOPS) { expect = ip; }
+    } elif (shape == 3) {
+        p = _md_cname(b, p, "myservice.local", "c1.local");
+        p = _md_cname(b, p, "c1.local", "myservice.local");
+        nrr = nrr + 2;
+    }
+    nn = fz_below(3);
+    while (nn > 0) {
+        p = _md_a(b, p, load64(_md_names + fz_below(_MD_NNAMES) * 8), 0x0B000000 | fz_below(256));
+        nrr = nrr + 1;
+        nn = nn - 1;
+    }
+    # Spread the records over answer / authority / additional.
+    var an = fz_below(nrr + 1);
+    var ns = fz_below(nrr - an + 1);
+    var ar = nrr - an - ns;
+    _md_u16(b, 0, fz_below(65536));
+    store8(b + 2, f2);
+    store8(b + 3, f3);
+    _md_u16(b, 4, qd);
+    _md_u16(b, 6, an);
+    _md_u16(b, 8, ns);
+    _md_u16(b, 10, ar);
+    if (hdr_ok == 0) { expect = 0 - 1; }
+    _md_expect = expect;
+    return p;
+}
+
+# Structured mutations: a count, a label length, or a name byte turned into
+# a compression pointer (backward, forward or onto itself).
+fn _md_mutate(b, n) {
+    var op = fz_below(4);
+    if (op == 0 && n > 12) {
+        _md_u16(b, 4 + 2 * fz_below(4), fz_below(8));
+    } elif (op == 1 && n > 13) {
+        var i = 12 + fz_below(n - 12);
+        store8(b + i, fz_below(64));
+    } elif (op == 2 && n > 14) {
+        var j = 12 + fz_below(n - 13);
+        var tgt = fz_below(n + 8);
+        store8(b + j, 0xC0 | ((tgt >> 8) & 0x3f));
+        store8(b + j + 1, tgt & 0xff);
+    }
+    return fz_mutate(b, n, _MD_CAP);
+}
+
+# 1 when the address `ip`'s four bytes occur in the `n` bytes at `b`.
+fn _md_has_ip(b, n, ip) {
+    var i = 0;
+    while (i + 4 <= n) {
+        if (load8(b + i) == (ip & 0xff) && load8(b + i + 1) == ((ip >> 8) & 0xff)
+          && load8(b + i + 2) == ((ip >> 16) & 0xff) && load8(b + i + 3) == ((ip >> 24) & 0xff)) {
+            return 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn _md_check(buf, n, got) {
+    fz_mix(got);
+    if (got == 0 - 1) { return 0; }
+    if (n < 3 || (load8(buf + 2) & 0x80) == 0) { syscall(60, 3); }
+    if (_md_has_ip(buf, n, got) == 0) { syscall(60, 4); }
+    return 0;
+}
+
+fn _md_case(k) {
+    var n = _md_build();
+    var exact = fz_one_in(4);
+    if (exact == 0) { n = _md_mutate(_md_buf, n); }
+    fz_mix(n);
+    var a = fz_arena();
+    var buf = fz_exact(a, _md_buf, n);
+    if (buf == 0) { fz_mix(0 - 9); return 0; }
+    var got = _sandhi_local_mdns_answer(buf, n, _md_want, _md_wlen);
+    _md_check(buf, n, got);
+    if (exact == 1 && got != _md_expect) { syscall(60, 5); }
+    _md_check(buf, n, _sandhi_local_mdns_answer(buf, n, 0, 0));
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    _md_buf = alloc(_MD_CAP + 64);
+    _md_want = alloc(256);
+    _md_wlen = _sandhi_resolve_encode_labels("myservice.local", _md_want);
+    _md_names = alloc(_MD_NNAMES * 8);
+    store64(_md_names + 0, "printer.local");
+    store64(_md_names + 8, "myservice.example");
+    store64(_md_names + 16, "myservicx.local");
+    store64(_md_names + 24, "host.local");
+    store64(_md_names + 32, "a.b.c.local");
+
+    # --- degenerate ---
+    _sandhi_local_mdns_answer("", 0, _md_want, _md_wlen);
+    _sandhi_local_mdns_answer(_md_buf, 11, _md_want, _md_wlen);
+    _sandhi_local_mdns_answer(_md_buf, 12, 0, 0);
+
+    return fz_run("mdns fuzz", 20000, &_md_case);
+}
+
+var _ec = main();
+syscall(60, _ec);

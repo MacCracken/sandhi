@@ -96,7 +96,7 @@ jobs:
           fi
 
       - name: Test
-        # All FOUR suites, matching CI and the CLAUDE.md closeout gate.
+        # Every suite, matching CI and the CLAUDE.md closeout gate.
         # `alloc` and `rpc` were carved out of `sandhi.tcyr` (1.1.0 / 1.2.8)
         # and wired into CI, but this workflow was never updated — a release
         # could ship with either of them red.
@@ -105,6 +105,11 @@ jobs:
           cyrius test tests/h2.tcyr
           cyrius test tests/alloc.tcyr
           cyrius test tests/rpc.tcyr
+          cyrius test tests/server.tcyr
+          cyrius test tests/client.tcyr
+          cyrius test tests/h2_live.tcyr
+          cyrius test tests/stream.tcyr
+          cyrius test tests/discovery.tcyr
 
       - name: Regenerate dist bundles (base + the four profiles)
         # `--all` (cyrius 6.5.x) = base + every `[lib.<profile>]`, and emits

@@ -1,34 +1,259 @@
 # Fuzz: sandhi_json_* dotted-path extractor (untrusted JSON-RPC / API bodies).
-# `_sandhi_json_path_range(body, blen, path)` + `sandhi_json_get_string(body, path)`.
-# Must not crash / OOB-read / stack-overflow on deep nesting, unbalanced braces,
-# huge strings, arrays, embedded control bytes, truncation.
+# `_sandhi_json_path_range_a(a, body, blen, path)` + `sandhi_json_get_string_a`.
+# Must not crash / over-read / hang on deep nesting, unbalanced braces, huge
+# strings, arrays, escapes, control bytes, truncation.
+#
+# 1.14.1 — a seeded corpus through fuzz/fz_driver.cyr, as hpack / headers / dns
+# became at 1.13.7. Through 1.14.0 this fed random bytes, which rarely formed a
+# key the extractor matched, so its match, descent and value paths went largely
+# unexercised. Each case builds a JSON document holding one target path
+# (`k1` or `k1.k2`, keys from a set no direct member on the path uses) whose
+# value is a marker string, among noise members of every JSON shape. Objects
+# nested inside the noise also hold DECOYS: members named like the target keys
+# (`error`, `code`, `result`, ...), which the extractor must step over, since a
+# path names direct members only. A quarter of the cases are parsed as built
+# and must answer exactly the marker (a decoy answering fails); the rest get
+# 1-3 byte-level mutations and must answer, for every path (the dialects'
+# envelope paths among them), either nothing or a range inside the input. A
+# fault, an over-read (exit 134) or a broken invariant fails, and the driver
+# names the case and its seed.
 # Stdlib auto-included via cyrius.cyml; sandhi modules below (single-pass order).
 
 include "src/version_str.cyr"
 include "src/error.cyr"
 include "src/rpc/json.cyr"
+include "fuzz/fz_driver.cyr"
 
-var _fz_s = 1;
+const _JS_CAP = 24000;
+var _js_buf = 0;
+var _js_tk = 0;          # target keys
+const _JS_NTK = 6;
+var _js_nk = 0;          # noise keys, disjoint from the target keys
+const _JS_NNK = 6;
+var _js_moff = 0;        # the marker's offset in the built document
+var _js_mlen = 0;
+var _js_path = 0;        # the target path, a cstr in _js_pbuf
+var _js_pbuf = 0;
 
-# One draw from the LCG's high bits; its low bits are short-period (`s % 256` repeats every 256).
-fn _fz_next() {
-    _fz_s = (_fz_s * 1103515245 + 12345) & 0x7fffffff;
-    return (_fz_s >> 16) & 0x7fff;
+fn _js_put(b, p, s, n) {
+    if (p + n > _JS_CAP) { return p; }
+    memcpy(b + p, s, n);
+    return p + n;
 }
 
-fn _fz_fill(n, seed) {
-    var b = alloc(n + 1);
+fn _js_putc(b, p, c) {
+    if (p + 1 > _JS_CAP) { return p; }
+    store8(b + p, c);
+    return p + 1;
+}
+
+# 0-2 spaces.
+fn _js_ws(b, p) {
+    var n = fz_below(3);
+    while (n > 0) { p = _js_putc(b, p, 32); n = n - 1; }
+    return p;
+}
+
+# A string value: letters, sometimes escapes.
+fn _js_str(b, p) {
+    p = _js_putc(b, p, 34);
+    var n = fz_below(24);
     var i = 0;
-    _fz_s = seed;
     while (i < n) {
-        var c = _fz_next() % 256;
-        # bias toward JSON structure bytes
-        if ((i % 4) == 0) { var p = _fz_next() % 8; if (p == 0) { c = 123; } if (p == 1) { c = 125; } if (p == 2) { c = 34; } if (p == 3) { c = 58; } if (p == 4) { c = 44; } if (p == 5) { c = 91; } if (p == 6) { c = 93; } }
-        store8(b + i, c);
+        var e = fz_below(12);
+        if (e == 0) { p = _js_put(b, p, "\\\"", 2); }
+        elif (e == 1) { p = _js_put(b, p, "\\\\", 2); }
+        elif (e == 2) { p = _js_put(b, p, "\\n", 2); }
+        elif (e == 3) { p = _js_put(b, p, "\\u00e9", 6); }
+        else { p = _js_putc(b, p, 97 + fz_below(26)); }
         i = i + 1;
     }
-    store8(b + n, 0);
-    return b;
+    return _js_putc(b, p, 34);
+}
+
+fn _js_number(b, p) {
+    if (fz_one_in(3) == 1) { p = _js_putc(b, p, 45); }
+    var n = 1 + fz_below(4);
+    if (fz_one_in(12) == 1) { n = 30; }
+    while (n > 0) { p = _js_putc(b, p, 48 + fz_below(10)); n = n - 1; }
+    if (fz_one_in(4) == 1) { p = _js_put(b, p, ".5", 2); }
+    if (fz_one_in(6) == 1) { p = _js_put(b, p, "e+12", 4); }
+    return p;
+}
+
+# A key: `"name"` and a colon, with spaces around it sometimes.
+fn _js_key(b, p, name) {
+    p = _js_putc(b, p, 34);
+    p = _js_put(b, p, name, strlen(name));
+    p = _js_putc(b, p, 34);
+    p = _js_ws(b, p);
+    p = _js_putc(b, p, 58);
+    return _js_ws(b, p);
+}
+
+fn _js_noise_key() {
+    return load64(_js_nk + fz_below(_JS_NNK) * 8);
+}
+
+# A noise value of any JSON shape; containers stop at depth 6.
+fn _js_value(b, p, depth) {
+    var t = fz_below(8);
+    if (depth > 6) { t = fz_below(4); }
+    if (t == 0 || t == 3) { return _js_str(b, p); }
+    if (t == 1) { return _js_number(b, p); }
+    if (t == 2) {
+        var l = fz_below(3);
+        if (l == 0) { return _js_put(b, p, "true", 4); }
+        if (l == 1) { return _js_put(b, p, "false", 5); }
+        return _js_put(b, p, "null", 4);
+    }
+    if (t == 4 || t == 5) { return _js_object(b, p, depth + 1); }
+    return _js_array(b, p, depth + 1);
+}
+
+# A key for a member of an object nested in the noise: one time in three a
+# decoy, named like a target key.
+fn _js_nested_key() {
+    if (fz_one_in(3) == 1) { return load64(_js_tk + fz_below(_JS_NTK) * 8); }
+    return _js_noise_key();
+}
+
+fn _js_object(b, p, depth) {
+    p = _js_putc(b, p, 123);
+    var n = fz_below(5);
+    var i = 0;
+    while (i < n) {
+        if (i > 0) { p = _js_putc(b, p, 44); p = _js_ws(b, p); }
+        p = _js_key(b, p, _js_nested_key());
+        p = _js_value(b, p, depth);
+        i = i + 1;
+    }
+    return _js_putc(b, p, 125);
+}
+
+fn _js_array(b, p, depth) {
+    p = _js_putc(b, p, 91);
+    var n = fz_below(5);
+    var i = 0;
+    while (i < n) {
+        if (i > 0) { p = _js_putc(b, p, 44); }
+        p = _js_value(b, p, depth);
+        i = i + 1;
+    }
+    return _js_putc(b, p, 93);
+}
+
+# 0-3 noise members, each led by a comma when `lead` is set or it is not the
+# first. Returns the new end; `*count` gains the members written.
+fn _js_noise_members(b, p, lead, count) {
+    var n = fz_below(4);
+    var i = 0;
+    while (i < n) {
+        if (lead == 1 || load64(count) > 0) { p = _js_putc(b, p, 44); p = _js_ws(b, p); }
+        p = _js_key(b, p, _js_noise_key());
+        p = _js_value(b, p, 1);
+        store64(count, load64(count) + 1);
+        i = i + 1;
+    }
+    return p;
+}
+
+# The marker string value; its body's offset and length recorded.
+fn _js_marker(b, p, k) {
+    p = _js_putc(b, p, 34);
+    _js_moff = p;
+    p = _js_put(b, p, "mark", 4);
+    var d[24];
+    var n = fmt_int_buf(k, &d);
+    p = _js_put(b, p, &d, n);
+    _js_mlen = p - _js_moff;
+    return _js_putc(b, p, 34);
+}
+
+# Case k's document: an object of noise members around the target member,
+# whose path (`k1`, or `k1.k2` with k2 inside an object of its own noise) is
+# left in _js_path. Returns the length.
+fn _js_doc(b, k) {
+    var i1 = fz_below(_JS_NTK);
+    var k1 = load64(_js_tk + i1 * 8);
+    var two = fz_below(2);
+    var i2 = (i1 + 1 + fz_below(_JS_NTK - 1)) % _JS_NTK;
+    var k2 = load64(_js_tk + i2 * 8);
+    var cnt[8];
+    store64(&cnt, 0);
+    var p = _js_putc(b, 0, 123);
+    p = _js_noise_members(b, p, 0, &cnt);
+    if (load64(&cnt) > 0) { p = _js_putc(b, p, 44); }
+    p = _js_key(b, p, k1);
+    var pl = strlen(k1);
+    memcpy(_js_pbuf, k1, pl);
+    if (two == 1) {
+        var inner[8];
+        store64(&inner, 0);
+        p = _js_putc(b, p, 123);
+        p = _js_noise_members(b, p, 0, &inner);
+        if (load64(&inner) > 0) { p = _js_putc(b, p, 44); }
+        p = _js_key(b, p, k2);
+        p = _js_marker(b, p, k);
+        p = _js_noise_members(b, p, 1, &inner);
+        p = _js_putc(b, p, 125);
+        store8(_js_pbuf + pl, 46);
+        var l2 = strlen(k2);
+        memcpy(_js_pbuf + pl + 1, k2, l2);
+        pl = pl + 1 + l2;
+    } else {
+        p = _js_marker(b, p, k);
+    }
+    store8(_js_pbuf + pl, 0);
+    _js_path = _js_pbuf;
+    store64(&cnt, 1);
+    p = _js_noise_members(b, p, 1, &cnt);
+    return _js_putc(b, p, 125);
+}
+
+# Fold one path's answers into the digest and check them. `exact` set: the
+# document is as built, so the target path must answer the marker.
+fn _js_probe(a, buf, n, cbuf, path, exact) {
+    var r = _sandhi_json_path_range_a(a, buf, n, path);
+    fz_mix(r);
+    if (r != 0 - 1) {
+        var off = r >> 32;
+        var len = r & 0xFFFFFFFF;
+        if (off < 0 || len < 0 || off + len > n) { syscall(60, 3); }
+    }
+    var s = sandhi_json_get_string_a(a, cbuf, path);
+    fz_mix_cstr(s);
+    if (s != 0 && strlen(s) > n) { syscall(60, 4); }
+    var raw = _sandhi_json_get_raw_a(a, cbuf, path);
+    fz_mix_cstr(raw);
+    if (raw != 0 && strlen(raw) > n) { syscall(60, 7); }
+    fz_mix(sandhi_json_get_int_a(a, cbuf, path));
+    if (exact == 1) {
+        if (r != ((_js_moff << 32) | _js_mlen)) { syscall(60, 5); }
+        if (s == 0 || strlen(s) != _js_mlen || memeq(s, _js_buf + _js_moff, _js_mlen) != 1) { syscall(60, 6); }
+    }
+    return 0;
+}
+
+fn _js_case(k) {
+    var n = _js_doc(_js_buf, k);
+    var exact = fz_one_in(4);
+    if (exact == 0) { n = fz_mutate(_js_buf, n, _JS_CAP); }
+    fz_mix(n);
+    var a = fz_arena();
+    var buf = fz_exact(a, _js_buf, n);
+    var cbuf = alloc_via(a, n + 1);
+    if (buf == 0 || cbuf == 0) { fz_mix(0 - 9); return 0; }
+    memcpy(cbuf, _js_buf, n);
+    store8(cbuf + n, 0);
+    _js_probe(a, buf, n, cbuf, _js_path, exact);
+    _js_probe(a, buf, n, cbuf, load64(_js_tk + fz_below(_JS_NTK) * 8), 0);
+    _js_probe(a, buf, n, cbuf, "x.y", 0);
+    _js_probe(a, buf, n, cbuf, "value.sessionId.deep", 0);
+    _js_probe(a, buf, n, cbuf, "error.code", 0);
+    _js_probe(a, buf, n, cbuf, "value.error", 0);
+    _js_probe(a, buf, n, cbuf, "result", 0);
+    return 0;
 }
 
 fn _probe(body, blen) {
@@ -40,6 +265,22 @@ fn _probe(body, blen) {
 
 fn main() {
     alloc_init();
+    _js_buf = alloc(_JS_CAP + 64);
+    _js_pbuf = alloc(256);
+    _js_tk = alloc(_JS_NTK * 8);
+    store64(_js_tk + 0, "value");
+    store64(_js_tk + 8, "sessionId");
+    store64(_js_tk + 16, "result");
+    store64(_js_tk + 24, "error");
+    store64(_js_tk + 32, "code");
+    store64(_js_tk + 40, "id");
+    _js_nk = alloc(_JS_NNK * 8);
+    store64(_js_nk + 0, "x");
+    store64(_js_nk + 8, "y");
+    store64(_js_nk + 16, "zz");
+    store64(_js_nk + 24, "w");
+    store64(_js_nk + 32, "q");
+    store64(_js_nk + 40, "n0");
 
     # --- baseline: valid JSON extract must work ---
     var okj = "{\"a\":{\"b\":\"hi\"}}";
@@ -88,31 +329,8 @@ fn main() {
         di = di + 1;
     }
 
-    # --- huge string value ---
-    var big = _fz_fill(9000, 3);
-    memcpy(big, "{\"a\":\"", 6);
-    _probe(big, 9000);
-
-    # --- raw / biased random of many sizes ---
-    var sizes[48];
-    store64(&sizes + 0, 1); store64(&sizes + 8, 16); store64(&sizes + 16, 128);
-    store64(&sizes + 24, 1024); store64(&sizes + 32, 8192); store64(&sizes + 40, 32768);
-    var zi = 0;
-    while (zi < 6) {
-        var sz = load64(&sizes + zi * 8);
-        var seed = 5 + sz;
-        var iter = 0;
-        while (iter < 20) {
-            var rb = _fz_fill(sz, seed);
-            _probe(rb, sz);
-            seed = seed + 2654435761;
-            iter = iter + 1;
-        }
-        zi = zi + 1;
-    }
-
-    syscall(1, 1, "json fuzz: ok\n", 14);
-    syscall(60, 0);
+    # --- the seeded corpus ---
+    return fz_run("json fuzz", 20000, &_js_case);
 }
 
 var _ec = main();

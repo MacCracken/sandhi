@@ -17,8 +17,9 @@
 
 # Join base URL and a path. Handles trailing-slash presence or absence
 # on base. Path must start with '/'.
-# Join base + path into `a`. Returns 0 on OOM.
+# Join base + path into `a`. Returns 0 on OOM or a 0 base / path.
 fn _sandhi_wd_join_a(a, base, path): i64 {
+    if (base == 0 || path == 0) { return 0; }
     var blen = strlen(base);
     var plen = strlen(path);
     var has_trailing = 0;
@@ -39,29 +40,46 @@ fn _sandhi_wd_join(base, path): i64 {
     return _sandhi_wd_join_a(default_alloc(), base, path);
 }
 
-# Build base + "/session/{id}" + suffix into `a`. The trim-copy of the
-# base lives in `a`; the str_builder scratch still uses the global bump,
-# but the final cstr is dup'd into `a` so arena reset reclaims it.
+# The concatenation of the cstrs `s1`..`s4` (a 0 one is skipped) in one
+# allocation from `a`, or 0 on OOM.
+fn _sandhi_wd_cat_a(a, s1, s2, s3, s4): i64 {
+    var l1 = 0;
+    var l2 = 0;
+    var l3 = 0;
+    var l4 = 0;
+    if (s1 != 0) { l1 = strlen(s1); }
+    if (s2 != 0) { l2 = strlen(s2); }
+    if (s3 != 0) { l3 = strlen(s3); }
+    if (s4 != 0) { l4 = strlen(s4); }
+    var out = alloc_via(a, l1 + l2 + l3 + l4 + 1);
+    if (out == 0) { return 0; }
+    memcpy(out, s1, l1);
+    memcpy(out + l1, s2, l2);
+    memcpy(out + l1 + l2, s3, l3);
+    memcpy(out + l1 + l2 + l3, s4, l4);
+    store8(out + l1 + l2 + l3 + l4, 0);
+    return out;
+}
+
+# Build base + "/session/{id}" + suffix into `a` — one allocation (a
+# trailing '/' on the base is dropped). Returns 0 on OOM, or when the
+# base or the session id is 0: the id a failed new-session extract
+# returns (1.14.1: every session verb crashed on it).
 fn _sandhi_wd_session_url_a(a, base, session_id, suffix): i64 {
-    var sb = str_builder_new();
+    if (base == 0 || session_id == 0) { return 0; }
     var blen = strlen(base);
-    var has_trailing = 0;
-    if (blen > 0 && load8(base + blen - 1) == 47) { has_trailing = 1; }
-    if (has_trailing == 1) {
-        var trimmed = alloc_via(a, blen);
-        if (trimmed == 0) { return 0; }
-        memcpy(trimmed, base, blen - 1);
-        store8(trimmed + blen - 1, 0);
-        str_builder_add_cstr(sb, trimmed);
-    } else {
-        str_builder_add_cstr(sb, base);
-    }
-    str_builder_add_cstr(sb, "/session/");
-    str_builder_add_cstr(sb, session_id);
-    if (suffix != 0 && strlen(suffix) > 0) {
-        str_builder_add_cstr(sb, suffix);
-    }
-    return _sandhi_json_dup_a(a, str_data(str_builder_build(sb)));
+    if (blen > 0 && load8(base + blen - 1) == 47) { blen = blen - 1; }
+    var il = strlen(session_id);
+    var sl = 0;
+    if (suffix != 0) { sl = strlen(suffix); }
+    var out = alloc_via(a, blen + 9 + il + sl + 1);
+    if (out == 0) { return 0; }
+    memcpy(out, base, blen);
+    memcpy(out + blen, "/session/", 9);
+    memcpy(out + blen + 9, session_id, il);
+    memcpy(out + blen + 9 + il, suffix, sl);
+    store8(out + blen + 9 + il + sl, 0);
+    return out;
 }
 
 fn _sandhi_wd_session_url(base, session_id, suffix): i64 {
@@ -71,6 +89,26 @@ fn _sandhi_wd_session_url(base, session_id, suffix): i64 {
 # ================================================================
 # Session lifecycle
 # ================================================================
+#
+# 1.14.1: a verb answers SANDHI_ERR_INTERNAL, before anything is sent,
+# when its base URL, session id, element id or attribute name is 0 (the
+# id extractors answer 0 on failure) or its request cannot be built in
+# full; through 1.14.0 a 0 id crashed the verb, and a body that failed
+# to build went out as a bodyless POST.
+
+# Make a WebDriver call, or answer INTERNAL when `url` is 0 (its builder
+# refused a 0 base or id, or ran out of memory).
+fn _sandhi_wd_call_a(a, url, http_method, body): i64 {
+    if (url == 0) { return _sandhi_rpc_fail_a(a, SANDHI_ERR_INTERNAL); }
+    return sandhi_rpc_call_a(a, url, http_method, body, SANDHI_RPC_DIALECT_WEBDRIVER);
+}
+
+# POST `body_obj` built (or INTERNAL when it cannot be) to `url`.
+fn _sandhi_wd_post_obj_a(a, url, body_obj): i64 {
+    var body = sandhi_json_build_a(a, body_obj);
+    if (body == 0) { return _sandhi_rpc_fail_a(a, SANDHI_ERR_INTERNAL); }
+    return _sandhi_wd_call_a(a, url, "POST", body);
+}
 
 # POST /session — start a new WebDriver session against `base_url`.
 # `capabilities_json` is a cstr of the full request body (not just the
@@ -90,7 +128,7 @@ fn sandhi_wd_new_session_a(a, base_url, capabilities_json): i64 {
     if (body == 0) {
         body = "{\"capabilities\":{\"alwaysMatch\":{}}}";
     }
-    return sandhi_rpc_call_a(a, url, "POST", body, SANDHI_RPC_DIALECT_WEBDRIVER);
+    return _sandhi_wd_call_a(a, url, "POST", body);
 }
 
 fn sandhi_wd_new_session(base_url, capabilities_json): i64 {
@@ -99,7 +137,7 @@ fn sandhi_wd_new_session(base_url, capabilities_json): i64 {
 
 # Pull the session ID out of a new_session response body.
 # W3C: {"value":{"sessionId":"<id>","capabilities":{...}}}.
-# Returns alloc'd cstr or 0 if absent.
+# Returns alloc'd cstr or 0 if absent (or `resp` is 0).
 fn sandhi_wd_extract_session_id_a(a, resp): i64 {
     var body = sandhi_rpc_body(resp);
     if (body == 0) { return 0; }
@@ -116,7 +154,7 @@ fn sandhi_wd_extract_session_id(resp): i64 {
 # DELETE /session/{id} — end session.
 fn sandhi_wd_delete_session_a(a, base_url, session_id): i64 {
     var url = _sandhi_wd_session_url_a(a, base_url, session_id, "");
-    return sandhi_rpc_call_a(a, url, "DELETE", 0, SANDHI_RPC_DIALECT_WEBDRIVER);
+    return _sandhi_wd_call_a(a, url, "DELETE", 0);
 }
 
 fn sandhi_wd_delete_session(base_url, session_id): i64 {
@@ -130,10 +168,13 @@ fn sandhi_wd_delete_session(base_url, session_id): i64 {
 # POST /session/{id}/url — navigate the session to `target_url`.
 fn sandhi_wd_navigate_to_a(a, base_url, session_id, target_url): i64 {
     var url = _sandhi_wd_session_url_a(a, base_url, session_id, "/url");
+    if (url == 0) { return _sandhi_rpc_fail_a(a, SANDHI_ERR_INTERNAL); }
     var body_obj = sandhi_json_obj_new_a(a);
-    if (body_obj == 0) { return _sandhi_rpc_resp_new_a(a, 0, 0, 0, SANDHI_ERR_INTERNAL, 0); }
-    sandhi_json_add_string_a(a, body_obj, "url", target_url);
-    return sandhi_rpc_call_a(a, url, "POST", sandhi_json_build_a(a, body_obj), SANDHI_RPC_DIALECT_WEBDRIVER);
+    if (body_obj == 0) { return _sandhi_rpc_fail_a(a, SANDHI_ERR_INTERNAL); }
+    if (sandhi_json_add_string_a(a, body_obj, "url", target_url) != 0) {
+        return _sandhi_rpc_fail_a(a, SANDHI_ERR_INTERNAL);
+    }
+    return _sandhi_wd_post_obj_a(a, url, body_obj);
 }
 
 fn sandhi_wd_navigate_to(base_url, session_id, target_url): i64 {
@@ -143,7 +184,7 @@ fn sandhi_wd_navigate_to(base_url, session_id, target_url): i64 {
 # GET /session/{id}/url — current URL. Extract via `value` path.
 fn sandhi_wd_get_url_a(a, base_url, session_id): i64 {
     var url = _sandhi_wd_session_url_a(a, base_url, session_id, "/url");
-    return sandhi_rpc_call_a(a, url, "GET", 0, SANDHI_RPC_DIALECT_WEBDRIVER);
+    return _sandhi_wd_call_a(a, url, "GET", 0);
 }
 
 fn sandhi_wd_get_url(base_url, session_id): i64 {
@@ -153,7 +194,7 @@ fn sandhi_wd_get_url(base_url, session_id): i64 {
 # GET /session/{id}/title — page title.
 fn sandhi_wd_get_title_a(a, base_url, session_id): i64 {
     var url = _sandhi_wd_session_url_a(a, base_url, session_id, "/title");
-    return sandhi_rpc_call_a(a, url, "GET", 0, SANDHI_RPC_DIALECT_WEBDRIVER);
+    return _sandhi_wd_call_a(a, url, "GET", 0);
 }
 
 fn sandhi_wd_get_title(base_url, session_id): i64 {
@@ -172,11 +213,14 @@ fn sandhi_wd_get_title(base_url, session_id): i64 {
 # POST /session/{id}/element — find first element.
 fn sandhi_wd_find_element_a(a, base_url, session_id, strategy, selector): i64 {
     var url = _sandhi_wd_session_url_a(a, base_url, session_id, "/element");
+    if (url == 0) { return _sandhi_rpc_fail_a(a, SANDHI_ERR_INTERNAL); }
     var body_obj = sandhi_json_obj_new_a(a);
-    if (body_obj == 0) { return _sandhi_rpc_resp_new_a(a, 0, 0, 0, SANDHI_ERR_INTERNAL, 0); }
-    sandhi_json_add_string_a(a, body_obj, "using", strategy);
-    sandhi_json_add_string_a(a, body_obj, "value", selector);
-    return sandhi_rpc_call_a(a, url, "POST", sandhi_json_build_a(a, body_obj), SANDHI_RPC_DIALECT_WEBDRIVER);
+    if (body_obj == 0) { return _sandhi_rpc_fail_a(a, SANDHI_ERR_INTERNAL); }
+    if (sandhi_json_add_string_a(a, body_obj, "using", strategy) != 0
+      || sandhi_json_add_string_a(a, body_obj, "value", selector) != 0) {
+        return _sandhi_rpc_fail_a(a, SANDHI_ERR_INTERNAL);
+    }
+    return _sandhi_wd_post_obj_a(a, url, body_obj);
 }
 
 fn sandhi_wd_find_element(base_url, session_id, strategy, selector): i64 {
@@ -191,6 +235,7 @@ fn sandhi_wd_extract_element_id_a(a, resp): i64 {
     var body = sandhi_rpc_body(resp);
     if (body == 0) { return 0; }
     var path = _sandhi_wd_build_path_a(a, "value.", _SANDHI_WD_ELEMENT_KEY);
+    if (path == 0) { return 0; }
     var eid = sandhi_json_get_string_a(a, body, path);
     if (eid != 0) { return eid; }
     # Pre-W3C fallback.
@@ -202,11 +247,7 @@ fn sandhi_wd_extract_element_id(resp): i64 {
 }
 
 fn _sandhi_wd_build_path_a(a, prefix, tail): i64 {
-    var sb = str_builder_new_a(a);
-    if (sb == 0) { return 0; }
-    str_builder_add_cstr_a(a, sb, prefix);
-    str_builder_add_cstr_a(a, sb, tail);
-    return str_data(str_builder_build_a(a, sb));
+    return _sandhi_wd_cat_a(a, prefix, tail, 0, 0);
 }
 
 fn _sandhi_wd_build_path(prefix, tail): i64 {
@@ -216,8 +257,9 @@ fn _sandhi_wd_build_path(prefix, tail): i64 {
 # POST /session/{id}/element/{eid}/click
 fn sandhi_wd_element_click_a(a, base_url, session_id, element_id): i64 {
     var suffix = _sandhi_wd_build_element_suffix_a(a, element_id, "/click");
+    if (suffix == 0) { return _sandhi_rpc_fail_a(a, SANDHI_ERR_INTERNAL); }
     var url = _sandhi_wd_session_url_a(a, base_url, session_id, suffix);
-    return sandhi_rpc_call_a(a, url, "POST", "{}", SANDHI_RPC_DIALECT_WEBDRIVER);
+    return _sandhi_wd_call_a(a, url, "POST", "{}");
 }
 
 fn sandhi_wd_element_click(base_url, session_id, element_id): i64 {
@@ -227,8 +269,9 @@ fn sandhi_wd_element_click(base_url, session_id, element_id): i64 {
 # GET /session/{id}/element/{eid}/text
 fn sandhi_wd_element_text_a(a, base_url, session_id, element_id): i64 {
     var suffix = _sandhi_wd_build_element_suffix_a(a, element_id, "/text");
+    if (suffix == 0) { return _sandhi_rpc_fail_a(a, SANDHI_ERR_INTERNAL); }
     var url = _sandhi_wd_session_url_a(a, base_url, session_id, suffix);
-    return sandhi_rpc_call_a(a, url, "GET", 0, SANDHI_RPC_DIALECT_WEBDRIVER);
+    return _sandhi_wd_call_a(a, url, "GET", 0);
 }
 
 fn sandhi_wd_element_text(base_url, session_id, element_id): i64 {
@@ -237,15 +280,11 @@ fn sandhi_wd_element_text(base_url, session_id, element_id): i64 {
 
 # GET /session/{id}/element/{eid}/attribute/{name}
 fn sandhi_wd_element_attribute_a(a, base_url, session_id, element_id, attr_name): i64 {
-    var sb = str_builder_new_a(a);
-    if (sb == 0) { return _sandhi_rpc_resp_new_a(a, 0, 0, 0, SANDHI_ERR_INTERNAL, 0); }
-    str_builder_add_cstr_a(a, sb, "/element/");
-    str_builder_add_cstr_a(a, sb, element_id);
-    str_builder_add_cstr_a(a, sb, "/attribute/");
-    str_builder_add_cstr_a(a, sb, attr_name);
-    var suffix = str_data(str_builder_build_a(a, sb));
+    if (element_id == 0 || attr_name == 0) { return _sandhi_rpc_fail_a(a, SANDHI_ERR_INTERNAL); }
+    var suffix = _sandhi_wd_cat_a(a, "/element/", element_id, "/attribute/", attr_name);
+    if (suffix == 0) { return _sandhi_rpc_fail_a(a, SANDHI_ERR_INTERNAL); }
     var url = _sandhi_wd_session_url_a(a, base_url, session_id, suffix);
-    return sandhi_rpc_call_a(a, url, "GET", 0, SANDHI_RPC_DIALECT_WEBDRIVER);
+    return _sandhi_wd_call_a(a, url, "GET", 0);
 }
 
 fn sandhi_wd_element_attribute(base_url, session_id, element_id, attr_name): i64 {
@@ -255,24 +294,25 @@ fn sandhi_wd_element_attribute(base_url, session_id, element_id, attr_name): i64
 # POST /session/{id}/element/{eid}/value — type text into an element.
 fn sandhi_wd_element_send_keys_a(a, base_url, session_id, element_id, text): i64 {
     var suffix = _sandhi_wd_build_element_suffix_a(a, element_id, "/value");
+    if (suffix == 0) { return _sandhi_rpc_fail_a(a, SANDHI_ERR_INTERNAL); }
     var url = _sandhi_wd_session_url_a(a, base_url, session_id, suffix);
+    if (url == 0) { return _sandhi_rpc_fail_a(a, SANDHI_ERR_INTERNAL); }
     var body_obj = sandhi_json_obj_new_a(a);
-    if (body_obj == 0) { return _sandhi_rpc_resp_new_a(a, 0, 0, 0, SANDHI_ERR_INTERNAL, 0); }
-    sandhi_json_add_string_a(a, body_obj, "text", text);
-    return sandhi_rpc_call_a(a, url, "POST", sandhi_json_build_a(a, body_obj), SANDHI_RPC_DIALECT_WEBDRIVER);
+    if (body_obj == 0) { return _sandhi_rpc_fail_a(a, SANDHI_ERR_INTERNAL); }
+    if (sandhi_json_add_string_a(a, body_obj, "text", text) != 0) {
+        return _sandhi_rpc_fail_a(a, SANDHI_ERR_INTERNAL);
+    }
+    return _sandhi_wd_post_obj_a(a, url, body_obj);
 }
 
 fn sandhi_wd_element_send_keys(base_url, session_id, element_id, text): i64 {
     return sandhi_wd_element_send_keys_a(default_alloc(), base_url, session_id, element_id, text);
 }
 
+# "/element/{eid}{tail}" in `a`, or 0 on OOM or a 0 element id.
 fn _sandhi_wd_build_element_suffix_a(a, element_id, tail): i64 {
-    var sb = str_builder_new_a(a);
-    if (sb == 0) { return 0; }
-    str_builder_add_cstr_a(a, sb, "/element/");
-    str_builder_add_cstr_a(a, sb, element_id);
-    str_builder_add_cstr_a(a, sb, tail);
-    return str_data(str_builder_build_a(a, sb));
+    if (element_id == 0) { return 0; }
+    return _sandhi_wd_cat_a(a, "/element/", element_id, tail, 0);
 }
 
 fn _sandhi_wd_build_element_suffix(element_id, tail): i64 {
@@ -286,7 +326,7 @@ fn _sandhi_wd_build_element_suffix(element_id, tail): i64 {
 # GET /status — driver readiness. Doesn't need a session ID.
 fn sandhi_wd_status_a(a, base_url): i64 {
     var url = _sandhi_wd_join_a(a, base_url, "/status");
-    return sandhi_rpc_call_a(a, url, "GET", 0, SANDHI_RPC_DIALECT_WEBDRIVER);
+    return _sandhi_wd_call_a(a, url, "GET", 0);
 }
 
 fn sandhi_wd_status(base_url): i64 {
@@ -297,18 +337,18 @@ fn sandhi_wd_status(base_url): i64 {
 # is a pre-built JSON array cstr (may be "[]"). `script` is the JS src.
 fn sandhi_wd_execute_script_a(a, base_url, session_id, script, args_json): i64 {
     var url = _sandhi_wd_session_url_a(a, base_url, session_id, "/execute/sync");
+    if (url == 0) { return _sandhi_rpc_fail_a(a, SANDHI_ERR_INTERNAL); }
     var body_obj = sandhi_json_obj_new_a(a);
-    if (body_obj == 0) { return _sandhi_rpc_resp_new_a(a, 0, 0, 0, SANDHI_ERR_INTERNAL, 0); }
-    sandhi_json_add_string_a(a, body_obj, "script", script);
-    if (args_json != 0) {
-        sandhi_json_add_raw_a(a, body_obj, "args", args_json);
-    } else {
-        sandhi_json_add_raw_a(a, body_obj, "args", "[]");
+    if (body_obj == 0) { return _sandhi_rpc_fail_a(a, SANDHI_ERR_INTERNAL); }
+    var args = args_json;
+    if (args == 0) { args = "[]"; }
+    if (sandhi_json_add_string_a(a, body_obj, "script", script) != 0
+      || sandhi_json_add_raw_a(a, body_obj, "args", args) != 0) {
+        return _sandhi_rpc_fail_a(a, SANDHI_ERR_INTERNAL);
     }
-    return sandhi_rpc_call_a(a, url, "POST", sandhi_json_build_a(a, body_obj), SANDHI_RPC_DIALECT_WEBDRIVER);
+    return _sandhi_wd_post_obj_a(a, url, body_obj);
 }
 
 fn sandhi_wd_execute_script(base_url, session_id, script, args_json): i64 {
     return sandhi_wd_execute_script_a(default_alloc(), base_url, session_id, script, args_json);
 }
-

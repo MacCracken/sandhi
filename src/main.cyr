@@ -48,19 +48,26 @@
 #   sandhi::rpc             — JSON-RPC dialects (W3C WebDriver wire,
 #                             Appium extensions, MCP-over-HTTP + SSE).
 #                             Transport only per ADR 0001 — protocol
-#                             semantics live in bote / t-ron.
+#                             semantics live in bote / t-ron. The
+#                             option-less per-action verbs take an
+#                             endpoint's TLS policy and HTTP options
+#                             (timeouts, size cap) from a base-URL-keyed
+#                             registry (`sandhi_rpc_set_default_tls_policy`
+#                             / `_set_default_options`).
 #   sandhi::discovery       — service discovery: daimon-registered
 #                             lookup, chain-fallback composition,
-#                             mDNS resolver (RFC 6762 link-local A
-#                             query against 224.0.0.251:5353).
+#                             mDNS resolvers (RFC 6762 link-local A
+#                             query against 224.0.0.251:5353, QU by
+#                             default, QM opt-in).
 #   sandhi::tls_policy      — cert pinning (SPKI, constant-time
 #                             compare), mTLS, custom trust store,
 #                             policy composition, ALPN advertise list.
-#                             Runtime enforcement wired since 0.9.3
-#                             (libssl/libcrypto symbols resolved via
-#                             stdlib `tls_dlsym`); fail-closed when a
-#                             policy demands enforcement that isn't
-#                             wired.
+#                             Enforced by the stdlib TLS backend — the
+#                             native one by default since 1.4.9; the
+#                             deprecated libssl bridge only under
+#                             `-D CYRIUS_TLS_LIBSSL` — and fail-closed
+#                             when a policy demands enforcement the
+#                             backend cannot give.
 #   sandhi::client::resolve — `sandhi_client_set_resolver(fn, ctx)` /
 #                             `_clear_resolver` / `_resolver_installed`
 #                             (1.9.14). A consumer's policy sits between
@@ -70,12 +77,14 @@
 #                             separately a moment earlier. Fires per
 #                             redirect hop and for IP literals, so it is a
 #                             genuine single choke point. Filed by bote.
-#   sandhi::server          — HTTP/1.1 server. Canonical names are
-#                             `sandhi_server_*` (post-0.9.2 rename);
-#                             `http_*` aliases retained as transitional
-#                             wrappers, retire at the v5.7.0 fold.
+#   sandhi::server          — HTTP/1.1 server, `sandhi_server_*` (the
+#                             `http_*` names went with stdlib's
+#                             lib/http_server.cyr at the v5.7.0 fold).
 #                             Built-in 400-on-smuggling guards (CL+TE,
 #                             dup Host/CL/TE).
+#   sandhi::obs             — opt-in tracing (sakshi spans, one thread
+#                             at a time) and per-request profile
+#                             timestamps (process-wide).
 
 # `SANDHI_VERSION` is declared in `src/version_str.cyr`, which is
 # auto-generated from the top-level `VERSION` file via

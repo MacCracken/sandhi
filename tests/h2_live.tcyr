@@ -1,0 +1,1445 @@
+# sandhi h2 live suite — the HTTP/2 client against a scripted peer over a
+# loopback pair (1.14.1). Each row's peer thread answers requests frame by
+# frame, so a row can send what a hostile or broken server sends; the `_auto`
+# rows pool the conn under a loopback route, and a plain HTTP/1.1 listener
+# on the same port stands in for "a fresh conn" when the request is sent
+# again. Its own suite: tests/alloc.tcyr is at the per-program size the
+# other rows need.
+
+include "src/version_str.cyr"
+include "src/error.cyr"
+include "src/obs/trace.cyr"
+include "src/obs/prof.cyr"
+include "src/http/headers.cyr"
+include "src/http/url.cyr"
+include "src/tls_policy/session_cache.cyr"
+include "src/http/conn.cyr"
+include "src/tls_policy/policy.cyr"
+include "src/tls_policy/fingerprint.cyr"
+include "src/tls_policy/apply.cyr"
+include "src/http/response.cyr"
+include "src/net/resolve.cyr"
+include "src/http/client.cyr"
+include "src/http/pool.cyr"
+include "src/http/h2/huffman.cyr"
+include "src/http/h2/hpack.cyr"
+include "src/http/h2/frame.cyr"
+include "src/http/h2/conn.cyr"
+include "src/http/h2/request.cyr"
+include "src/http/h2/response.cyr"
+include "src/http/h2/pool_glue.cyr"
+include "src/http/h2/dispatch.cyr"
+include "src/http/sse.cyr"
+include "src/http/stream.cyr"
+include "src/http/retry.cyr"
+include "src/tls_policy/alpn.cyr"
+include "src/rpc/json.cyr"
+include "src/rpc/dispatch.cyr"
+include "src/rpc/webdriver.cyr"
+include "src/rpc/appium.cyr"
+include "src/rpc/mcp.cyr"
+include "src/main.cyr"  # sandhi_version() — referenced by http/client.cyr's UA builder
+
+# ================================================================
+# Fixture: a loopback pair and a scripted h2 peer on its server end
+# ================================================================
+
+var _l_cfd = 0;
+var _l_sfd = 0;
+var _l_peer = 0;
+var _l_sconn = 0;
+var _l_pa = 0;
+var _l_txb = 0;
+var _l_eof = 0;
+
+# A row that cannot run here says why on stdout, and counts as passed.
+fn _l_skip(why): i64 {
+    syscall(1, 1, "  skip: ", 8);
+    syscall(1, 1, why, strlen(why));
+    syscall(1, 1, "\n", 1);
+    assert_eq(1, 1, why);
+    return 0;
+}
+
+# A plain client conn over `fd`, as the conn-open path builds one.
+fn _l_conn(fd): i64 {
+    var c = alloc(SANDHI_CONN_STRUCT_SIZE);
+    store64(c + SANDHI_CONN_OFF_KIND, SANDHI_CONN_PLAIN);
+    store64(c + SANDHI_CONN_OFF_FD, fd);
+    store64(c + SANDHI_CONN_OFF_TLS_CTX, 0);
+    store64(c + SANDHI_CONN_OFF_ALPN_DATA, 0);
+    store64(c + SANDHI_CONN_OFF_0RTT_STATUS, 0);
+    return c;
+}
+
+# A loopback listener on `port`, or -1.
+fn _l_listen(port): i64 {
+    var lr_tag, lfd = tcp_socket();
+    if (is_err_result(lr_tag) == 1) { return 0 - 1; }
+    sock_reuse(lfd);
+    if (is_err_result(sock_bind(lfd, INADDR_LOOPBACK(), port)) == 1) { sock_close(lfd); return 0 - 1; }
+    if (is_err_result(sock_listen(lfd, 4)) == 1) { sock_close(lfd); return 0 - 1; }
+    return lfd;
+}
+
+# A loopback pair into `_l_cfd` / `_l_sfd`, each end with a 2 s read timeout
+# so a lost frame fails a row instead of hanging it, and the peer's h2 conn
+# on the server end. The listener is closed once the pair is made, so the
+# port is free for a row's HTTP/1.1 listener. 0, or -1 to skip.
+fn _l_setup(port): i64 {
+    if (THREADS_CONCURRENT != 1) { return 0 - 1; }
+    var lfd = _l_listen(port);
+    if (lfd < 0) { return 0 - 1; }
+    var cr_tag, cfd = tcp_socket();
+    if (is_err_result(cr_tag) == 1) { sock_close(lfd); return 0 - 1; }
+    if (is_err_result(sock_connect(cfd, INADDR_LOOPBACK(), port)) == 1) {
+        sock_close(cfd); sock_close(lfd); return 0 - 1;
+    }
+    var ar_tag, sfd = sock_accept(lfd);
+    sock_close(lfd);
+    if (is_err_result(ar_tag) == 1) { sock_close(cfd); return 0 - 1; }
+    _sandhi_conn_set_timeout_ms(cfd, 2000, _SANDHI_SO_RCVTIMEO);
+    _sandhi_conn_set_timeout_ms(sfd, 2000, _SANDHI_SO_RCVTIMEO);
+    _l_cfd = cfd;
+    _l_sfd = sfd;
+    _l_sconn = _l_conn(sfd);
+    _l_peer = sandhi_h2_conn_new(_l_sconn);
+    if (_l_pa == 0) { _l_pa = arena_allocator_growable(1200000); }
+    if (_l_txb == 0) { _l_txb = alloc(16400); }
+    reset_via(_l_pa);
+    _l_eof = 0;
+    return 0;
+}
+
+fn _l_done(): i64 {
+    sock_close(_l_cfd);
+    sock_close(_l_sfd);
+    return 0;
+}
+
+# Close the client end of the pair unless an exchange retired `h2c`, which
+# closes its socket itself.
+fn _l_close_client(h2c): i64 {
+    if (sandhi_h2_conn_underlying(h2c) != 0) { sock_close(_l_cfd); }
+    return 0;
+}
+
+# Send one frame from the peer, built in its one transmit buffer. 0, or -1
+# once the client has gone.
+fn _l_send(type, flags, sid, pl, n): i64 {
+    sandhi_h2_hdr_encode(_l_txb, 0, n, type, flags, sid);
+    if (n > 0) { memcpy(_l_txb + 9, pl, n); }
+    if (sandhi_conn_send_all(_l_sconn, _l_txb, 9 + n) < 0) { return 0 - 1; }
+    return 0;
+}
+
+fn _l_grant(sid, inc): i64 {
+    var p[8];
+    sandhi_h2_window_update_encode(&p, 0, inc);
+    return _l_send(SANDHI_H2_FRAME_WINDOW_UPDATE, 0, sid, &p, 4);
+}
+
+# Read one request: frames until its stream ends (END_STREAM on HEADERS once
+# its block is complete, or on DATA). DATA is granted back as it arrives, so
+# a body of any size gets through. The stream id, or -1.
+fn _l_read_request(): i64 {
+    reset_via(_l_pa);
+    var res = alloc_via(_l_pa, 16);
+    var es = 0;
+    loop {
+        if (sandhi_h2_conn_recv_frame_a(_l_pa, _l_peer, res) < 0) { return 0 - 1; }
+        var hdr = load64(res);
+        var ty = sandhi_h2_hdr_type(hdr);
+        var fl = sandhi_h2_hdr_flags(hdr);
+        var sid = sandhi_h2_hdr_stream_id(hdr);
+        var n = sandhi_h2_hdr_length(hdr);
+        if (ty == SANDHI_H2_FRAME_HEADERS || ty == SANDHI_H2_FRAME_CONTINUATION) {
+            if ((fl & SANDHI_H2_FLAG_END_STREAM) != 0) { es = 1; }
+            if (es == 1 && (fl & SANDHI_H2_FLAG_END_HEADERS) != 0) { return sid; }
+        } elif (ty == SANDHI_H2_FRAME_DATA) {
+            if (n > 0) {
+                _l_grant(0, n);
+                if ((fl & SANDHI_H2_FLAG_END_STREAM) == 0) { _l_grant(sid, n); }
+            }
+            if ((fl & SANDHI_H2_FLAG_END_STREAM) != 0) { return sid; }
+        } elif (ty == SANDHI_H2_FRAME_RST_STREAM) {
+            return 0 - 1;
+        }
+        reset_via(_l_pa);
+        res = alloc_via(_l_pa, 16);
+    }
+    return 0 - 1;
+}
+
+# Wait for the client to close its end: 1 on EOF, 0 on a 2 s timeout.
+fn _l_await_eof(): i64 {
+    var buf = alloc_via(_l_pa, 4097);
+    loop {
+        var n = sandhi_conn_recv(_l_sconn, buf, 4096);
+        if (n == 0) { return 1; }
+        if (n < 0) { return 0; }
+    }
+    return 0;
+}
+
+# A literal header field with incremental indexing and a new name (RFC 7541
+# §6.2.1), raw strings under 127 octets, at `b + o`: the new end.
+fn _l_lit_inc(b, o, name, value): i64 {
+    var nl = strlen(name);
+    var vl = strlen(value);
+    store8(b + o, 0x40);
+    store8(b + o + 1, nl);
+    memcpy(b + o + 2, name, nl);
+    store8(b + o + 2 + nl, vl);
+    memcpy(b + o + 3 + nl, value, vl);
+    return o + 3 + nl + vl;
+}
+
+# The same without indexing (RFC 7541 §6.2.2).
+fn _l_lit(b, o, name, value): i64 {
+    var e = _l_lit_inc(b, o, name, value);
+    store8(b + o, 0x00);
+    return e;
+}
+
+# HEADERS with `:status 200` and nothing else.
+fn _l_ok_headers(sid, flags): i64 {
+    var hb[8];
+    store8(&hb, 0x88);
+    return _l_send(SANDHI_H2_FRAME_HEADERS, flags, sid, &hb, 1);
+}
+
+# A 200 answer with body `s`.
+fn _l_answer(sid, s): i64 {
+    _l_ok_headers(sid, SANDHI_H2_FLAG_END_HEADERS);
+    return _l_send(SANDHI_H2_FRAME_DATA, SANDHI_H2_FLAG_END_STREAM, sid, s, strlen(s));
+}
+
+# A response header, or 0 for a failed response (which carries no headers).
+fn _l_hdr(r, name): i64 {
+    var h = sandhi_http_headers(r);
+    if (h == 0) { return 0; }
+    return sandhi_headers_get(h, name);
+}
+
+# 1 when cstr `got` (possibly 0) is `want`.
+fn _l_is(got, want): bool {
+    if (got == 0) { return false; }
+    return streq(got, want) == 1;
+}
+
+# A pool holding the client end of the pair as the h2 conn for
+# 127.0.0.1:`port` (plaintext), and options that use it with `total_ms`.
+var _l_pool = 0;
+
+fn _l_opts(port, h2c, total_ms): i64 {
+    _l_pool = sandhi_http_pool_new(8, 90000);
+    sandhi_http_pool_put_h2(_l_pool, "127.0.0.1", port, 0, h2c);
+    var o = sandhi_http_options_new();
+    sandhi_http_options_pool(o, _l_pool);
+    if (total_ms > 0) { sandhi_http_options_total_ms(o, total_ms); }
+    return o;
+}
+
+# ================================================================
+# An HTTP/1.1 listener: the "fresh conn" a request is sent again on
+# ================================================================
+
+var _l_h1_lfd = 0;
+var _l_h1_served = 0;
+
+# Answer `arg` requests on `_l_h1_lfd` with a 200 and the body "ok".
+fn _l_h1_serve(arg) {
+    var k = 0;
+    while (k < arg) {
+        if (fd_wait_ready(_l_h1_lfd, 0, 3000) != 1) { return 0; }
+        var at, c = sock_accept(_l_h1_lfd);
+        if (is_err_result(at) == 1) { return 0; }
+        _sandhi_conn_set_timeout_ms(c, 2000, _SANDHI_SO_RCVTIMEO);
+        var cc = _l_conn(c);
+        var buf = alloc(4097);
+        var have = 0;
+        var done = 0;
+        while (done == 0 && have < 4096) {
+            var n = sandhi_conn_recv(cc, buf + have, 4096 - have);
+            if (n <= 0) { done = 1; }
+            else {
+                have = have + n;
+                store8(buf + have, 0);
+                if (strstr(buf, "\r\n\r\n") >= 0) { done = 1; }
+            }
+        }
+        var resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+        sandhi_conn_send_all(cc, resp, strlen(resp));
+        sock_close(c);
+        _l_h1_served = _l_h1_served + 1;
+        k = k + 1;
+    }
+    return 0;
+}
+
+# Listen on `port` and serve `n` requests on a thread: the thread, or 0.
+fn _l_h1_start(port, n): i64 {
+    _l_h1_served = 0;
+    _l_h1_lfd = _l_listen(port);
+    if (_l_h1_lfd < 0) { return 0; }
+    return thread_create(&_l_h1_serve, n);
+}
+
+fn _l_h1_stop(th): i64 {
+    if (th != 0) { thread_join(th); }
+    if (_l_h1_lfd > 0) { sock_close(_l_h1_lfd); }
+    _l_h1_lfd = 0;
+    return 0;
+}
+
+# ================================================================
+# S5-01 — a RST_STREAM after a header block
+# ================================================================
+
+# Answer three requests: `x-secret: AAAA` (indexed) and a body; `x-id: BBBB`
+# (indexed), some DATA, then RST_STREAM; and a block naming index 62 (the
+# newest entry: x-id).
+fn _l_peer_rst(arg) {
+    var hb = alloc(64);
+    var sid = _l_read_request();
+    if (sid < 0) { return 0; }
+    store8(hb, 0x88);
+    var o = _l_lit_inc(hb, 1, "x-secret", "AAAA");
+    _l_send(SANDHI_H2_FRAME_HEADERS, SANDHI_H2_FLAG_END_HEADERS, sid, hb, o);
+    _l_send(SANDHI_H2_FRAME_DATA, SANDHI_H2_FLAG_END_STREAM, sid, "1", 1);
+    sid = _l_read_request();
+    if (sid < 0) { return 0; }
+    o = _l_lit_inc(hb, 1, "x-id", "BBBB");
+    _l_send(SANDHI_H2_FRAME_HEADERS, SANDHI_H2_FLAG_END_HEADERS, sid, hb, o);
+    _l_send(SANDHI_H2_FRAME_DATA, 0, sid, "2", 1);
+    var rc[8];
+    sandhi_h2_rst_stream_encode(&rc, 0, 2);
+    _l_send(SANDHI_H2_FRAME_RST_STREAM, 0, sid, &rc, 4);
+    sid = _l_read_request();
+    if (sid < 0) { return 0; }
+    store8(hb + 1, 0xBE);
+    _l_send(SANDHI_H2_FRAME_HEADERS, SANDHI_H2_FLAG_END_HEADERS | SANDHI_H2_FLAG_END_STREAM, sid, hb, 2);
+    return 0;
+}
+
+# 1.14.1 (S5-01) — through 1.14.0 a RST_STREAM after a HEADERS block left the
+# block undecoded on a conn that stayed pooled, and the next answer resolved
+# index 62 to the previous answer's x-secret. Mutation: decoding the header
+# blocks only once the stream ends fails the row.
+fn test_h2l_rst_after_headers() {
+    if (_l_setup(39920) != 0) { _l_skip("h2 rst: loopback or threads unavailable — skipped"); return 0; }
+    var h2c = sandhi_h2_conn_new(_l_conn(_l_cfd));
+    var peer = thread_create(&_l_peer_rst, 0);
+    var a = arena_allocator(2400000);
+    var r1 = sandhi_h2_request_a(a, h2c, "GET", "http://h2.test/1", 0, 0, 0);
+    assert_eq(sandhi_http_status(r1), 200, "h2 rst: the first answer arrives");
+    var r2 = sandhi_h2_request_a(a, h2c, "GET", "http://h2.test/2", 0, 0, 0);
+    assert_eq(sandhi_http_err_kind(r2), SANDHI_ERR_REMOTE, "h2 rst: a reset stream fails as REMOTE");
+    var r3 = sandhi_h2_request_a(a, h2c, "GET", "http://h2.test/3", 0, 0, 0);
+    assert_eq(sandhi_http_status(r3), 200, "h2 rst: the conn carries on");
+    assert(_l_is(_l_hdr(r3, "x-id"), "BBBB") == 1, "h2 rst: index 62 is the reset stream's x-id");
+    assert_eq(_l_hdr(r3, "x-secret"), 0, "h2 rst: not the answer before it's x-secret");
+    thread_join(peer);
+    _l_done();
+    return 0;
+}
+
+# ================================================================
+# S5-02 — END_STREAM on a HEADERS that CONTINUATION frames finish
+# ================================================================
+
+fn _l_peer_cont(arg) {
+    var hb = alloc(64);
+    var sid = _l_read_request();
+    if (sid < 0) { return 0; }
+    store8(hb, 0x88);
+    var o = _l_lit_inc(hb, 1, "x-a", "1");
+    _l_send(SANDHI_H2_FRAME_HEADERS, SANDHI_H2_FLAG_END_STREAM, sid, hb, o);
+    o = _l_lit_inc(hb, 0, "x-b", "2");
+    _l_send(SANDHI_H2_FRAME_CONTINUATION, SANDHI_H2_FLAG_END_HEADERS, sid, hb, o);
+    sid = _l_read_request();
+    if (sid < 0) { return 0; }
+    store8(hb, 0x88);
+    store8(hb + 1, 0xBE);
+    _l_send(SANDHI_H2_FRAME_HEADERS, SANDHI_H2_FLAG_END_HEADERS | SANDHI_H2_FLAG_END_STREAM, sid, hb, 2);
+    sid = _l_read_request();
+    if (sid < 0) { return 0; }
+    _l_send(SANDHI_H2_FRAME_HEADERS, 0, sid, hb, 1);
+    _l_send(SANDHI_H2_FRAME_PING, 0, 0, "12345678", 8);
+    _l_eof = _l_await_eof();
+    return 0;
+}
+
+# 1.14.1 (S5-02) — through 1.14.0 END_STREAM on a HEADERS without END_HEADERS
+# ended the exchange at once: x-b was lost, the CONTINUATION was left for the
+# next exchange to skip, and that exchange's index 62 named x-a. A block in
+# progress admits only its CONTINUATION frames: anything else is a connection
+# error, and the conn is retired.
+fn test_h2l_continuation_after_end_stream() {
+    if (_l_setup(39921) != 0) { _l_skip("h2 cont: loopback or threads unavailable — skipped"); return 0; }
+    var h2c = sandhi_h2_conn_new(_l_conn(_l_cfd));
+    var peer = thread_create(&_l_peer_cont, 0);
+    var a = arena_allocator(2400000);
+    var r1 = sandhi_h2_request_a(a, h2c, "GET", "http://h2.test/1", 0, 0, 0);
+    assert_eq(sandhi_http_status(r1), 200, "h2 cont: the split block's answer arrives");
+    assert(_l_is(_l_hdr(r1, "x-a"), "1") == 1, "h2 cont: with the HEADERS frame's field");
+    assert(_l_is(_l_hdr(r1, "x-b"), "2") == 1, "h2 cont: and the CONTINUATION frame's");
+    var r2 = sandhi_h2_request_a(a, h2c, "GET", "http://h2.test/2", 0, 0, 0);
+    assert(_l_is(_l_hdr(r2, "x-b"), "2") == 1, "h2 cont: the next block's index 62 is x-b");
+    var r3 = sandhi_h2_request_a(a, h2c, "GET", "http://h2.test/3", 0, 0, 0);
+    assert_eq(sandhi_http_err_kind(r3), SANDHI_ERR_PROTOCOL, "h2 cont: a PING inside a header block fails");
+    assert(_sandhi_h2_conn_retired(h2c) == 1, "h2 cont: and retires the conn");
+    thread_join(peer);
+    assert_eq(_l_eof, 1, "h2 cont: which is closed");
+    sock_close(_l_sfd);
+    return 0;
+}
+
+# ================================================================
+# S5-03 / S5-07 — a write that fails
+# ================================================================
+
+# 1.14.1 (S5-03) — through 1.14.0 a write that failed on the first HEADERS
+# frame left the conn live and pooled (nothing was counted as written until a
+# whole block was), and every later request on the route failed the same
+# write. And a failed write is CONNECT, not PROTOCOL (S5-07). Mutation:
+# marking the request written only after its header block fails the row.
+fn test_h2l_write_failure_retires() {
+    if (_l_setup(39922) != 0) { _l_skip("h2 write: loopback or threads unavailable — skipped"); return 0; }
+    var h2c = sandhi_h2_conn_new(_l_conn(_l_cfd));
+    var o = _l_opts(39922, h2c, 1500);
+    sock_shutdown(_l_cfd, 1);            # every write on the conn now fails
+    var a = arena_allocator(2400000);
+    var r = sandhi_http_get_auto_a(a, "http://127.0.0.1:39922/x", 0, o);
+    assert_neq(sandhi_http_err_kind(r), SANDHI_OK, "h2 write: the request fails");
+    assert(_sandhi_h2_conn_retired(h2c) == 1, "h2 write: a failed write retires the conn");
+    assert_eq(sandhi_http_pool_take_h2(_l_pool, "127.0.0.1", 39922, 0), 0,
+      "h2 write: and the pool hands it out no more");
+    _l_close_client(h2c);
+    sock_close(_l_sfd);
+    if (_l_setup(39923) != 0) { _l_skip("loopback unavailable on port 39923"); return 0; }
+    var h2b = sandhi_h2_conn_new(_l_conn(_l_cfd));
+    sock_shutdown(_l_cfd, 1);
+    var r2 = sandhi_h2_request_a(a, h2b, "GET", "http://h2.test/x", 0, 0, 0);
+    assert_eq(sandhi_http_err_kind(r2), SANDHI_ERR_CONNECT, "h2 write: a failed write is CONNECT");
+    assert(_sandhi_h2_conn_retired(h2b) == 1, "h2 write: on the manual verb too it retires the conn");
+    _l_close_client(h2b);
+    sock_close(_l_sfd);
+    return 0;
+}
+
+# ================================================================
+# S5-04 / S3-02 — the promotion under total_ms
+# ================================================================
+
+# Accept on the listener `arg` and hold the conn, saying nothing, for 3 s.
+fn _l_hold(arg) {
+    if (fd_wait_ready(arg, 0, 3000) != 1) { return 0; }
+    var at, c = sock_accept(arg);
+    if (is_err_result(at) == 1) { return 0; }
+    sleep_ms(3000);
+    sock_close(c);
+    return 0;
+}
+
+# 1.14.1 (S5-04, S3-02) — through 1.14.0 the h2 promotion resolved, opened
+# and handshook with the raw options and no deadline: with read_ms unset, a
+# server that accepts and never answers the ClientHello held a pooled HTTPS
+# `_auto` request until it closed, total_ms or not. Mutation: opening the
+# promotion with no deadline fails the row.
+fn test_h2l_promotion_bounded() {
+    if (tls_available() == 0 || THREADS_CONCURRENT != 1) {
+        _l_skip("h2 promote: TLS or threads unavailable — skipped");
+        return 0;
+    }
+    var lfd = _l_listen(39924);
+    if (lfd < 0) { _l_skip("h2 promote: loopback unavailable — skipped"); return 0; }
+    var th = thread_create(&_l_hold, lfd);
+    var pool = sandhi_http_pool_new(8, 90000);
+    var o = sandhi_http_options_new();
+    sandhi_http_options_pool(o, pool);
+    sandhi_http_options_total_ms(o, 500);
+    var a = arena_allocator(2400000);
+    var t0 = clock_now_ms();
+    var r = sandhi_http_get_auto_a(a, "https://127.0.0.1:39924/", 0, o);
+    var ms = clock_now_ms() - t0;
+    thread_join(th);
+    sock_close(lfd);
+    assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_TIMEOUT, "h2 promote: a silent TLS peer fails as TIMEOUT");
+    assert(ms < 1800, "h2 promote: at the 500 ms total_ms, not when the peer gives up");
+    return 0;
+}
+
+# Answer a client's preface and SETTINGS with SETTINGS of our own.
+fn _l_peer_handshake(arg) {
+    var pre = alloc(32);
+    if (sandhi_conn_recv_all(_l_sconn, pre, 24) != 24) { return 0; }
+    var res = alloc(16);
+    if (sandhi_h2_conn_recv_frame(_l_peer, res) < 0) { return 0; }
+    _l_send(SANDHI_H2_FRAME_SETTINGS, 0, 0, 0, 0);
+    _l_eof = _l_await_eof();
+    return 0;
+}
+
+# The promotion's h2 handshake runs under the request's deadline: a peer that
+# never sends its SETTINGS fails it as TIMEOUT. Mutation: running the
+# handshake with no deadline fails the row.
+fn test_h2l_handshake_deadline() {
+    if (_l_setup(39925) != 0) { _l_skip("h2 handshake: loopback or threads unavailable — skipped"); return 0; }
+    var a = arena_allocator(262144);
+    var e[8];
+    var t0 = clock_now_ms();
+    var hs = _h2_conn_handshake_a(a, _l_conn(_l_cfd), 0, 0, clock_now_ms() + 300, &e);
+    var ms = clock_now_ms() - t0;
+    assert_eq(hs, 0, "h2 handshake: a peer that sends no SETTINGS fails it");
+    assert_eq(load64(&e), SANDHI_ERR_TIMEOUT, "h2 handshake: as TIMEOUT");
+    assert(ms < 1500, "h2 handshake: at its 300 ms deadline");
+    _l_done();
+    if (_l_setup(39926) != 0) { _l_skip("loopback unavailable on port 39926"); return 0; }
+    var peer = thread_create(&_l_peer_handshake, 0);
+    var cc = _l_conn(_l_cfd);
+    hs = _h2_conn_handshake_a(a, cc, 0, 0, clock_now_ms() + 2000, &e);
+    assert_neq(hs, 0, "h2 handshake: a peer that answers completes it");
+    assert_eq(load64(&e), SANDHI_OK, "h2 handshake: with no error");
+    sock_close(_l_cfd);
+    thread_join(peer);
+    sock_close(_l_sfd);
+    return 0;
+}
+
+# ================================================================
+# S5-05 — frames that carry nothing
+# ================================================================
+
+# `arg` 0: 2,000 16 KiB frames of an unknown type, then an answer. 1: a
+# HEADERS without END_HEADERS, 5,000 empty CONTINUATION frames, the end of
+# the block. 2: DATA on a stream the client never opened, then an answer.
+fn _l_peer_flood(arg) {
+    var sid = _l_read_request();
+    if (sid < 0) { return 0; }
+    if (arg == 0) {
+        var pl = alloc(16384);
+        memset(pl, 0, 16384);
+        var k = 0;
+        while (k < 2000) {
+            if (_l_send(0xFA, 0, 0, pl, 16384) < 0) { return 0; }
+            k = k + 1;
+        }
+        _l_ok_headers(sid, SANDHI_H2_FLAG_END_HEADERS | SANDHI_H2_FLAG_END_STREAM);
+    } elif (arg == 1) {
+        _l_ok_headers(sid, 0);
+        var j = 0;
+        while (j < 5000) {
+            if (_l_send(SANDHI_H2_FRAME_CONTINUATION, 0, sid, 0, 0) < 0) { return 0; }
+            j = j + 1;
+        }
+        _l_send(SANDHI_H2_FRAME_CONTINUATION, SANDHI_H2_FLAG_END_HEADERS, sid, 0, 0);
+        _l_send(SANDHI_H2_FRAME_DATA, SANDHI_H2_FLAG_END_STREAM, sid, "x", 1);
+    } else {
+        _l_send(SANDHI_H2_FRAME_DATA, 0, sid + 1, "zz", 2);
+        _l_answer(sid, "ok");
+    }
+    return 0;
+}
+
+# A hundred SETTINGS ACKs, then SETTINGS.
+fn _l_peer_acks(arg) {
+    var k = 0;
+    while (k < 100) {
+        _l_send(SANDHI_H2_FRAME_SETTINGS, SANDHI_H2_FLAG_ACK, 0, 0, 0);
+        k = k + 1;
+    }
+    _l_send(SANDHI_H2_FRAME_SETTINGS, 0, 0, 0, 0);
+    return 0;
+}
+
+# 1.14.1 (S5-05) — through 1.14.0 every frame read was allocated from the
+# request's allocator with no count: 2,000 frames of an unknown type cost one
+# exchange 32 MB, empty CONTINUATION frames 64 B each, DATA on a stream the
+# client never opened was granted window and read forever, and the handshake
+# recursed on SETTINGS ACKs. Frames are read into one scratch buffer, the
+# ones that carry nothing are counted (1,000 an exchange), DATA on another
+# stream is a connection error, and the peer's first frame must be its
+# SETTINGS. Mutation: lifting the count fails the first two rows.
+fn test_h2l_idle_frame_flood() {
+    var which = 0;
+    while (which < 3) {
+        if (_l_setup(39927 + which) != 0) { _l_skip("h2 flood: loopback or threads unavailable — skipped"); return 0; }
+        var h2c = sandhi_h2_conn_new(_l_conn(_l_cfd));
+        var peer = thread_create(&_l_peer_flood, which);
+        var a = arena_allocator(8000000);
+        var raw = allocator_state(a);
+        var r = sandhi_h2_request_a(a, h2c, "GET", "http://h2.test/f", 0, 0, 0);
+        if (which == 0) {
+            assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_PROTOCOL, "h2 flood: 2,000 unknown frames fail the exchange");
+            assert(arena_used(raw) < 1048576, "h2 flood: having cost it under 1 MiB, not 32 MB");
+        } elif (which == 1) {
+            assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_PROTOCOL, "h2 flood: 5,000 empty CONTINUATION frames fail it");
+            assert(arena_used(raw) < 1048576, "h2 flood: having cost it under 1 MiB");
+        } else {
+            assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_PROTOCOL, "h2 flood: DATA on a stream with no exchange fails it");
+        }
+        _l_close_client(h2c);
+        thread_join(peer);
+        sock_close(_l_sfd);
+        which = which + 1;
+    }
+    if (_l_setup(39930) != 0) { _l_skip("loopback unavailable on port 39930"); return 0; }
+    var hc = sandhi_h2_conn_new(_l_conn(_l_cfd));
+    var p2 = thread_create(&_l_peer_acks, 0);
+    var a2 = arena_allocator(4000000);
+    assert(sandhi_h2_conn_recv_peer_settings_a(a2, hc) < 0, "h2 flood: SETTINGS ACKs ahead of the peer's SETTINGS are refused");
+    thread_join(p2);
+    _l_done();
+    return 0;
+}
+
+# ================================================================
+# S5-06 / V-client-04 — total_ms over frame writes, frame reads and the lock
+# ================================================================
+
+# `arg` 0: open the windows to 2^31-1 and never read. 1: answer with a
+# HEADERS frame whose 39-octet block arrives a byte every 150 ms.
+fn _l_peer_slow(arg) {
+    if (arg == 0) {
+        var sp[8];
+        sandhi_h2_settings_pair_encode(&sp, 0, SANDHI_H2_SETTINGS_INITIAL_WINDOW_SIZE, 0x7fffffff);
+        _l_send(SANDHI_H2_FRAME_SETTINGS, 0, 0, &sp, 6);
+        _l_grant(0, 0x7fffffff - 65535);
+        sleep_ms(3000);
+        sock_close(_l_sfd);
+        return 0;
+    }
+    var sid = _l_read_request();
+    if (sid < 0) { return 0; }
+    var blk = alloc(64);
+    store8(blk, 0x88);
+    var o = _l_lit(blk, 1, "x-p", "vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv");
+    var fh[16];
+    sandhi_h2_hdr_encode(&fh, 0, o, SANDHI_H2_FRAME_HEADERS,
+      SANDHI_H2_FLAG_END_HEADERS | SANDHI_H2_FLAG_END_STREAM, sid);
+    if (sandhi_conn_send_all(_l_sconn, &fh, 9) < 0) { return 0; }
+    var i = 0;
+    while (i < o) {
+        sleep_ms(150);
+        if (sandhi_conn_send_all(_l_sconn, blk + i, 1) < 0) { return 0; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Hold the first request's answer for 1.5 s, then answer the next at once.
+fn _l_peer_late(arg) {
+    var sid = _l_read_request();
+    if (sid < 0) { return 0; }
+    sleep_ms(1500);
+    _l_answer(sid, "one");
+    sid = _l_read_request();
+    if (sid < 0) { return 0; }
+    _l_answer(sid, "two");
+    return 0;
+}
+
+var _l_late_r = 0;
+
+fn _l_late_client(arg) {
+    var o = sandhi_http_options_new();
+    sandhi_http_options_pool(o, _l_pool);
+    sandhi_http_options_total_ms(o, 5000);
+    var a = arena_allocator(2400000);
+    _l_late_r = sandhi_http_get_auto_a(a, "http://127.0.0.1:39933/first", 0, o);
+    return 0;
+}
+
+# 1.14.1 (S5-06, V-client-04) — total_ms bounds every frame write and read on
+# the `_auto` path, each send and recv re-armed with what is left, and the
+# time a request waits for the shared conn is its own. Through 1.14.0 a write
+# was bounded by write_ms alone (unset: not at all), a frame dripped a byte at
+# a time reset the read timeout with every byte, and a request queued behind
+# another's exchange started its total_ms when it got the conn. Mutations:
+# writing frames without the deadline hangs the first row past its bound,
+# reading a frame's payload without it the second, and taking the deadline
+# after the lock fails the third.
+fn test_h2l_deadline_bounds_frame_io() {
+    if (_l_setup(39931) != 0) { _l_skip("h2 deadline: loopback or threads unavailable — skipped"); return 0; }
+    var h2c = sandhi_h2_conn_new(_l_conn(_l_cfd));
+    var o = _l_opts(39931, h2c, 500);
+    var peer = thread_create(&_l_peer_slow, 0);
+    var big = 33554432;
+    var body = alloc(big);
+    var a = arena_allocator(2400000);
+    var t0 = clock_now_ms();
+    var r = sandhi_http_post_auto_a(a, "http://127.0.0.1:39931/up", 0, body, big, o);
+    var ms = clock_now_ms() - t0;
+    assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_TIMEOUT, "h2 deadline: a peer that stops reading fails a POST as TIMEOUT");
+    assert(ms < 1800, "h2 deadline: at its 500 ms total_ms");
+    thread_join(peer);
+    _l_close_client(h2c);
+
+    if (_l_setup(39932) != 0) { _l_skip("loopback unavailable on port 39932"); return 0; }
+    h2c = sandhi_h2_conn_new(_l_conn(_l_cfd));
+    o = _l_opts(39932, h2c, 600);
+    peer = thread_create(&_l_peer_slow, 1);
+    a = arena_allocator(2400000);
+    t0 = clock_now_ms();
+    r = sandhi_http_get_auto_a(a, "http://127.0.0.1:39932/drip", 0, o);
+    ms = clock_now_ms() - t0;
+    assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_TIMEOUT, "h2 deadline: a frame dripped a byte at a time fails as TIMEOUT");
+    assert(ms < 1800, "h2 deadline: at its 600 ms total_ms");
+    thread_join(peer);
+    _l_close_client(h2c);
+    sock_close(_l_sfd);
+
+    if (_l_setup(39933) != 0) { _l_skip("loopback unavailable on port 39933"); return 0; }
+    h2c = sandhi_h2_conn_new(_l_conn(_l_cfd));
+    o = _l_opts(39933, h2c, 500);
+    peer = thread_create(&_l_peer_late, 0);
+    a = arena_allocator(2400000);
+    var th = thread_create(&_l_late_client, 0);
+    sleep_ms(300);
+    t0 = clock_now_ms();
+    r = sandhi_http_get_auto_a(a, "http://127.0.0.1:39933/second", 0, o);
+    ms = clock_now_ms() - t0;
+    assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_TIMEOUT,
+      "h2 deadline: a request whose 500 ms went on waiting for the conn fails as TIMEOUT");
+    assert(ms < 1100, "h2 deadline: at its 500 ms, not when the exchange ahead of it ends");
+    thread_join(th);
+    _l_close_client(h2c);
+    thread_join(peer);
+    sock_close(_l_sfd);
+    return 0;
+}
+
+# ================================================================
+# S5-07 — what the peer's faults are reported as
+# ================================================================
+
+# `arg` 0: a 7-octet PING. 1: SETTINGS with MAX_FRAME_SIZE 100. 2: close.
+fn _l_peer_fault(arg) {
+    var sid = _l_read_request();
+    if (sid < 0) { return 0; }
+    if (arg == 0) {
+        _l_send(SANDHI_H2_FRAME_PING, 0, 0, "1234567", 7);
+    } elif (arg == 1) {
+        var sp[8];
+        sandhi_h2_settings_pair_encode(&sp, 0, SANDHI_H2_SETTINGS_MAX_FRAME_SIZE, 100);
+        _l_send(SANDHI_H2_FRAME_SETTINGS, 0, 0, &sp, 6);
+    } else {
+        sock_close(_l_sfd);
+        return 0;
+    }
+    _l_eof = _l_await_eof();
+    return 0;
+}
+
+# 1.14.1 (S5-07) — a peer's malformed PING or SETTINGS is PROTOCOL, and the
+# conn closing under the exchange is CONNECT. Through 1.14.0 the first two
+# were CONNECT (which `_retry` re-sends) and the last PROTOCOL (which it does
+# not). Mutation: reporting a frame handler's failure as CONNECT fails the row.
+fn test_h2l_error_kinds() {
+    var which = 0;
+    while (which < 3) {
+        if (_l_setup(39934 + which) != 0) { _l_skip("h2 kinds: loopback or threads unavailable — skipped"); return 0; }
+        var h2c = sandhi_h2_conn_new(_l_conn(_l_cfd));
+        var peer = thread_create(&_l_peer_fault, which);
+        var a = arena_allocator(2400000);
+        var r = sandhi_h2_request_a(a, h2c, "GET", "http://h2.test/k", 0, 0, 0);
+        if (which == 0) {
+            assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_PROTOCOL, "h2 kinds: a 7-octet PING is PROTOCOL");
+        } elif (which == 1) {
+            assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_PROTOCOL, "h2 kinds: a MAX_FRAME_SIZE of 100 is PROTOCOL");
+        } else {
+            assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_CONNECT, "h2 kinds: the conn closing under the exchange is CONNECT");
+        }
+        thread_join(peer);
+        if (which != 2) { sock_close(_l_sfd); }
+        _l_close_client(h2c);
+        which = which + 1;
+    }
+    return 0;
+}
+
+# ================================================================
+# S5-08 / S5-09 / V-client-03 — requests sent once more
+# ================================================================
+
+# Fail the first request's exchange with a malformed PING after 300 ms.
+fn _l_peer_slowfail(arg) {
+    var sid = _l_read_request();
+    if (sid < 0) { return 0; }
+    sleep_ms(300);
+    _l_send(SANDHI_H2_FRAME_PING, 0, 0, "1234567", 7);
+    _l_eof = _l_await_eof();
+    return 0;
+}
+
+var _l_first_r = 0;
+
+fn _l_first_client(arg) {
+    var o = sandhi_http_options_new();
+    sandhi_http_options_pool(o, _l_pool);
+    sandhi_http_options_total_ms(o, 3000);
+    var a = arena_allocator(2400000);
+    _l_first_r = sandhi_http_get_auto_a(a, "http://127.0.0.1:39937/a", 0, o);
+    return 0;
+}
+
+# 1.14.1 (S5-08) — a request that waited for the route's shared h2 conn while
+# the exchange ahead of it retired the conn never reached the wire: it is
+# sent once more, here on the HTTP/1.1 path. Through 1.14.0 it failed as
+# PROTOCOL. Mutation: answering such a request PROTOCOL fails the row.
+fn test_h2l_retired_while_queued() {
+    if (_l_setup(39937) != 0) { _l_skip("h2 queued: loopback or threads unavailable — skipped"); return 0; }
+    var h2c = sandhi_h2_conn_new(_l_conn(_l_cfd));
+    var o = _l_opts(39937, h2c, 3000);
+    var h1 = _l_h1_start(39937, 1);
+    var peer = thread_create(&_l_peer_slowfail, 0);
+    var th = thread_create(&_l_first_client, 0);
+    sleep_ms(150);
+    var a = arena_allocator(2400000);
+    var r = sandhi_http_get_auto_a(a, "http://127.0.0.1:39937/b", 0, o);
+    thread_join(th);
+    # Whichever thread got the conn first had its exchange failed by the
+    # peer; the other was waiting for the conn when it was retired.
+    var ahead = _l_first_r;
+    var queued = r;
+    if (sandhi_http_err_kind(r) == SANDHI_ERR_PROTOCOL) { ahead = r; queued = _l_first_r; }
+    assert_eq(sandhi_http_err_kind(ahead), SANDHI_ERR_PROTOCOL, "h2 queued: the exchange ahead fails");
+    assert_eq(sandhi_http_status(queued), 200, "h2 queued: the queued request is sent once more and answered");
+    assert(_l_is(sandhi_http_body(queued), "ok") == 1, "h2 queued: by the fresh conn");
+    thread_join(peer);
+    _l_h1_stop(h1);
+    _l_close_client(h2c);
+    sock_close(_l_sfd);
+    return 0;
+}
+
+# `arg` 0: answer, then GOAWAY(last-stream-id = that stream). 1: refuse the
+# stream (RST_STREAM REFUSED_STREAM). 2: answer, then close.
+fn _l_peer_gone(arg) {
+    var sid = _l_read_request();
+    if (sid < 0) { return 0; }
+    if (arg == 1) {
+        var rc[8];
+        sandhi_h2_rst_stream_encode(&rc, 0, SANDHI_H2_ERR_REFUSED_STREAM);
+        _l_send(SANDHI_H2_FRAME_RST_STREAM, 0, sid, &rc, 4);
+        _l_eof = _l_await_eof();
+        return 0;
+    }
+    _l_answer(sid, "one");
+    if (arg == 0) {
+        var g[8];
+        sandhi_h2_goaway_encode(&g, 0, sid, 0, 0, 0);
+        _l_send(SANDHI_H2_FRAME_GOAWAY, 0, 0, &g, 8);
+        _l_eof = _l_await_eof();
+        return 0;
+    }
+    sleep_ms(50);
+    sock_close(_l_sfd);
+    return 0;
+}
+
+# 1.14.1 (S5-09, V-client-03) — a request the peer did not process (a GOAWAY
+# whose last-stream-id is below its stream, a REFUSED_STREAM), or an
+# idempotent one whose pooled conn the peer closed while it sat idle, is
+# sent once more on a fresh conn, as the HTTP/1.1 path's stale-conn retry
+# does (1.14.0). Through 1.14.0 each failed (REMOTE, REMOTE, PROTOCOL), and a
+# refused stream left the conn pooled. Mutation: never retrying fails it.
+fn test_h2l_unprocessed_retried() {
+    var which = 0;
+    while (which < 3) {
+        var port = 39938 + which;
+        if (_l_setup(port) != 0) { _l_skip("h2 retry: loopback or threads unavailable — skipped"); return 0; }
+        var h2c = sandhi_h2_conn_new(_l_conn(_l_cfd));
+        var o = _l_opts(port, h2c, 3000);
+        var h1 = _l_h1_start(port, 1);
+        var peer = thread_create(&_l_peer_gone, which);
+        var a = arena_allocator(2400000);
+        var url = alloc(64);
+        memcpy(url, "http://127.0.0.1:", 17);
+        var e = fmt_int_buf(port, url + 17);
+        memcpy(url + 17 + e, "/r", 3);
+        if (which != 1) {
+            var r1 = sandhi_http_get_auto_a(a, url, 0, o);
+            assert_eq(sandhi_http_status(r1), 200, "h2 retry: the first request is answered on h2");
+            sleep_ms(150);
+        }
+        var r = sandhi_http_get_auto_a(a, url, 0, o);
+        if (which == 0) {
+            assert_eq(sandhi_http_status(r), 200, "h2 retry: a stream past the GOAWAY's last-stream-id is sent again");
+        } elif (which == 1) {
+            assert_eq(sandhi_http_status(r), 200, "h2 retry: a refused stream is sent again");
+        } else {
+            assert_eq(sandhi_http_status(r), 200, "h2 retry: a GET on a pooled conn the peer closed is sent again");
+        }
+        assert(_l_is(sandhi_http_body(r), "ok") == 1, "h2 retry: on a fresh conn");
+        assert(_sandhi_h2_conn_retired(h2c) == 1, "h2 retry: and the old conn is retired");
+        thread_join(peer);
+        _l_h1_stop(h1);
+        if (which != 2) { sock_close(_l_sfd); }
+        _l_close_client(h2c);
+        which = which + 1;
+    }
+    return 0;
+}
+
+# ================================================================
+# S5-11 / S3-17 — what a retired conn keeps
+# ================================================================
+
+# 1.14.1 (S5-11, S3-17) — a retired conn's HPACK entries are freed, the pool
+# reuses a route's key, and a promotion revives the route's retired conn in
+# place. Through 1.14.0 every retired conn kept its decode table's entries
+# and every put copied a new key: about 7 KB a conn, for the life of the
+# process. Mutation: not clearing the tables on retire fails the first rows.
+fn test_h2l_retired_conn_memory() {
+    var pool = sandhi_http_pool_new(8, 90000);
+    var prev = 0;
+    var fl0 = 0;
+    var gone = 0;
+    var cyc = 0;
+    while (cyc < 60) {
+        var c = sandhi_h2_conn_new(0);
+        var dec = sandhi_h2_conn_dec_table(c);
+        var i = 0;
+        while (i < 50) {
+            var nm[16];
+            memcpy(&nm, "x-k", 3);
+            var e = fmt_int_buf(i, &nm + 3);
+            store8(&nm + 3 + e, 0);
+            sandhi_hpack_table_add(dec, &nm, "a-value-of-some-length");
+            i = i + 1;
+        }
+        sandhi_http_pool_put_h2(pool, "h2.test", 443, 1, c);
+        if (prev != 0 && sandhi_hpack_table_count(sandhi_h2_conn_dec_table(prev)) == 0) { gone = gone + 1; }
+        prev = c;
+        if (cyc == 10) { fl0 = _fl_arena_pos; }
+        cyc = cyc + 1;
+    }
+    assert_eq(gone, 59, "h2 memory: each replaced conn's decode table is emptied");
+    assert_eq(_fl_arena_pos - fl0, 0, "h2 memory: and its entries' freelist blocks are reused");
+
+    var c1 = sandhi_h2_conn_new(0);
+    var c2 = sandhi_h2_conn_new(0);
+    sandhi_http_pool_put_h2(pool, "h2.test", 443, 1, c1);
+    var b = alloc_used();
+    var k = 0;
+    while (k < 100) {
+        sandhi_http_pool_put_h2(pool, "h2.test", 443, 1, c2);
+        sandhi_http_pool_put_h2(pool, "h2.test", 443, 1, c1);
+        k = k + 1;
+    }
+    assert_eq(alloc_used() - b, 0, "h2 memory: putting a route's conn again copies no key");
+
+    if (_l_setup(39941) != 0) { _l_skip("loopback unavailable on port 39941"); return 0; }
+    var a = arena_allocator(262144);
+    var peer = thread_create(&_l_peer_handshake, 0);
+    var e1[8];
+    var cc1 = _l_conn(_l_cfd);
+    var hs = _h2_conn_handshake_a(a, cc1, 0, 0, clock_now_ms() + 2000, &e1);
+    var h2c = 0;
+    if (hs != 0) { h2c = _sandhi_h2_pool_install(pool, "127.0.0.1", 39941, 1, hs, cc1); }
+    assert_neq(h2c, 0, "h2 memory: a promoted conn is installed");
+    var old_cfd = _l_cfd;
+    var old_sfd = _l_sfd;
+    if (h2c != 0) { _sandhi_h2_conn_retire(h2c); }
+    thread_join(peer);
+    sock_close(old_sfd);
+    if (_l_setup(39942) != 0) { _l_skip("loopback unavailable on port 39942"); return 0; }
+    peer = thread_create(&_l_peer_handshake, 0);
+    var cc2 = _l_conn(_l_cfd);
+    reset_via(a);
+    hs = _h2_conn_handshake_a(a, cc2, 0, 0, clock_now_ms() + 2000, &e1);
+    b = alloc_used();
+    var h2d = 0;
+    if (hs != 0) { h2d = _sandhi_h2_pool_install(pool, "127.0.0.1", 39941, 1, hs, cc2); }
+    var grew = alloc_used() - b;
+    assert_eq(h2d, h2c, "h2 memory: the next promotion of the route revives its retired conn");
+    assert(h2d != 0 && _sandhi_h2_conn_usable(h2d) == 1, "h2 memory: which is live again");
+    assert_eq(grew, 0, "h2 memory: and reviving it allocates nothing");
+    if (h2d != 0) { _sandhi_h2_conn_retire(h2d); }
+    thread_join(peer);
+    sock_close(_l_sfd);
+    return 0;
+}
+
+# ================================================================
+# S5-13 — the body against its content-length
+# ================================================================
+
+# `arg` 0: content-length 100 and a 3-byte body. 1: content-length 100 and
+# no body (a HEAD's answer).
+fn _l_peer_clen(arg) {
+    var hb = alloc(64);
+    store8(hb, 0x88);
+    var o = _l_lit(hb, 1, "content-length", "100");
+    var sid = _l_read_request();
+    if (sid < 0) { return 0; }
+    if (arg == 1) {
+        _l_send(SANDHI_H2_FRAME_HEADERS, SANDHI_H2_FLAG_END_HEADERS | SANDHI_H2_FLAG_END_STREAM, sid, hb, o);
+        return 0;
+    }
+    _l_send(SANDHI_H2_FRAME_HEADERS, SANDHI_H2_FLAG_END_HEADERS, sid, hb, o);
+    _l_send(SANDHI_H2_FRAME_DATA, SANDHI_H2_FLAG_END_STREAM, sid, "abc", 3);
+    return 0;
+}
+
+# 1.14.1 (S5-13) — a body shorter than its content-length is malformed (RFC
+# 9113 §8.1.1); through 1.14.0 it came back SANDHI_OK. A HEAD's answer
+# carries none. Mutation: dropping the length check fails the row.
+fn test_h2l_content_length_mismatch() {
+    if (_l_setup(39943) != 0) { _l_skip("h2 clen: loopback or threads unavailable — skipped"); return 0; }
+    var h2c = sandhi_h2_conn_new(_l_conn(_l_cfd));
+    var peer = thread_create(&_l_peer_clen, 0);
+    var a = arena_allocator(2400000);
+    var r1 = sandhi_h2_request_a(a, h2c, "GET", "http://h2.test/c", 0, 0, 0);
+    assert_eq(sandhi_http_err_kind(r1), SANDHI_ERR_PROTOCOL, "h2 clen: 3 bytes under content-length 100 fail");
+    thread_join(peer);
+    _l_close_client(h2c);
+    sock_close(_l_sfd);
+    if (_l_setup(39944) != 0) { _l_skip("loopback unavailable on port 39944"); return 0; }
+    var h2b = sandhi_h2_conn_new(_l_conn(_l_cfd));
+    peer = thread_create(&_l_peer_clen, 1);
+    var r2 = sandhi_h2_request_a(a, h2b, "HEAD", "http://h2.test/c", 0, 0, 0);
+    assert_eq(sandhi_http_status(r2), 200, "h2 clen: a HEAD answered with content-length and no body is fine");
+    assert_eq(sandhi_http_err_kind(r2), SANDHI_OK, "h2 clen: with no error");
+    thread_join(peer);
+    _l_done();
+    return 0;
+}
+
+# ================================================================
+# S5-14 — spent stream ids
+# ================================================================
+
+# 1.14.1 (S5-14) — past stream id 2^31-1 the conn is retired and the request
+# goes on a fresh conn; and the exchange that uses the last id retires its
+# conn after it. Through 1.14.0 the frame encoder refused the id, nothing
+# retired the conn, and every request on it failed as PROTOCOL. Mutation: not
+# retiring a conn with no ids left fails the row.
+fn test_h2l_stream_ids_spent() {
+    if (_l_setup(39945) != 0) { _l_skip("h2 sids: loopback or threads unavailable — skipped"); return 0; }
+    var h2c = sandhi_h2_conn_new(_l_conn(_l_cfd));
+    store64(h2c + SANDHI_H2_CONN_OFF_NEXT_SID, 0x80000001);
+    var o = _l_opts(39945, h2c, 3000);
+    var h1 = _l_h1_start(39945, 1);
+    var a = arena_allocator(2400000);
+    var r = sandhi_http_get_auto_a(a, "http://127.0.0.1:39945/s", 0, o);
+    assert_eq(sandhi_http_status(r), 200, "h2 sids: a conn with no stream id left sends the request on a fresh one");
+    assert(_sandhi_h2_conn_retired(h2c) == 1, "h2 sids: and is retired");
+    _l_h1_stop(h1);
+    _l_close_client(h2c);
+    sock_close(_l_sfd);
+
+    if (_l_setup(39946) != 0) { _l_skip("loopback unavailable on port 39946"); return 0; }
+    var h2d = sandhi_h2_conn_new(_l_conn(_l_cfd));
+    store64(h2d + SANDHI_H2_CONN_OFF_NEXT_SID, 0x7fffffff);
+    var peer = thread_create(&_l_peer_gone, 2);
+    var r2 = sandhi_h2_request_a(a, h2d, "GET", "http://h2.test/last", 0, 0, 0);
+    assert_eq(sandhi_http_status(r2), 200, "h2 sids: the last stream id is used");
+    assert(_sandhi_h2_conn_retired(h2d) == 1, "h2 sids: and its conn retired after it");
+    thread_join(peer);
+    _l_close_client(h2d);
+    return 0;
+}
+
+# ================================================================
+# S5-15 — informational responses and trailers
+# ================================================================
+
+# `arg` 0: a 103 with a link, the 200, a body and a trailer block. 1: the
+# same, with a :status in the trailer block.
+fn _l_peer_interim(arg) {
+    var sid = _l_read_request();
+    if (sid < 0) { return 0; }
+    var hb = alloc(96);
+    store8(hb, 0x08);                    # :status (static 8), literal value
+    store8(hb + 1, 3);
+    memcpy(hb + 2, "103", 3);
+    var o = _l_lit(hb, 5, "link", "</x.css>; rel=preload");
+    _l_send(SANDHI_H2_FRAME_HEADERS, SANDHI_H2_FLAG_END_HEADERS, sid, hb, o);
+    _l_ok_headers(sid, SANDHI_H2_FLAG_END_HEADERS);
+    _l_send(SANDHI_H2_FRAME_DATA, 0, sid, "body", 4);
+    var t = 0;
+    if (arg == 1) {
+        store8(hb, 0x8e);                # :status 500 (static 14)
+        t = 1;
+    }
+    t = _l_lit(hb, t, "x-trailer", "v");
+    t = _l_lit(hb, t, "set-cookie", "s=1");
+    _l_send(SANDHI_H2_FRAME_HEADERS, SANDHI_H2_FLAG_END_HEADERS | SANDHI_H2_FLAG_END_STREAM, sid, hb, t);
+    return 0;
+}
+
+# 1.14.1 (S5-15) — a 1xx block is discarded, a trailer block keeps to what
+# trailers may carry, and one carrying a pseudo-header is malformed. Through
+# 1.14.0 every block was merged: the 103's link reached the 200, and a
+# trailer :status replaced the final status.
+fn test_h2l_interim_and_trailers() {
+    var which = 0;
+    while (which < 2) {
+        if (_l_setup(39947 + which) != 0) { _l_skip("h2 interim: loopback or threads unavailable — skipped"); return 0; }
+        var h2c = sandhi_h2_conn_new(_l_conn(_l_cfd));
+        var peer = thread_create(&_l_peer_interim, which);
+        var a = arena_allocator(2400000);
+        var r = sandhi_h2_request_a(a, h2c, "GET", "http://h2.test/i", 0, 0, 0);
+        if (which == 0) {
+            assert_eq(sandhi_http_status(r), 200, "h2 interim: the final status is the response's");
+            assert(_l_is(sandhi_http_body(r), "body") == 1, "h2 interim: with its body");
+            assert_eq(_l_hdr(r, "link"), 0, "h2 interim: the 103's fields are not the response's");
+            assert(_l_is(_l_hdr(r, "x-trailer"), "v") == 1, "h2 interim: a trailer is kept");
+            assert_eq(_l_hdr(r, "set-cookie"), 0, "h2 interim: one trailers may not carry is dropped");
+        } else {
+            assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_PROTOCOL, "h2 interim: a :status in the trailers is malformed");
+        }
+        thread_join(peer);
+        _l_close_client(h2c);
+        sock_close(_l_sfd);
+        which = which + 1;
+    }
+    return 0;
+}
+
+# ================================================================
+# S5-18 — what a POST body costs
+# ================================================================
+
+fn _l_peer_sink(arg) {
+    var sid = _l_read_request();
+    if (sid < 0) { return 0; }
+    _l_answer(sid, "ok");
+    return 0;
+}
+
+# 1.14.1 (S5-18) — an h2 POST's DATA frames go out from one buffer per
+# request; through 1.14.0 each was copied into a new allocation from `a`, so
+# a 1 MiB body cost 1 MiB more.
+fn test_h2l_post_memory() {
+    if (_l_setup(39949) != 0) { _l_skip("h2 post: loopback or threads unavailable — skipped"); return 0; }
+    var h2c = sandhi_h2_conn_new(_l_conn(_l_cfd));
+    var peer = thread_create(&_l_peer_sink, 0);
+    var n = 1048576;
+    var body = alloc(n);
+    memset(body, 98, n);
+    var a = arena_allocator(4000000);
+    var raw = allocator_state(a);
+    var r = sandhi_h2_request_a(a, h2c, "POST", "http://h2.test/p", 0, body, n);
+    assert_eq(sandhi_http_status(r), 200, "h2 post: a 1 MiB body is sent and answered");
+    assert(arena_used(raw) < 262144, "h2 post: for under 256 KiB of its allocator, not 1 MiB more");
+    thread_join(peer);
+    _l_done();
+    return 0;
+}
+
+# ================================================================
+# S5-20 — a route the pool cannot key
+# ================================================================
+
+var _l_lookups = 0;
+
+fn _l_resolve(ctx, host, family): i64 {
+    _l_lookups = _l_lookups + 1;
+    if (family != SANDHI_RESOLVE_V4) { return 0; }
+    return INADDR_LOOPBACK();
+}
+
+# 1.14.1 (S5-20) — a route whose host is too long to key in the pool is not
+# promoted: through 1.14.0 every request on it ran a whole promotion (a DNS
+# lookup and a TLS handshake) and then the 1.1 path did it all again. Here
+# the hook sees one lookup per request, not two.
+fn test_h2l_unkeyable_route_not_promoted() {
+    var host = alloc(400);
+    memcpy(host, "https://", 8);
+    memset(host + 8, 97, 300);
+    memcpy(host + 308, ".test:39950/", 13);
+    var pool = sandhi_http_pool_new(8, 90000);
+    var o = sandhi_http_options_new();
+    sandhi_http_options_pool(o, pool);
+    sandhi_http_options_total_ms(o, 1000);
+    _l_lookups = 0;
+    sandhi_client_set_resolver(&_l_resolve, 0);
+    var a = arena_allocator(2400000);
+    var r = sandhi_http_get_auto_a(a, host, 0, o);
+    sandhi_client_set_resolver(0, 0);
+    assert_neq(sandhi_http_err_kind(r), SANDHI_OK, "h2 unkeyable: nothing listens there");
+    assert_eq(_l_lookups, 1, "h2 unkeyable: one lookup, no promotion ahead of the 1.1 path");
+    return 0;
+}
+
+# ================================================================
+# V-client-02 — the :authority builder under an allocator that runs out
+# ================================================================
+
+# 1.14.1 (V-client-02) — through 1.14.0 `:authority` for a non-default port
+# came from a string builder whose result was used unchecked, and an
+# allocation failure was a load from address 0. Every arena size from 8 to
+# 1,024 bytes now answers an error. Mutation: dropping the check fails it.
+fn test_h2l_authority_under_oom() {
+    var died = 0;
+    var n = 8;
+    while (n <= 1024) {
+        var pid = sys_fork();
+        if (pid < 0) { _l_skip("h2 authority: no fork — skipped"); return 0; }
+        if (pid == 0) {
+            sandhi_h2_request_a(arena_allocator(n), sandhi_h2_conn_new(0), "GET",
+              "https://h.example:8443/x", 0, 0, 0);
+            sys_exit(0);
+        }
+        var st[8];
+        store64(&st, 0);
+        sys_waitpid(pid, &st, 0);
+        if ((load64(&st) & 127) != 0) { died = died + 1; }
+        n = n + 8;
+    }
+    assert_eq(died, 0, "h2 authority: no arena size from 8 to 1,024 bytes kills the request");
+    return 0;
+}
+
+# ================================================================
+# S3-17 — the pool's take and a conn finishing its last stream
+# ================================================================
+
+# A graceful GOAWAY covering the stream, then its answer a second later.
+fn _l_peer_drain(arg) {
+    var sid = _l_read_request();
+    if (sid < 0) { return 0; }
+    var g[8];
+    sandhi_h2_goaway_encode(&g, 0, sid, 0, 0, 0);
+    _l_send(SANDHI_H2_FRAME_GOAWAY, 0, 0, &g, 8);
+    sleep_ms(1000);
+    _l_answer(sid, "late");
+    _l_eof = _l_await_eof();
+    return 0;
+}
+
+var _l_drain_h2c = 0;
+var _l_drain_r = 0;
+
+fn _l_drain_client(arg) {
+    var a = arena_allocator(2400000);
+    _l_drain_r = sandhi_h2_request_a(a, _l_drain_h2c, "GET", "http://h2.test/d", 0, 0, 0);
+    return 0;
+}
+
+# 1.14.1 (S3-17) — the pool's take passes over a conn that is going away
+# without waiting for the exchange finishing its stream on it: that exchange
+# closes the conn when it ends. Through 1.14.0 the take retired the conn
+# under its lock, so one long answer after a graceful GOAWAY held every other
+# request for the route until it ended. Mutation: retiring it in the take
+# whatever holds it fails the row.
+fn test_h2l_take_skips_conn_going_away() {
+    if (_l_setup(39951) != 0) { _l_skip("h2 drain: loopback or threads unavailable — skipped"); return 0; }
+    _l_drain_h2c = sandhi_h2_conn_new(_l_conn(_l_cfd));
+    var pool = sandhi_http_pool_new(8, 90000);
+    sandhi_http_pool_put_h2(pool, "127.0.0.1", 39951, 0, _l_drain_h2c);
+    var peer = thread_create(&_l_peer_drain, 0);
+    var th = thread_create(&_l_drain_client, 0);
+    sleep_ms(300);
+    var t0 = clock_now_ms();
+    var v = sandhi_http_pool_take_h2(pool, "127.0.0.1", 39951, 0);
+    var ms = clock_now_ms() - t0;
+    assert_eq(v, 0, "h2 drain: a conn going away is not handed out");
+    assert(ms < 300, "h2 drain: and the take does not wait for the stream finishing on it");
+    thread_join(th);
+    assert(_l_is(sandhi_http_body(_l_drain_r), "late") == 1, "h2 drain: which is answered");
+    thread_join(peer);
+    assert_eq(_l_eof, 1, "h2 drain: and its exchange closes the conn after it");
+    sock_close(_l_sfd);
+    return 0;
+}
+
+# ================================================================
+# S5-07 — a read timeout over TLS
+# ================================================================
+
+var _l_tls_cert = 0;
+var _l_tls_cert_len = 0;
+var _l_tls_key = 0;
+var _l_tls_key_len = 0;
+
+# Accept one TLS conn on the listener `arg` with the test fixture's
+# certificate, then say nothing for 2 s.
+fn _l_tls_silent(arg) {
+    if (fd_wait_ready(arg, 0, 3000) != 1) { return 0; }
+    var at, c = sock_accept(arg);
+    if (is_err_result(at) == 1) { return 0; }
+    var t = tls_accept(c, _l_tls_cert, _l_tls_cert_len, _l_tls_key, _l_tls_key_len);
+    sleep_ms(2000);
+    if (t != 0) { tls_close(t); }
+    sock_close(c);
+    return 0;
+}
+
+# 1.14.1 (S5-07) — an h2 read that times out over TLS is TIMEOUT. Through
+# 1.14.0 a TLS read reported any failure as -1, the frame reader called it a
+# truncated frame and the exchange PROTOCOL, so the `_retry` verbs never
+# retried an h2 timeout. The conn is opened with a policy that trusts the
+# fixture (the `_auto` promotion takes none), and the exchange runs on it
+# with a 500 ms total_ms. Mutation: reading frames without the deadline
+# fails the row.
+fn test_h2l_tls_read_timeout() {
+    if (tls_available() == 0 || THREADS_CONCURRENT != 1) {
+        _l_skip("h2 tls: TLS or threads unavailable — skipped");
+        return 0;
+    }
+    _l_tls_cert = alloc(8192);
+    _l_tls_key = alloc(8192);
+    _l_tls_cert_len = file_read_all("programs/_tls_fixtures/cert.der", _l_tls_cert, 8192);
+    _l_tls_key_len = file_read_all("programs/_tls_fixtures/key.pem", _l_tls_key, 8192);
+    if (_l_tls_cert_len <= 0 || _l_tls_key_len <= 0) { _l_skip("h2 tls: no fixtures — skipped"); return 0; }
+    var lfd = _l_listen(39952);
+    if (lfd < 0) { _l_skip("h2 tls: loopback unavailable — skipped"); return 0; }
+    var th = thread_create(&_l_tls_silent, lfd);
+    var a = arena_allocator(2400000);
+    var ctx = _sandhi_reqctx_new_a(a);
+    store64(ctx + SANDHI_REQCTX_OFF_TLS_POLICY, sandhi_tls_policy_new_trust_store("programs/_tls_fixtures/cert.pem"));
+    var e[8];
+    var u = sandhi_url_parse_a(a, "https://127.0.0.1:39952/x");
+    var conn = _sandhi_http_open_a(a, u, "GET", 0, 0, 0, 0, clock_now_ms() + 3000, 1, ctx, &e);
+    if (conn == 0) {
+        thread_join(th);
+        sock_close(lfd);
+        _l_skip("h2 tls: the fixture's TLS open is unavailable here — skipped");
+        return 0;
+    }
+    var h2c = sandhi_h2_conn_new(conn);
+    var tm = alloc(40);
+    memset(tm, 0, 40);
+    store64(tm + 16, 500);
+    var t0 = clock_now_ms();
+    var r = _sandhi_h2_exchange_a(a, h2c, "GET", "https://127.0.0.1:39952/x", 0, 0, 0, tm);
+    var ms = clock_now_ms() - t0;
+    assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_TIMEOUT, "h2 tls: a silent TLS peer fails the exchange as TIMEOUT");
+    assert(ms < 1800, "h2 tls: at its 500 ms total_ms");
+    thread_join(th);
+    sock_close(lfd);
+    return 0;
+}
+
+# ================================================================
+# S3-14 — the pool's close closes its h2 conns
+# ================================================================
+
+# 1.14.1 (S3-14) — through 1.14.0 `sandhi_http_pool_close` cleared the h2 map
+# with its conns open: the socket and the conn stayed. Mutation: dropping the
+# call through `_sandhi_pool_h2_close_fp` fails the row.
+fn test_h2l_pool_close_closes_h2() {
+    if (_l_setup(39954) != 0) { _l_skip("h2 pool close: loopback or threads unavailable — skipped"); return 0; }
+    var h2c = sandhi_h2_conn_new(_l_conn(_l_cfd));
+    var pool = sandhi_http_pool_new(8, 90000);
+    assert_eq(sandhi_http_pool_put_h2(pool, "127.0.0.1", 39954, 0, h2c), 0, "h2 pool close: the conn is pooled");
+    sandhi_http_pool_close(pool);
+    assert_eq(sandhi_h2_conn_underlying(h2c), 0, "h2 pool close: the pool's close detaches its h2 conn");
+    assert_eq(_l_await_eof(), 1, "h2 pool close: and closes its socket");
+    assert_eq(sandhi_http_pool_take_h2(pool, "127.0.0.1", 39954, 0), 0, "h2 pool close: which it hands out no more");
+    sock_close(_l_sfd);
+    return 0;
+}
+
+# ================================================================
+# S4-16 — a method that is not a token
+# ================================================================
+
+var _l_first_sid = 0;
+
+fn _l_peer_first(arg) {
+    var sid = _l_read_request();
+    _l_first_sid = sid;
+    if (sid < 0) { return 0; }
+    _l_answer(sid, "ok");
+    return 0;
+}
+
+# 1.14.1 (S4-16) — through 1.14.0 the manual h2 verb encoded any method as
+# `:method`, so CR LF or a space went to the peer. It is PARSE now, before a
+# stream is opened. Mutation: dropping the check fails the row (the peer
+# answers the bad request on stream 1).
+fn test_h2l_method_not_token() {
+    if (_l_setup(39955) != 0) { _l_skip("h2 method: loopback or threads unavailable — skipped"); return 0; }
+    var h2c = sandhi_h2_conn_new(_l_conn(_l_cfd));
+    _l_first_sid = 0;
+    var peer = thread_create(&_l_peer_first, 0);
+    var a = arena_allocator(2400000);
+    var r1 = sandhi_h2_request_a(a, h2c, "GET /x HTTP/1.1", "http://h2.test/1", 0, 0, 0);
+    assert_eq(sandhi_http_err_kind(r1), SANDHI_ERR_PARSE, "h2 method: a method holding spaces is PARSE");
+    var r2 = sandhi_h2_request_a(a, h2c, "GET", "http://h2.test/2", 0, 0, 0);
+    assert_eq(sandhi_http_status(r2), 200, "h2 method: the conn carries on");
+    thread_join(peer);
+    assert_eq(_l_first_sid, 1, "h2 method: and the refused request opened no stream");
+    _l_close_client(h2c);
+    sock_close(_l_sfd);
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+
+    test_group("h2_live/rst_after_headers");
+    test_h2l_rst_after_headers();
+
+    test_group("h2_live/continuation_after_end_stream");
+    test_h2l_continuation_after_end_stream();
+
+    test_group("h2_live/write_failure_retires");
+    test_h2l_write_failure_retires();
+
+    test_group("h2_live/promotion_bounded");
+    test_h2l_promotion_bounded();
+
+    test_group("h2_live/handshake_deadline");
+    test_h2l_handshake_deadline();
+
+    test_group("h2_live/idle_frame_flood");
+    test_h2l_idle_frame_flood();
+
+    test_group("h2_live/deadline_bounds_frame_io");
+    test_h2l_deadline_bounds_frame_io();
+
+    test_group("h2_live/error_kinds");
+    test_h2l_error_kinds();
+
+    test_group("h2_live/retired_while_queued");
+    test_h2l_retired_while_queued();
+
+    test_group("h2_live/unprocessed_retried");
+    test_h2l_unprocessed_retried();
+
+    test_group("h2_live/retired_conn_memory");
+    test_h2l_retired_conn_memory();
+
+    test_group("h2_live/content_length_mismatch");
+    test_h2l_content_length_mismatch();
+
+    test_group("h2_live/stream_ids_spent");
+    test_h2l_stream_ids_spent();
+
+    test_group("h2_live/interim_and_trailers");
+    test_h2l_interim_and_trailers();
+
+    test_group("h2_live/post_memory");
+    test_h2l_post_memory();
+
+    test_group("h2_live/unkeyable_route_not_promoted");
+    test_h2l_unkeyable_route_not_promoted();
+
+    test_group("h2_live/authority_under_oom");
+    test_h2l_authority_under_oom();
+
+    test_group("h2_live/take_skips_conn_going_away");
+    test_h2l_take_skips_conn_going_away();
+
+    test_group("h2_live/pool_close_closes_h2");
+    test_h2l_pool_close_closes_h2();
+
+    test_group("h2_live/method_not_token");
+    test_h2l_method_not_token();
+
+    test_group("h2_live/tls_read_timeout");
+    test_h2l_tls_read_timeout();
+
+    return assert_summary();
+}
+
+var exit_code = main();
+syscall(60, exit_code);

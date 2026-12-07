@@ -188,6 +188,8 @@ fn _dn_build(aaaa, mut) {
             store8(b + 3, 0x80 | fz_below(16));   # RCODE
         } elif (op == 6) {
             p = fz_below(p + 1);                  # truncated
+        } else {
+            store8(b + 2, load8(b + 2) & 0x7F);   # QR clear: shaped as a query
         }
         m = m + 1;
     }

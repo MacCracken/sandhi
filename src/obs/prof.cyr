@@ -21,11 +21,22 @@
 #   PHASE_EXCHANGE_END    = 5  (after _sandhi_http_exchange*_a)
 #
 # Each capture records a ns timestamp; `sandhi_prof_get(phase)`
-# returns elapsed ns from PHASE_REQUEST_START to that phase. The
-# pool-take fast path doesn't reach the connect step, so
-# PHASE_CONN_OPEN_END equals the prior phase's timestamp on a pool
-# hit (zero elapsed). Same for IPv6 fallback inside DNS — the v6
-# resolution is captured under the unified DNS phase.
+# returns elapsed ns from PHASE_REQUEST_START to that phase.
+#
+# Completion order is NOT the enum order. Since 1.3.2 the request is
+# built before the connection is opened, so a request's phases end
+# URL_PARSE, REQ_BUILD, DNS, CONN_OPEN, EXCHANGE, and a per-phase
+# duration is the difference between consecutive phases in THAT order
+# (REQ_BUILD - URL_PARSE, DNS - REQ_BUILD, ...); differencing in enum
+# order gives a negative REQ_BUILD. A request that reuses a pooled conn
+# does no lookup, so DNS_END is never captured and reads 0; CONN_OPEN_END
+# is then captured right before the exchange. The IPv6 fallback inside
+# DNS is captured under the unified DNS phase.
+#
+# The timestamps are process-wide, not per request or per thread: every
+# request resets and captures the same globals, so read them back only
+# while one request at a time runs (a concurrent request's numbers
+# overwrite them). Tracing is one thread at a time too (obs/trace.cyr).
 #
 # Plus recv-buffer waste tracking: `sandhi_prof_recv_cap()` is the
 # bytes allocated for the recv buffer; `sandhi_prof_recv_used()` is
@@ -91,7 +102,8 @@ fn sandhi_prof_reset(): i64 {
 }
 
 # Capture timestamp for `phase`. No-op when profiling is disabled.
-# Phase ordering matters — capture in the order phases complete.
+# Each phase keeps its last capture; see the module header for the
+# order the client captures them in.
 fn sandhi_prof_capture(phase): i64 {
     if (_sandhi_prof_enabled == 0) { return 0; }
     var now = clock_now_ns();

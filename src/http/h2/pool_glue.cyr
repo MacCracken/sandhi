@@ -19,9 +19,14 @@
 # the map — h2 conns are shared, not exclusive.
 #
 # A conn that can carry no more exchanges (the peer sent GOAWAY, or an
-# exchange retired it) is dropped from the map, and closed once no
-# exchange holds it (1.13.6; through 1.13.5 a GOAWAY'd conn was dropped
-# and never closed). The caller opens a fresh conn.
+# exchange retired it) is passed over, and closed once no exchange holds it
+# (1.13.6; through 1.13.5 a GOAWAY'd conn was dropped and never closed). The
+# caller opens a fresh conn.
+#
+# 1.14.1 — such a conn stays in the map, for the next promotion of its route
+# to revive (`_sandhi_h2_pool_install`), and the take no longer waits for an
+# exchange that is finishing a stream on a conn after a graceful GOAWAY: that
+# exchange closes it when it ends (`_h2_conn_retire_unless_busy`).
 fn sandhi_http_pool_take_h2(pool, host, port, tls): i64 {
     if (pool == 0) { return 0; }
     var kb[296];
@@ -33,13 +38,21 @@ fn sandhi_http_pool_take_h2(pool, host, port, tls): i64 {
     _sandhi_pool_lock(pool);                 # 1.13.0
     var h2c = map_get(h2m, key);
     if (h2c != 0 && _sandhi_h2_conn_retired(h2c) == 1) {
-        map_delete(h2m, key);
-        victim = h2c;
+        if (load64(h2c + SANDHI_H2_CONN_OFF_DEAD) == 0) { victim = h2c; }
         h2c = 0;
     }
     _sandhi_pool_unlock(pool);
-    if (victim != 0) { _sandhi_h2_conn_retire(victim); }
+    if (victim != 0) { _h2_conn_retire_unless_busy(victim); }
     return h2c;
+}
+
+# The map key a route's entry already has, when its conn `prior` recorded it
+# and it is this route's (`kb`), so a replacement reuses it; else 0.
+fn _h2_pool_known_key(prior, kb): i64 {
+    if (prior == 0) { return 0; }
+    var k = _h2_conn_route_key(prior);
+    if (k == 0 || streq(k, kb) == 0) { return 0; }
+    return k;
 }
 
 # Store an h2 conn for a route. Replaces any prior entry — h2 conns
@@ -48,29 +61,94 @@ fn sandhi_http_pool_take_h2(pool, host, port, tls): i64 {
 # route at once each put a conn, and the first was left open).
 # Returns 0, or -1 when the route cannot be keyed (OOM, or a host longer
 # than any DNS name) and the conn was not stored (1.14.0).
+#
+# 1.14.1 — a route already in the map keeps its key: the conn records it
+# (`SANDHI_H2_CONN_OFF_ROUTE_KEY`). Through 1.14.0 every put copied a new
+# key from the pool's allocator and the map dropped the old one (S5-11).
 fn sandhi_http_pool_put_h2(pool, host, port, tls, h2c): i64 {
     if (pool == 0 || h2c == 0) { return 0; }
+    var kb[296];
+    if (_sandhi_pool_route_key_into(&kb, _SANDHI_POOL_KEY_CAP, host, port, tls) == 0) { return 0 - 1; }
     var h2m = load64(pool + SANDHI_POOL_OFF_H2_MAP);
-    # The map keeps the key, so it is copied from the pool's allocator, under
-    # the lock (1.14.0; it was the global heap). One per promotion.
+    # The map keeps the key, so a new route's is copied from the pool's
+    # allocator, under the lock (1.14.0; it was the global heap).
+    _sandhi_pool_h2_close_fp = &sandhi_http_pool_close_h2_conns;
     _sandhi_pool_lock(pool);                 # 1.13.0
-    var key = _sandhi_pool_route_key_a(_sandhi_pool_alloc(pool), host, port, tls);
+    var prior = map_get(h2m, &kb);
+    var key = _h2_pool_known_key(prior, &kb);
+    if (key == 0) { key = _sandhi_pool_route_key_a(_sandhi_pool_alloc(pool), host, port, tls); }
     if (key == 0) {
         _sandhi_pool_unlock(pool);
         return 0 - 1;
     }
-    var prior = map_get(h2m, key);
     map_set(h2m, key, h2c);
+    _h2_conn_set_route_key(h2c, key);
     _sandhi_pool_unlock(pool);
     if (prior != 0 && prior != h2c) { _sandhi_h2_conn_retire(prior); }
     return 0;
 }
 
+# Install the conn a promotion opened (`conn`, its h2 handshake done on the
+# handshake struct `hs`) as its route's h2 conn, and return the h2 conn the
+# request should use, or 0 when the route cannot be keyed or memory ran out
+# (the caller then closes `conn`). In order of preference:
+#   - the route's conn is one the promotion built and it is retired: it is
+#     revived with `conn` (its struct, tables and key reused);
+#   - the route's conn is live (another promotion of the route got there
+#     first): it is used, and `conn` is closed;
+#   - otherwise a new conn is built for `conn` and replaces the entry, whose
+#     key it keeps.
+# 1.14.1 — through 1.14.0 every promotion built a conn on the global heap
+# and its tables, and copied a new key, so each retired conn (a GOAWAY
+# rotation, a failed exchange) left about 7 KB behind (S5-11); and two
+# promotions of one route replaced each other's conn, waiting for its
+# exchange (S3-17).
+fn _sandhi_h2_pool_install(pool, host, port, tls, hs, conn): i64 {
+    var kb[296];
+    if (_sandhi_pool_route_key_into(&kb, _SANDHI_POOL_KEY_CAP, host, port, tls) == 0) { return 0; }
+    var h2m = load64(pool + SANDHI_POOL_OFF_H2_MAP);
+    if (h2m == 0) { return 0; }
+    var got = 0;
+    var prior = 0;
+    var spare = 0;
+    _sandhi_pool_h2_close_fp = &sandhi_http_pool_close_h2_conns;
+    _sandhi_pool_lock(pool);
+    var e = map_get(h2m, &kb);
+    if (e != 0 && _h2_conn_owned(e) == 1 && load64(e + SANDHI_H2_CONN_OFF_DEAD) == 1) {
+        # Retired and detached: its lock is held only by an exchange finding
+        # that out.
+        _sandhi_h2_conn_lock(e);
+        _h2_conn_adopt_locked(e, hs, conn);
+        _sandhi_h2_conn_unlock(e);
+        got = e;
+    } elif (e != 0 && _sandhi_h2_conn_retired(e) == 0 && sandhi_h2_conn_underlying(e) != 0) {
+        got = e;
+        spare = 1;
+    } else {
+        var c = _h2_conn_new_owned();
+        var key = _h2_pool_known_key(e, &kb);
+        if (c != 0 && key == 0) { key = _sandhi_pool_route_key_a(_sandhi_pool_alloc(pool), host, port, tls); }
+        if (c != 0 && key != 0) {
+            _sandhi_h2_conn_lock(c);
+            _h2_conn_adopt_locked(c, hs, conn);
+            _sandhi_h2_conn_unlock(c);
+            map_set(h2m, key, c);
+            _h2_conn_set_route_key(c, key);
+            prior = e;
+            got = c;
+        }
+    }
+    _sandhi_pool_unlock(pool);
+    if (spare == 1) { sandhi_conn_close(conn); }
+    if (prior != 0) { _h2_conn_retire_unless_busy(prior); }
+    return got;
+}
+
 # Tear down all stored h2 conns. Closes each one's underlying
-# sandhi_conn. Consumers that called `pool_put_h2` should call this
-# before `sandhi_http_pool_close` to avoid fd leaks at process exit.
-# (Order matters because pool.cyr's close clears the map without
-# walking values.)
+# sandhi_conn. Since 1.14.1 `sandhi_http_pool_close` calls this itself
+# (S3-14), so it is needed only to close the h2 conns and keep the 1.1 ones.
+# A conn's struct is not freed: a thread that took it before the clear may
+# still lock it, and finds it detached.
 fn sandhi_http_pool_close_h2_conns(pool): i64 {
     if (pool == 0) { return 0; }
     var h2m = load64(pool + SANDHI_POOL_OFF_H2_MAP);

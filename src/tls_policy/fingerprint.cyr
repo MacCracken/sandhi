@@ -15,9 +15,11 @@
 #   "e3:b0:c4:42:98:fc:1c:14:9a:fb:f4:c8:99:6f:b9:24:27:ae:41:e4:64:9b:93:4c:a4:95:99:1b:78:52:b8:55"
 #   "e3 b0 c4 42 98 fc 1c 14 9a fb f4 c8 99 6f b9 24 27 ae 41 e4 64 9b 93 4c a4 95 99 1b 78 52 b8 55"
 #
-# Normalization strips ':' / ' ' / '\t' and lowercases the hex.
-# Length is not enforced here — callers pinning non-SHA-256 hashes
-# (e.g. SHA-1 legacy — discouraged) get their length back.
+# Normalization strips ':' / ' ' / '\t' (and since 1.14.1 '\r' / '\n', so
+# a pin read from a file with its line end still matches) and lowercases
+# the hex. Length is not enforced here, but the pin check hashes the SPKI
+# with SHA-256 only, so only a 64-hex-digit pin can ever match: a SHA-1
+# (40-digit) or base64 (`sha256/...`) pin fails every connection closed.
 
 # Lowercase an ASCII byte. Non-alpha bytes pass through.
 fn _sandhi_fp_to_lower(c): i64 {
@@ -33,8 +35,8 @@ fn _sandhi_fp_is_hex(c): bool {
     return false;
 }
 
-# Normalize an SPKI hex string into `a`: strip delimiters (: space tab),
-# lowercase. Returns a fresh cstr or 0 on null input / invalid byte / OOM.
+# Normalize an SPKI hex string into `a`: strip delimiters (: space tab CR
+# LF), lowercase. Returns a fresh cstr or 0 on null input / invalid byte / OOM.
 fn sandhi_fp_normalize_a(a, hex): i64 {
     if (hex == 0) { return 0; }
     var slen = strlen(hex);
@@ -44,7 +46,7 @@ fn sandhi_fp_normalize_a(a, hex): i64 {
     var i = 0;
     while (i < slen) {
         var c = load8(hex + i);
-        if (c == 58 || c == 32 || c == 9) {
+        if (c == 58 || c == 32 || c == 9 || c == 13 || c == 10) {
             # Delimiter — skip.
             i = i + 1;
         } elif (_sandhi_fp_is_hex(c) == 1) {

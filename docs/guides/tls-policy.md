@@ -36,7 +36,10 @@ var p_mtls = sandhi_tls_policy_new_mtls("/etc/sandhi/client.pem",
 var p_trust = sandhi_tls_policy_new_trust_store("/etc/sandhi/ca-bundle.pem");
 ```
 
-SPKI hash format: hex with optional `:` / space / tab delimiters, case-insensitive.
+SPKI hash format: the SHA-256 digest of the Subject Public Key Info as 64 hex digits,
+with optional `:` / space / tab / CR / LF delimiters, case-insensitive (CR and LF since
+1.14.1, so a pin read from a file with its line end matches). A pin of any other length
+(a SHA-1 one, base64) never matches, so such a policy fails every open, closed.
 All of these compare equal via `sandhi_fp_eq`:
 
 ```
@@ -89,7 +92,9 @@ only a `base_url` — they have no per-call options argument. To pin a *remote*
 grid / cloud endpoint, register a **default policy keyed by the endpoint base URL**
 once; every subsequent RPC call whose URL falls under that base inherits it
 (longest-prefix match, path-boundary-aware). This guarantees no per-action call is
-left unpinned.
+left unpinned. Since 1.14.1 the registry is thread-safe, and equivalent spellings of an
+endpoint match: scheme and host case, an explicit default port (`:443` / `:80`), and a
+base path that ends at `/`, `?`, `#` or the end of the URL.
 
 ```
 # Register once (e.g. after verifying a sigil-signed pin descriptor).
@@ -110,8 +115,16 @@ enforced, conn not pooled, fail-closed if enforcement is unavailable. Plain-HTTP
 endpoints (e.g. `http://127.0.0.1:4444` local drivers) are unaffected — the HTTP
 layer ignores a policy when there is no TLS to enforce. Registry getters:
 `sandhi_rpc_get_default_tls_policy(base_url)` (exact match) and
-`sandhi_rpc_clear_all_default_tls_policy()`. Up to 16 distinct endpoints; `set`
-returns `SANDHI_ERR_INTERNAL` when full.
+`sandhi_rpc_clear_all_default_tls_policy()` (it clears policies and leaves registered
+options). Up to 16 distinct endpoints; `set` returns `SANDHI_ERR_INTERNAL` when full. An
+RPC call whose registered policy cannot be applied fails with `SANDHI_ERR_INTERNAL`
+rather than going out unpinned (1.14.1).
+
+The same registry carries per-endpoint HTTP options since 1.14.1:
+`sandhi_rpc_set_default_options(base_url, opts)` keeps a copy of `opts` (read/total
+timeouts, a response-size cap, a pool, a stream idle turn) for every RPC call under
+`base_url`, the MCP stream included; `opts = 0` removes it. RPC calls are unbounded by
+default, so register options to bound them.
 
 ## Fail-closed semantics
 
@@ -119,11 +132,13 @@ When a policy demands enforcement the active TLS backend can't deliver, sandhi
 **refuses** the connection rather than silently downgrading to a policy-unaware
 one. `sandhi_tls_policy_enforcement_available()` is **backend-aware**:
 
-- **SPKI pinning** (`_new_pinned()`) is backend-agnostic and enforced on the
-  **native** default backend (`sandhi_tls_policy_pin_available()` → 1).
-- **Trust-store / mTLS** (`_new_trust_store()` / `_new_mtls()`) enforce on the
-  **libssl** backend only; on native they **fail closed** until cyrius ships
-  native `SSL_CTX_*` equivalents in `lib/tls_native.cyr`.
+- **SPKI pinning** (`_new_pinned()`) is enforced on the **native** default backend
+  (`sandhi_tls_policy_pin_available()` → 1); on the deprecated libssl backend it is
+  unavailable and fails closed.
+- **Trust-store / mTLS** (`_new_trust_store()` / `_new_mtls()`) are enforced on
+  **native** since 1.6.0 (cyrius 6.2.8). On the deprecated libssl backend mTLS is
+  enforced, and since 1.14.1 a trust-store policy **fails closed**: libssl could only
+  add the policy's CA to the system roots, so trust was never restricted there.
 
 When a policy's enforcement is unavailable on the active backend,
 `sandhi_conn_open_with_policy()` returns `0`. Check the classification:
@@ -158,7 +173,8 @@ compares should always be constant-time on principle.
 ## Encoding helpers
 
 - `sandhi_fp_normalize(hex)` — strip delimiters, lowercase, reject non-hex bytes.
-- `sandhi_fp_byte_length(hex)` — 32 for SHA-256, 20 for SHA-1 (legacy; discouraged), 0 on malformed.
+- `sandhi_fp_byte_length(hex)` — 32 for SHA-256, 20 for SHA-1, 0 on malformed. Only a
+  SHA-256 pin can match: sandhi compares against the SPKI's SHA-256 digest.
 - `sandhi_fp_encode_bytes(bytes, nbytes)` — raw digest → lowercase hex.
 - `sandhi_fp_eq(a, b)` — constant-time equality.
 

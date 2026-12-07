@@ -1,0 +1,295 @@
+# Fuzz: the HTTP/2 response reader (src/http/h2/response.cyr) over
+# attacker-controlled frame sequences — the frame header decode, the
+# HEADERS / CONTINUATION header-block state machine and its HPACK decode,
+# DATA with padding and the body cap, informational blocks and trailers, and
+# the connection frames (SETTINGS, PING, GOAWAY, WINDOW_UPDATE, RST_STREAM,
+# PRIORITY, unknown types) — and the frame payload decoders (settings pair,
+# window update, RST_STREAM, GOAWAY). Each case mutates one of a seed corpus
+# of well-formed responses and feeds its frames, one at a time, to the
+# reader's frame step (`_h2_rx_frame_a`) with a fresh conn and arena; the
+# conn writes its ACKs and window updates to a sink. A graceful error passes;
+# a fault, an over-read (exit 134) or a broken invariant (a body past its cap,
+# a response that succeeds without a final status) fails, and
+# fuzz/fz_driver.cyr names the case and its seed. 1.14.1 (S7-15)
+# Stdlib auto-included via cyrius.cyml; sandhi modules below (single-pass order).
+
+include "src/version_str.cyr"
+include "src/error.cyr"
+include "src/obs/trace.cyr"
+include "src/obs/prof.cyr"
+include "src/http/headers.cyr"
+include "src/http/url.cyr"
+include "src/tls_policy/session_cache.cyr"
+include "src/http/conn.cyr"
+include "src/tls_policy/policy.cyr"
+include "src/tls_policy/fingerprint.cyr"
+include "src/tls_policy/apply.cyr"
+include "src/http/response.cyr"
+include "src/net/resolve.cyr"
+include "src/http/client.cyr"
+include "src/http/pool.cyr"
+include "src/http/h2/huffman.cyr"
+include "src/http/h2/hpack.cyr"
+include "src/http/h2/frame.cyr"
+include "src/http/h2/conn.cyr"
+include "src/http/h2/request.cyr"
+include "src/http/h2/response.cyr"
+include "fuzz/fz_driver.cyr"
+
+const _HF_CAP = 4096;
+var _hf_buf = 0;     # the case's frames
+var _hf_seeds = 0;   # the seed sequences, as {ptr, len} pairs
+var _hf_nseeds = 0;
+var _hf_sink = 0;    # a conn the reader's frames are written to (/dev/null), or 0
+
+# Append one frame to `b` at `o`: the new end.
+fn _hf_frame(b, o, type, flags, sid, pl, n) {
+    sandhi_h2_hdr_encode(b, o, n, type, flags, sid);
+    if (n > 0) { memcpy(b + o + 9, pl, n); }
+    return o + 9 + n;
+}
+
+# A literal field without indexing and a new name, raw, at `b + o`.
+fn _hf_lit(b, o, name, value) {
+    var nl = strlen(name);
+    var vl = strlen(value);
+    store8(b + o, 0x00);
+    store8(b + o + 1, nl);
+    memcpy(b + o + 2, name, nl);
+    store8(b + o + 2 + nl, vl);
+    memcpy(b + o + 3 + nl, value, vl);
+    return o + 3 + nl + vl;
+}
+
+# The same with incremental indexing.
+fn _hf_lit_inc(b, o, name, value) {
+    var e = _hf_lit(b, o, name, value);
+    store8(b + o, 0x40);
+    return e;
+}
+
+fn _hf_keep(b, n) {
+    store64(_hf_seeds + _hf_nseeds * 16, b);
+    store64(_hf_seeds + _hf_nseeds * 16 + 8, n);
+    _hf_nseeds = _hf_nseeds + 1;
+    return 0;
+}
+
+# The seed corpus: well-formed responses on stream 1, one shape each.
+fn _hf_seed_all() {
+    var EH = SANDHI_H2_FLAG_END_HEADERS;
+    var ES = SANDHI_H2_FLAG_END_STREAM;
+    var blk = alloc(256);
+    var b = alloc(512);
+    var o = 0;
+    # A bare 200.
+    store8(blk, 0x88);
+    o = _hf_frame(b, 0, SANDHI_H2_FRAME_HEADERS, EH | ES, 1, blk, 1);
+    _hf_keep(b, o);
+    # Headers with a content-length, and the body.
+    b = alloc(512);
+    var n = _hf_lit(blk, 1, "content-length", "3");
+    o = _hf_frame(b, 0, SANDHI_H2_FRAME_HEADERS, EH, 1, blk, n);
+    o = _hf_frame(b, o, SANDHI_H2_FRAME_DATA, ES, 1, "abc", 3);
+    _hf_keep(b, o);
+    # A block split over CONTINUATION, END_STREAM on the HEADERS.
+    b = alloc(512);
+    n = _hf_lit_inc(blk, 1, "x-a", "1");
+    o = _hf_frame(b, 0, SANDHI_H2_FRAME_HEADERS, ES, 1, blk, n);
+    n = _hf_lit_inc(blk, 0, "x-b", "2");
+    o = _hf_frame(b, o, SANDHI_H2_FRAME_CONTINUATION, EH, 1, blk, n);
+    _hf_keep(b, o);
+    # A 103, the 200, DATA and trailers.
+    b = alloc(512);
+    store8(blk, 0x08);
+    store8(blk + 1, 3);
+    memcpy(blk + 2, "103", 3);
+    n = _hf_lit(blk, 5, "link", "</x.css>");
+    o = _hf_frame(b, 0, SANDHI_H2_FRAME_HEADERS, EH, 1, blk, n);
+    store8(blk, 0x88);
+    o = _hf_frame(b, o, SANDHI_H2_FRAME_HEADERS, EH, 1, blk, 1);
+    o = _hf_frame(b, o, SANDHI_H2_FRAME_DATA, 0, 1, "body", 4);
+    n = _hf_lit(blk, 0, "x-t", "v");
+    o = _hf_frame(b, o, SANDHI_H2_FRAME_HEADERS, EH | ES, 1, blk, n);
+    _hf_keep(b, o);
+    # Connection frames, then the answer.
+    b = alloc(512);
+    var sp = alloc(16);
+    sandhi_h2_settings_pair_encode(sp, 0, SANDHI_H2_SETTINGS_HEADER_TABLE_SIZE, 0);
+    sandhi_h2_settings_pair_encode(sp, 6, SANDHI_H2_SETTINGS_INITIAL_WINDOW_SIZE, 1048576);
+    o = _hf_frame(b, 0, SANDHI_H2_FRAME_SETTINGS, 0, 0, sp, 12);
+    o = _hf_frame(b, o, SANDHI_H2_FRAME_SETTINGS, SANDHI_H2_FLAG_ACK, 0, 0, 0);
+    o = _hf_frame(b, o, SANDHI_H2_FRAME_PING, 0, 0, "12345678", 8);
+    var wu = alloc(8);
+    sandhi_h2_window_update_encode(wu, 0, 1000);
+    o = _hf_frame(b, o, SANDHI_H2_FRAME_WINDOW_UPDATE, 0, 0, wu, 4);
+    var pr = alloc(8);
+    memset(pr, 0, 8);
+    store8(pr + 4, 16);
+    o = _hf_frame(b, o, SANDHI_H2_FRAME_PRIORITY, 0, 1, pr, 5);
+    o = _hf_frame(b, o, 0xFA, 0, 0, "zz", 2);
+    store8(blk, 0x88);
+    o = _hf_frame(b, o, SANDHI_H2_FRAME_HEADERS, EH | ES, 1, blk, 1);
+    _hf_keep(b, o);
+    # Padded and prioritised HEADERS, padded DATA.
+    b = alloc(512);
+    var ph = alloc(16);
+    memset(ph, 0, 16);
+    store8(ph, 2);
+    store8(ph + 5, 16);
+    store8(ph + 6, 0x88);
+    o = _hf_frame(b, 0, SANDHI_H2_FRAME_HEADERS, EH | SANDHI_H2_FLAG_PADDED | SANDHI_H2_FLAG_PRIORITY, 1, ph, 9);
+    var pd = alloc(8);
+    store8(pd, 1);
+    memcpy(pd + 1, "ok", 2);
+    store8(pd + 3, 0);
+    o = _hf_frame(b, o, SANDHI_H2_FRAME_DATA, ES | SANDHI_H2_FLAG_PADDED, 1, pd, 4);
+    _hf_keep(b, o);
+    # A refused stream; a GOAWAY that covers it, then the answer.
+    b = alloc(512);
+    var rc = alloc(8);
+    sandhi_h2_rst_stream_encode(rc, 0, SANDHI_H2_ERR_REFUSED_STREAM);
+    o = _hf_frame(b, 0, SANDHI_H2_FRAME_RST_STREAM, 0, 1, rc, 4);
+    _hf_keep(b, o);
+    b = alloc(512);
+    var g = alloc(16);
+    sandhi_h2_goaway_encode(g, 0, 1, 0, "bye", 3);
+    o = _hf_frame(b, 0, SANDHI_H2_FRAME_GOAWAY, 0, 0, g, 11);
+    store8(blk, 0x88);
+    o = _hf_frame(b, o, SANDHI_H2_FRAME_HEADERS, EH | ES, 1, blk, 1);
+    _hf_keep(b, o);
+    # A size update, an indexed reference to an entry the block adds.
+    b = alloc(512);
+    store8(blk, 0x3f);
+    store8(blk + 1, 0xe1);
+    store8(blk + 2, 0x1f);
+    store8(blk + 3, 0x88);
+    n = _hf_lit_inc(blk, 4, "x-i", "one");
+    store8(blk + n, 0xbe);
+    o = _hf_frame(b, 0, SANDHI_H2_FRAME_HEADERS, EH | ES, 1, blk, n + 1);
+    _hf_keep(b, o);
+    return 0;
+}
+
+# Run the frame payload decoders over `pl` (`n` octets).
+fn _hf_payload_decoders(pl, n) {
+    var cells[16];
+    var off = 0;
+    while (off < n) {
+        var r = sandhi_h2_settings_pair_decode(pl, n, off, &cells, &cells + 8);
+        if (r < 0) { break; }
+        fz_mix(load64(&cells));
+        fz_mix(load64(&cells + 8));
+        off = r;
+    }
+    fz_mix(sandhi_h2_window_update_decode(pl, n, 0));
+    fz_mix(sandhi_h2_rst_stream_decode(pl, n, 0));
+    if (sandhi_h2_goaway_decode(pl, n, 0, &cells, &cells + 8) == 0) {
+        fz_mix(load64(&cells));
+        fz_mix(load64(&cells + 8));
+    }
+    return 0;
+}
+
+fn _hf_case(k) {
+    var a = fz_arena();
+    var si = fz_below(_hf_nseeds);
+    var sn = load64(_hf_seeds + si * 16 + 8);
+    memcpy(_hf_buf, load64(_hf_seeds + si * 16), sn);
+    var len = sn;
+    if (fz_one_in(8) == 0) { len = fz_mutate(_hf_buf, len, _HF_CAP); }
+    var b = fz_exact(a, _hf_buf, len);
+    if (b == 0) { return 0; }
+    var h2c = sandhi_h2_conn_new_a(a, _hf_sink);
+    if (h2c == 0) { return 0; }
+    var max_body = 1 + fz_below(64);
+    if (fz_one_in(2) == 1) { max_body = 65536; }
+    var rs[184];
+    if (_h2_rx_init_a(a, &rs, 1, max_body, fz_below(3)) != 0) { return 0; }
+    var hdr[32];
+    var off = 0;
+    var step = 0;
+    while (off + 9 <= len && step == 0) {
+        _h2_hdr_decode_into(&hdr, b + off);
+        var plen = sandhi_h2_hdr_length(&hdr);
+        if (plen > 16384 || off + 9 + plen > len) { break; }
+        var pl = 0;
+        if (plen > 0) { pl = fz_exact(a, b + off + 9, plen); }
+        if (plen > 0 && pl == 0) { break; }
+        if (plen > 0) { _hf_payload_decoders(pl, plen); }
+        step = _h2_rx_frame_a(a, h2c, &rs, &hdr, pl);
+        if (load64(&rs + _H2RX_BODY_LEN) > max_body) { syscall(60, 21); }
+        off = off + 9 + plen;
+    }
+    var r = _h2_rx_finish_a(a, &rs);
+    var ek = sandhi_http_err_kind(r);
+    var st = sandhi_http_status(r);
+    fz_mix(ek);
+    fz_mix(st);
+    fz_mix(load64(&rs + _H2RX_INFO));
+    if (ek == SANDHI_OK) {
+        # Success needs a final status and an ended stream, and a body
+        # within its cap and NUL-terminated.
+        if (st < 200 || st > 999) { syscall(60, 22); }
+        if (load64(&rs + _H2RX_PHASE) != _H2RX_PH_DONE) { syscall(60, 23); }
+        var bl = sandhi_http_body_len(r);
+        if (bl > max_body) { syscall(60, 24); }
+        if (load8(sandhi_http_body(r) + bl) != 0) { syscall(60, 25); }
+        fz_mix_bytes(sandhi_http_body(r), bl);
+        var h = sandhi_http_headers(r);
+        var i = 0;
+        while (i < sandhi_headers_count(h)) {
+            fz_mix_cstr(sandhi_headers_name_at(h, i));
+            fz_mix_cstr(sandhi_headers_value_at(h, i));
+            i = i + 1;
+        }
+    }
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    _hf_buf = alloc(_HF_CAP + 64);
+    _hf_seeds = alloc(64 * 16);
+    _hf_seed_all();
+    # The reader's ACKs and window updates go to /dev/null when there is one;
+    # without it they fail, which ends the case early.
+    var fd = file_open("/dev/null", 1, 0);
+    if (fd >= 0) {
+        _hf_sink = alloc(SANDHI_CONN_STRUCT_SIZE);
+        memset(_hf_sink, 0, SANDHI_CONN_STRUCT_SIZE);
+        store64(_hf_sink + SANDHI_CONN_OFF_KIND, SANDHI_CONN_PLAIN);
+        store64(_hf_sink + SANDHI_CONN_OFF_FD, fd);
+    }
+    # --- baseline: every seed reads as a well-formed response (the refused
+    #     stream as REMOTE) ---
+    var si = 0;
+    while (si < _hf_nseeds) {
+        var a = fz_arena();
+        var h2c = sandhi_h2_conn_new_a(a, _hf_sink);
+        var rs[184];
+        _h2_rx_init_a(a, &rs, 1, 65536, 0);
+        var sb = load64(_hf_seeds + si * 16);
+        var sn = load64(_hf_seeds + si * 16 + 8);
+        var off = 0;
+        var hdr[32];
+        while (off + 9 <= sn) {
+            _h2_hdr_decode_into(&hdr, sb + off);
+            var plen = sandhi_h2_hdr_length(&hdr);
+            var pl = 0;
+            if (plen > 0) { pl = sb + off + 9; }
+            _h2_rx_frame_a(a, h2c, &rs, &hdr, pl);
+            off = off + 9 + plen;
+        }
+        var r = _h2_rx_finish_a(a, &rs);
+        var want = SANDHI_OK;
+        if (si == 6) { want = SANDHI_ERR_REMOTE; }
+        if (_hf_sink != 0 && sandhi_http_err_kind(r) != want) { syscall(60, 10 + si); }
+        si = si + 1;
+    }
+    # --- the seeded mutation corpus ---
+    return fz_run("h2 frame fuzz", 20000, &_hf_case);
+}
+
+var _ec = main();
+syscall(60, _ec);

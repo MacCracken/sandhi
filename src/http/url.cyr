@@ -71,81 +71,115 @@ fn _sandhi_url_sceq(a, b, n): bool {
     return true;
 }
 
-# Parse a URL into the given Allocator. Returns the struct on success,
-# 0 on malformed input or OOM. Every alloc on the parsed-URL hot path
-# (host / path / query / struct) lands in `a`; reset_via(a) reclaims
-# all of it in one shot — the per-request-arena pattern.
-fn sandhi_url_parse_a(a, url): i64 {
-    if (url == 0) { return 0; }
-    if (_sandhi_url_safe(url) == 0) { return 0; }
+# 1 when `c` may appear in a bare (unbracketed) host: not a byte that
+# ends or splits an authority elsewhere ('@', backslash, '[', ']') and not a
+# control byte. The scan stops at ':', '/', '?', '#' and NUL first.
+fn _sandhi_url_host_byte_ok(c): bool {
+    if (c < 33 || c == 127) { return false; }
+    if (c == 64 || c == 92 || c == 91 || c == 93) { return false; }
+    return true;
+}
 
-    # Scheme detection. Default port follows the scheme.
+# 1 when `c` may appear between the brackets of an IPv6 literal (hex
+# digits, ':' and the dots of an embedded IPv4 tail).
+fn _sandhi_url_v6_byte_ok(c): bool {
+    if (c >= 48 && c <= 58) { return true; }
+    if (c >= 65 && c <= 70) { return true; }
+    if (c >= 97 && c <= 102) { return true; }
+    if (c == 46) { return true; }
+    return false;
+}
+
+# 1 when `host` (a parsed URL's host) is an IPv6 literal: it holds a ':',
+# which only a bracketed host can. 1.14.1
+fn _sandhi_url_host_is_v6(host): bool {
+    if (host == 0) { return false; }
+    var i = 0;
+    while (load8(host + i) != 0) {
+        if (load8(host + i) == 58) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+# Spans of a scanned URL, in the 64-byte cell `_sandhi_url_scan` fills.
+enum SandhiUrlSpan {
+    _SANDHI_URL_SP_SCHEME = 0;
+    _SANDHI_URL_SP_HOST_S = 8;
+    _SANDHI_URL_SP_HOST_E = 16;
+    _SANDHI_URL_SP_PORT   = 24;
+    _SANDHI_URL_SP_PATH_S = 32;
+    _SANDHI_URL_SP_PATH_E = 40;
+    _SANDHI_URL_SP_Q_S    = 48;
+    _SANDHI_URL_SP_Q_E    = 56;
+}
+
+# Scan `url` without allocating: 1 when it is one `sandhi_url_parse_a`
+# accepts, with its scheme, host span [HOST_S, HOST_E), port, path span
+# (PATH_S -1 for the default "/") and query span (Q_S -1 for none) stored
+# in the 64-byte cell `sp`; 0 otherwise. The parser builds from it, and the
+# redirect checks compare with it. 1.14.1
+#
+# The authority ends at '/', '?', '#' or the end (RFC 3986 §3.2). A bare
+# host holding '@', a backslash, '[', ']' or a control byte is refused, so is a
+# bracketed host that is not hex digits, ':' and '.' with at least one ':',
+# and so is anything after the host or port but '/', '?', '#' or the end.
+# A '#fragment' is dropped. Through 1.14.0 the host ran to ':', '/' or '?'
+# only and any byte after the port was taken for the end of the URL:
+# `http://internal.corp:80@public.example/` connected to internal.corp:80
+# where an RFC 3986 parser reads host public.example,
+# `http://host:8080abc/real` requested `/`, and `/p#frag` went into the
+# request line.
+fn _sandhi_url_scan(url, sp): bool {
+    if (url == 0) { return false; }
+    if (_sandhi_url_safe(url) == 0) { return false; }
     var scheme = 0;
-    var default_port = 80;
     var p = 0;
     if (_sandhi_url_sceq(url, "https://", 8) == 1) {
         scheme = SANDHI_URL_HTTPS;
-        default_port = 443;
         p = 8;
     } elif (_sandhi_url_sceq(url, "http://", 7) == 1) {
         scheme = SANDHI_URL_HTTP;
-        default_port = 80;
         p = 7;
     } else {
-        return 0;  # unsupported scheme
+        return false;
     }
-
-    # Host — two flavors:
-    #   1) Bracketed IPv6: `[2001:db8::1]` or `[::1]` per RFC 3986 §3.2.2.
-    #      Brackets contain the literal; ':' inside brackets is part of
-    #      the address, not the port separator. Brackets are stripped
-    #      from the stored host (callers see "::1", not "[::1]").
-    #   2) Bare hostname / IPv4: runs until ':' / '/' / '?' / end.
-    if (load8(url + p) == 91) {  # '['
-        var v6_start = p + 1;
-        var v6_end = v6_start;
-        var v6_scan = 1;
-        while (v6_scan == 1) {
-            var bc = load8(url + v6_end);
-            if (bc == 0)  { return 0; }     # unterminated bracket
-            if (bc == 93) { v6_scan = 0; }  # ']'
-            else          { v6_end = v6_end + 1; }
+    var hs = p;
+    var he = p;
+    if (load8(url + p) == 91) {
+        hs = p + 1;
+        he = hs;
+        var colons = 0;
+        while (load8(url + he) != 93) {
+            var bc = load8(url + he);
+            if (_sandhi_url_v6_byte_ok(bc) == 0) { return false; }
+            if (bc == 58) { colons = colons + 1; }
+            he = he + 1;
         }
-        if (v6_end == v6_start) { return 0; }  # empty []
-        # finish_at() takes content-range + post-host-tail-cursor
-        # separately so the v6 path can skip the trailing ']'.
-        return _sandhi_url_finish_at_a(a, url, scheme, default_port, v6_start, v6_end, v6_end + 1);
+        if (colons == 0) { return false; }
+        p = he + 1;
+    } else {
+        loop {
+            var c = load8(url + p);
+            if (c == 0 || c == 58 || c == 47 || c == 63 || c == 35) { break; }
+            if (_sandhi_url_host_byte_ok(c) == 0) { return false; }
+            p = p + 1;
+        }
+        he = p;
     }
-
-    var host_start = p;
-    loop {
-        var c = load8(url + p);
-        if (c == 0)  { break; }
-        elif (c == 58) { break; }
-        elif (c == 47) { break; }
-        elif (c == 63) { break; }
-        else { p = p + 1; }
-    }
-    return _sandhi_url_finish_at_a(a, url, scheme, default_port, host_start, p, p);
+    if (he == hs) { return false; }
+    store64(sp + _SANDHI_URL_SP_SCHEME, scheme);
+    store64(sp + _SANDHI_URL_SP_HOST_S, hs);
+    store64(sp + _SANDHI_URL_SP_HOST_E, he);
+    var dport = 80;
+    if (scheme == SANDHI_URL_HTTPS) { dport = 443; }
+    return _sandhi_url_scan_tail(url, p, dport, sp);
 }
 
-# Back-compat: parse using the process-wide default Allocator.
-fn sandhi_url_parse(url): i64 {
-    return sandhi_url_parse_a(default_alloc(), url);
-}
-
-# Continue parsing after the host boundary, allocating into `a`.
-# host_start..host_end_excl bounds the host content; tail_start is
-# where post-host parsing (port / path / query) picks up. Bare hosts
-# pass host_end_excl == tail_start; bracketed-v6 passes
-# tail_start == host_end_excl + 1 to skip the closing ']'. Returns
-# 0 on bad input OR on allocator failure (OOM).
-fn _sandhi_url_finish_at_a(a, url, scheme, default_port, host_start, host_end_excl, tail_start): i64 {
-    var host_len = host_end_excl - host_start;
-    if (host_len == 0) { return 0; }
-
+# The part of `_sandhi_url_scan` after the host: the port, path and query
+# from `p` (the byte after the host), into `sp`. 1.14.1
+fn _sandhi_url_scan_tail(url, p, default_port, sp): bool {
     var port = default_port;
-    var p = tail_start;
     if (load8(url + p) == 58) {
         p = p + 1;
         port = 0;
@@ -159,75 +193,113 @@ fn _sandhi_url_finish_at_a(a, url, scheme, default_port, host_start, host_end_ex
         # port that any other parser might handle differently.
         var port_digits = 0;
         while (load8(url + p) >= 48 && load8(url + p) <= 57) {
-            if (port_digits >= 5) { return 0; }
+            if (port_digits >= 5) { return false; }
             port = port * 10 + (load8(url + p) - 48);
             got = 1;
             port_digits = port_digits + 1;
             p = p + 1;
-            if (port > 65535) { return 0; }
+            if (port > 65535) { return false; }
         }
-        if (got == 0) { return 0; }
-        if (port == 0) { return 0; }
+        if (got == 0) { return false; }
+        if (port == 0) { return false; }
     }
+    var c = load8(url + p);
+    if (c != 0 && c != 47 && c != 63 && c != 35) { return false; }
+    store64(sp + _SANDHI_URL_SP_PORT, port);
+    store64(sp + _SANDHI_URL_SP_PATH_S, 0 - 1);
+    store64(sp + _SANDHI_URL_SP_PATH_E, 0 - 1);
+    store64(sp + _SANDHI_URL_SP_Q_S, 0 - 1);
+    store64(sp + _SANDHI_URL_SP_Q_E, 0 - 1);
+    if (c == 47) {
+        var ps = p;
+        while (load8(url + p) != 0 && load8(url + p) != 63 && load8(url + p) != 35) { p = p + 1; }
+        store64(sp + _SANDHI_URL_SP_PATH_S, ps);
+        store64(sp + _SANDHI_URL_SP_PATH_E, p);
+    }
+    if (load8(url + p) == 63) {
+        p = p + 1;
+        var qs = p;
+        while (load8(url + p) != 0 && load8(url + p) != 35) { p = p + 1; }
+        store64(sp + _SANDHI_URL_SP_Q_S, qs);
+        store64(sp + _SANDHI_URL_SP_Q_E, p);
+    }
+    return true;
+}
 
-    # Path + query. If delimiter is '/' → path runs to '?' or NUL. If '?' →
-    # path defaults to "/" and query follows. If NUL → path "/" and no query.
+# A copy of url[s, e) in `a`, NUL-terminated; 0 on OOM.
+fn _sandhi_url_span_dup_a(a, url, s, e): i64 {
+    var n = e - s;
+    var out = alloc_via(a, n + 1);
+    if (out == 0) { return 0; }
+    if (n > 0) { memcpy(out, url + s, n); }
+    store8(out + n, 0);
+    return out;
+}
+
+# Build the URL struct for the spans `sp` of `url` in `a`; 0 on OOM. The
+# path, the query, the host and the struct are allocated in that order.
+fn _sandhi_url_build_a(a, url, sp): i64 {
     var path = "/";
     var query = 0;
-
-    if (load8(url + p) == 47) {
-        var path_start = p;
-        var qmark = 0 - 1;
-        loop {
-            var c = load8(url + p);
-            if (c == 0)  { break; }
-            elif (c == 63) { qmark = p; break; }
-            else { p = p + 1; }
-        }
-        var path_end = p;
-        if (qmark >= 0) { path_end = qmark; }
-        var plen = path_end - path_start;
-        var path_out = alloc_via(a, plen + 1);
-        if (path_out == 0) { return 0; }
-        memcpy(path_out, url + path_start, plen);
-        store8(path_out + plen, 0);
-        path = path_out;
-
-        if (qmark >= 0) {
-            var q_start = qmark + 1;
-            var q_end = q_start;
-            while (load8(url + q_end) != 0) { q_end = q_end + 1; }
-            var qlen = q_end - q_start;
-            var query_out = alloc_via(a, qlen + 1);
-            if (query_out == 0) { return 0; }
-            memcpy(query_out, url + q_start, qlen);
-            store8(query_out + qlen, 0);
-            query = query_out;
-        }
-    } elif (load8(url + p) == 63) {
-        var qs = p + 1;
-        var qe = qs;
-        while (load8(url + qe) != 0) { qe = qe + 1; }
-        var qlen2 = qe - qs;
-        var query_out2 = alloc_via(a, qlen2 + 1);
-        if (query_out2 == 0) { return 0; }
-        memcpy(query_out2, url + qs, qlen2);
-        store8(query_out2 + qlen2, 0);
-        query = query_out2;
+    if (load64(sp + _SANDHI_URL_SP_PATH_S) >= 0) {
+        path = _sandhi_url_span_dup_a(a, url, load64(sp + _SANDHI_URL_SP_PATH_S),
+          load64(sp + _SANDHI_URL_SP_PATH_E));
+        if (path == 0) { return 0; }
     }
-
-    var host = alloc_via(a, host_len + 1);
+    if (load64(sp + _SANDHI_URL_SP_Q_S) >= 0) {
+        query = _sandhi_url_span_dup_a(a, url, load64(sp + _SANDHI_URL_SP_Q_S),
+          load64(sp + _SANDHI_URL_SP_Q_E));
+        if (query == 0) { return 0; }
+    }
+    var host = _sandhi_url_span_dup_a(a, url, load64(sp + _SANDHI_URL_SP_HOST_S),
+      load64(sp + _SANDHI_URL_SP_HOST_E));
     if (host == 0) { return 0; }
-    memcpy(host, url + host_start, host_len);
-    store8(host + host_len, 0);
-
     var result = alloc_via(a, SANDHI_URL_STRUCT_SIZE);
     if (result == 0) { return 0; }
-    store64(result + SANDHI_URL_OFF_SCHEME, scheme);
+    store64(result + SANDHI_URL_OFF_SCHEME, load64(sp + _SANDHI_URL_SP_SCHEME));
     store64(result + SANDHI_URL_OFF_HOST, host);
-    store64(result + SANDHI_URL_OFF_PORT, port);
+    store64(result + SANDHI_URL_OFF_PORT, load64(sp + _SANDHI_URL_SP_PORT));
     store64(result + SANDHI_URL_OFF_PATH, path);
     store64(result + SANDHI_URL_OFF_QUERY, query);
     return result;
 }
 
+# Parse a URL into the given Allocator. Returns the struct on success,
+# 0 on malformed input or OOM. Every alloc on the parsed-URL hot path
+# (host / path / query / struct) lands in `a`; reset_via(a) reclaims
+# all of it in one shot — the per-request-arena pattern.
+#
+# Host — two flavors:
+#   1) Bracketed IPv6: `[2001:db8::1]` or `[::1]` per RFC 3986 §3.2.2.
+#      Brackets contain the literal; ':' inside brackets is part of
+#      the address, not the port separator. Brackets are stripped
+#      from the stored host (callers see "::1", not "[::1]").
+#   2) Bare hostname / IPv4: runs until ':' / '/' / '?' / '#' / end.
+# What is accepted is `_sandhi_url_scan`'s (1.14.1).
+fn sandhi_url_parse_a(a, url): i64 {
+    var sp[64];
+    if (_sandhi_url_scan(url, &sp) == 0) { return 0; }
+    return _sandhi_url_build_a(a, url, &sp);
+}
+
+# Back-compat: parse using the process-wide default Allocator.
+fn sandhi_url_parse(url): i64 {
+    return sandhi_url_parse_a(default_alloc(), url);
+}
+
+# Continue parsing after the host boundary, allocating into `a`.
+# host_start..host_end_excl bounds the host content; tail_start is
+# where post-host parsing (port / path / query) picks up. Bare hosts
+# pass host_end_excl == tail_start; bracketed-v6 passes
+# tail_start == host_end_excl + 1 to skip the closing ']'. Returns
+# 0 on bad input OR on allocator failure (OOM). Since 1.14.1 the tail
+# is `_sandhi_url_scan_tail`'s and the build `_sandhi_url_build_a`'s.
+fn _sandhi_url_finish_at_a(a, url, scheme, default_port, host_start, host_end_excl, tail_start): i64 {
+    if (host_end_excl - host_start <= 0) { return 0; }
+    var sp[64];
+    store64(&sp + _SANDHI_URL_SP_SCHEME, scheme);
+    store64(&sp + _SANDHI_URL_SP_HOST_S, host_start);
+    store64(&sp + _SANDHI_URL_SP_HOST_E, host_end_excl);
+    if (_sandhi_url_scan_tail(url, tail_start, default_port, &sp) == 0) { return 0; }
+    return _sandhi_url_build_a(a, url, &sp);
+}

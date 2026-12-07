@@ -8,16 +8,26 @@
 # Reference: https://html.spec.whatwg.org/multipage/server-sent-events.html
 #
 # Event struct (40 bytes):
-#   +0   event_name   (cstr — "message" default, or last `event:` value)
-#   +8   data         (cstr — lines concatenated with \n, no trailing \n)
-#   +16  id           (cstr — last `id:` value, or 0 if unset)
-#   +24  retry_ms     (int — last `retry:` value as int, or -1 if unset)
+#   +0   event_name   (cstr — the last `event:` value, "message" when none or empty)
+#   +8   data         (cstr — lines concatenated with \n, no trailing \n;
+#                      a NUL in the data ends the string there)
+#   +16  id           (cstr — the stream's last event ID, or 0 if never set;
+#                      it persists across events, as the spec's buffer does)
+#   +24  retry_ms     (int — the last valid `retry:` value, or -1 if unset)
 #   +32  reserved     (future use — origin, tag flags, etc.)
 #
-# Parser shape:
-#   sandhi_sse_parse_buffer(buf, blen, remaining_out) → vec of events.
+# A block is dispatched only when it carried a `data:` field: an `id:`,
+# `retry:`, `event:` or unknown-field block alone dispatches nothing (its
+# id and retry carry to the next event). A UTF-8 BOM at the start of the
+# input is dropped. `retry:` counts only when its value is all ASCII digits.
+#
+# Parser shapes:
+#   sandhi_sse_parse_a(a, buf, blen, remaining_out) → vec of events in `a`.
 #   remaining_out receives the byte offset of the first unconsumed byte
-#   so callers doing streaming reads can continue from there.
+#   so callers re-parsing a growing buffer can continue from there.
+#   _sandhi_sse_st_* — the incremental parser the stream drives (1.14.1):
+#   one state per stream, every complete line consumed once, each event
+#   lent to an emit fn.
 
 enum SandhiSseOff {
     SANDHI_SSE_OFF_EVENT  = 0;
@@ -59,10 +69,15 @@ fn sandhi_sse_event_new(event_name, data, id, retry_ms): i64 {
     return sandhi_sse_event_new_a(default_alloc(), event_name, data, id, retry_ms);
 }
 
-fn sandhi_sse_event_name(e): i64 { return load64(e + SANDHI_SSE_OFF_EVENT); }
-fn sandhi_sse_event_data(e): i64 { return load64(e + SANDHI_SSE_OFF_DATA); }
-fn sandhi_sse_event_id(e): i64 { return load64(e + SANDHI_SSE_OFF_ID); }
-fn sandhi_sse_event_retry(e): i64 { return load64(e + SANDHI_SSE_OFF_RETRY); }
+# 1.14.1 — null-safe, as the stream and download result accessors are
+# (1.9.12): a null event reads as no name, no data, no id, retry unset.
+fn sandhi_sse_event_name(e): i64 { if (e == 0) { return 0; } return load64(e + SANDHI_SSE_OFF_EVENT); }
+fn sandhi_sse_event_data(e): i64 { if (e == 0) { return 0; } return load64(e + SANDHI_SSE_OFF_DATA); }
+fn sandhi_sse_event_id(e): i64 { if (e == 0) { return 0; } return load64(e + SANDHI_SSE_OFF_ID); }
+fn sandhi_sse_event_retry(e): i64 {
+    if (e == 0) { return SANDHI_SSE_RETRY_UNSET; }
+    return load64(e + SANDHI_SSE_OFF_RETRY);
+}
 
 # ================================================================
 # Internal: line-at-a-time parsing helpers
@@ -152,6 +167,10 @@ fn _sandhi_sse_parse_field(buf, line_start, line_end, out_name_ptr, out_value_pt
 # Append a new data-line to an existing data cstr (or build fresh).
 # Caller passes current cstr (may be 0). Returns fresh cstr that's
 # `current + "\n" + addition`. No trailing newline.
+#
+# 1.14.1 — no parser calls this any more: joining one line at a time copies
+# everything before it again, O(L^2) bytes for an event of L lines (S6-05).
+# The incremental parser below accumulates data in one growing buffer.
 fn _sandhi_sse_data_append_a(a, current, addition): i64 {
     if (current == 0) { return _sandhi_sse_dup_a(a, addition); }
     var cur_len = strlen(current);
@@ -170,25 +189,15 @@ fn _sandhi_sse_data_append(current, addition): i64 {
 }
 
 # ================================================================
-# Buffer parse — extract complete events
+# The per-call field context (0.9.1), kept for its helpers' callers
 # ================================================================
 #
-# Returns vec of sandhi_sse_event pointers. Writes the byte offset of
-# the first un-consumed byte into *remaining_out. Events are emitted
-# only on complete dispatch — a blank line after one or more field
-# lines. Partial events (no terminating blank line) stay in the
-# remaining buffer for the next call.
+# 0.9.1 P1 — SSE parse state moved off module-scope into an explicit ctx
+# struct. 1.14.1: neither parser uses it any more (see the incremental
+# state below); these helpers keep their behaviour for any caller.
 
-# 0.9.1 P1 — SSE parse state moved off module-scope into an
-# explicit ctx struct allocated per `sandhi_sse_parse` call. The
-# previous module-scope vars (`_sandhi_sse_cur_event` etc.) made
-# the parser non-reentrant: a callback fired during stream
-# dispatch that itself parsed SSE (e.g., a chained MCP-over-SSE
-# call) would clobber the outer parse's in-progress event. With
-# per-call ctx, nested calls are independent.
-#
 # Ctx struct (40 bytes):
-#   +0   cur_event   (cstr; defaults to "message" per WHATWG)
+#   +0   cur_event   (cstr; "message" until an `event:` field)
 #   +8   cur_data    (cstr; null until first data field)
 #   +16  cur_id      (cstr; null between explicit id sets)
 #   +24  cur_retry   (int; SANDHI_SSE_RETRY_UNSET sentinel)
@@ -204,14 +213,12 @@ enum _SandhiSseCtxOff {
 
 const _SANDHI_SSE_CTX_STRUCT_SIZE = 40;
 
+# 1.14.1 — the default name is the literal, not a dup: the dup's result was
+# stored unchecked, so an OOM left the next event named 0 (S6-04).
 fn _sandhi_sse_ctx_new_a(a): i64 {
     var c = alloc_via(a, _SANDHI_SSE_CTX_STRUCT_SIZE);
     if (c == 0) { return 0; }
-    store64(c + _SANDHI_SSE_CTX_OFF_EVENT, _sandhi_sse_dup_a(a, "message"));
-    store64(c + _SANDHI_SSE_CTX_OFF_DATA, 0);
-    store64(c + _SANDHI_SSE_CTX_OFF_ID, 0);
-    store64(c + _SANDHI_SSE_CTX_OFF_RETRY, SANDHI_SSE_RETRY_UNSET);
-    store64(c + _SANDHI_SSE_CTX_OFF_HAS_FIELDS, 0);
+    _sandhi_sse_ctx_reset_a(a, c);
     return c;
 }
 
@@ -220,7 +227,8 @@ fn _sandhi_sse_ctx_new(): i64 {
 }
 
 fn _sandhi_sse_ctx_reset_a(a, c): i64 {
-    store64(c + _SANDHI_SSE_CTX_OFF_EVENT, _sandhi_sse_dup_a(a, "message"));
+    if (c == 0) { return 0; }
+    store64(c + _SANDHI_SSE_CTX_OFF_EVENT, "message");
     store64(c + _SANDHI_SSE_CTX_OFF_DATA, 0);
     store64(c + _SANDHI_SSE_CTX_OFF_ID, 0);
     store64(c + _SANDHI_SSE_CTX_OFF_RETRY, SANDHI_SSE_RETRY_UNSET);
@@ -258,6 +266,25 @@ fn _sandhi_sse_value_has_nul(buf, line_start, line_end): bool {
     return false;
 }
 
+# The value of a `retry:` field when it is 1 to 18 ASCII digits, else -1
+# (the spec ignores any other value; 18 digits cannot overflow).
+fn _sandhi_sse_retry_value(p, n): i64 {
+    if (n <= 0 || n > 18) { return 0 - 1; }
+    var v = 0;
+    var i = 0;
+    while (i < n) {
+        var c = load8(p + i);
+        if (c < 48 || c > 57) { return 0 - 1; }
+        v = v * 10 + (c - 48);
+        i = i + 1;
+    }
+    return v;
+}
+
+# Apply one field line to the ctx. 1.14.1 — the incremental parser's rules:
+# only a recognised field marks the event (an unknown one is dropped, as the
+# spec says), an empty `event:` leaves "message", and `retry:` counts only
+# when it is all digits (through 1.14.0 atoi made `retry: abc` 0).
 fn _sandhi_sse_apply_line_a(a, ctx, buf, line_start, line_end): i64 {
     var name_cell = alloc_via(a, 8);
     var value_cell = alloc_via(a, 8);
@@ -268,21 +295,26 @@ fn _sandhi_sse_apply_line_a(a, ctx, buf, line_start, line_end): i64 {
     if (rc != 0) { return 0; }  # comment or malformed — skip
     var name = load64(name_cell);
     var value = load64(value_cell);
-    store64(ctx + _SANDHI_SSE_CTX_OFF_HAS_FIELDS, 1);
     if (streq(name, "event") == 1) {
-        store64(ctx + _SANDHI_SSE_CTX_OFF_EVENT, value);
+        if (load8(value) != 0) { store64(ctx + _SANDHI_SSE_CTX_OFF_EVENT, value); }
+        store64(ctx + _SANDHI_SSE_CTX_OFF_HAS_FIELDS, 1);
     } elif (streq(name, "data") == 1) {
         var prev_data = load64(ctx + _SANDHI_SSE_CTX_OFF_DATA);
         store64(ctx + _SANDHI_SSE_CTX_OFF_DATA,
           _sandhi_sse_data_append_a(a, prev_data, value));
+        store64(ctx + _SANDHI_SSE_CTX_OFF_HAS_FIELDS, 1);
     } elif (streq(name, "id") == 1) {
         if (_sandhi_sse_value_has_nul(buf, line_start, line_end) == 0) {
             store64(ctx + _SANDHI_SSE_CTX_OFF_ID, value);
+            store64(ctx + _SANDHI_SSE_CTX_OFF_HAS_FIELDS, 1);
         }
     } elif (streq(name, "retry") == 1) {
-        store64(ctx + _SANDHI_SSE_CTX_OFF_RETRY, atoi(value));
+        var rv = _sandhi_sse_retry_value(value, strlen(value));
+        if (rv >= 0) {
+            store64(ctx + _SANDHI_SSE_CTX_OFF_RETRY, rv);
+            store64(ctx + _SANDHI_SSE_CTX_OFF_HAS_FIELDS, 1);
+        }
     }
-    # Unknown field names: silently ignore per WHATWG.
     return 0;
 }
 
@@ -290,13 +322,314 @@ fn _sandhi_sse_apply_line(ctx, buf, line_start, line_end): i64 {
     return _sandhi_sse_apply_line_a(default_alloc(), ctx, buf, line_start, line_end);
 }
 
-# Top-level parse into `a`. The fresh ctx struct, per-event dups,
-# event vec, and event structs all flow through `a`. Re-entrant
-# (a callback that itself calls sandhi_sse_parse_a runs against its
-# own ctx and can't clobber an outer parse).
-fn sandhi_sse_parse_a(a, buf, blen, remaining_out): i64 {
-    var ctx = _sandhi_sse_ctx_new_a(a);
+# ================================================================
+# Incremental parser (1.14.1)
+# ================================================================
+#
+# One state per stream (or per one-shot parse). It holds the open event's
+# fields, so every complete line is consumed once: through 1.14.0 each read
+# re-parsed the open event from its first byte with a fresh per-call ctx, and
+# each data line re-copied all the data before it, O(L^2) bytes per event
+# re-done on every read (S6-05: ~99 MiB for a 60 KB event). The state, its
+# three growing buffers (data, event type, last event ID; each NUL-terminated,
+# at most `max` bytes) and the event it lends are freelist blocks, given back
+# by `_sandhi_sse_st_free`: a parse keeps nothing in the caller's allocator
+# (S6-04: the stream kept every read's and event's parse in `a` for its life).
 
+# Incremental parser state offsets (layout at `_sandhi_sse_st_new`).
+enum _SandhiSseStOff {
+    _SANDHI_SSE_ST_DATA  = 0;
+    _SANDHI_SSE_ST_NAME  = 24;
+    _SANDHI_SSE_ST_ID    = 48;
+    _SANDHI_SSE_ST_RETRY = 72;
+    _SANDHI_SSE_ST_FLAGS = 80;
+    _SANDHI_SSE_ST_MAX   = 88;
+    _SANDHI_SSE_ST_SAFE  = 96;
+    _SANDHI_SSE_ST_SCAN  = 104;
+    _SANDHI_SSE_ST_EVENT = 112;
+}
+
+const _SANDHI_SSE_ST_SIZE = 152;
+
+# The block carried a data field.
+const _SANDHI_SSE_F_DATA = 1;
+# The input's first bytes were checked for a BOM.
+const _SANDHI_SSE_F_BOM = 2;
+# The last event ID was set.
+const _SANDHI_SSE_F_ID = 4;
+# The last line ended in a CR that was the last byte seen.
+const _SANDHI_SSE_F_SKIP_LF = 8;
+# A field opened the block since its last blank line.
+const _SANDHI_SSE_F_OPEN = 16;
+# Report `safe`, not every complete line, as consumed.
+const _SANDHI_SSE_F_ONESHOT = 32;
+
+# A fresh state whose buffers hold at most `max` bytes, or 0. Its
+# _SANDHI_SSE_ST_SIZE bytes: three (ptr, len, size) buffers for the data, the
+# event type and the last event ID; the retry value; the _SANDHI_SSE_F_*
+# flags; `max`; the offset just past the last line that left no open event
+# (`safe`, for the one-shot parse); how many bytes of the unconsumed partial
+# line the last feed scanned (`scan`); the 40-byte event lent to the emit fn.
+fn _sandhi_sse_st_new(max): i64 {
+    var st = fl_alloc(_SANDHI_SSE_ST_SIZE);
+    if (st == 0) { return 0; }
+    var i = 0;
+    while (i < _SANDHI_SSE_ST_SIZE) { store64(st + i, 0); i = i + 8; }
+    store64(st + _SANDHI_SSE_ST_RETRY, SANDHI_SSE_RETRY_UNSET);
+    store64(st + _SANDHI_SSE_ST_MAX, max);
+    return st;
+}
+
+fn _sandhi_sse_st_free(st): i64 {
+    if (st == 0) { return 0; }
+    var p = load64(st + _SANDHI_SSE_ST_DATA);
+    if (p != 0) { fl_free(p); }
+    p = load64(st + _SANDHI_SSE_ST_NAME);
+    if (p != 0) { fl_free(p); }
+    p = load64(st + _SANDHI_SSE_ST_ID);
+    if (p != 0) { fl_free(p); }
+    fl_free(st);
+    return 0;
+}
+
+# Room for `need` bytes and a NUL in the (ptr, len, size) buffer at `slot`,
+# growing by doubling (from 64) up to `max`. 0, -1 when `need` is over `max`,
+# -2 when no memory.
+fn _sandhi_sse_buf_reserve(slot, need, max): i64 {
+    var size = load64(slot + 16);
+    if (load64(slot) != 0 && need <= size) { return 0; }
+    if (need > max) { return 0 - 1; }
+    var ns = size * 2;
+    if (ns < 64) { ns = 64; }
+    while (ns < need) { ns = ns * 2; }
+    if (ns > max) { ns = max; }
+    var nb = fl_alloc(ns + 1);
+    if (nb == 0) { return 0 - 2; }
+    var old = load64(slot);
+    if (old != 0) {
+        var len = load64(slot + 8);
+        if (len > 0) { memcpy(nb, old, len); }
+        fl_free(old);
+    }
+    store64(slot, nb);
+    store64(slot + 16, ns);
+    return 0;
+}
+
+# Append `n` bytes to the buffer at `slot`, NUL after them. 0, -1, -2 as above.
+fn _sandhi_sse_buf_put(slot, src, n, max): i64 {
+    var len = load64(slot + 8);
+    var r = _sandhi_sse_buf_reserve(slot, len + n, max);
+    if (r != 0) { return r; }
+    var p = load64(slot);
+    if (n > 0) { memcpy(p + len, src, n); }
+    store8(p + len + n, 0);
+    store64(slot + 8, len + n);
+    return 0;
+}
+
+fn _sandhi_sse_st_flag(st, f): i64 {
+    store64(st + _SANDHI_SSE_ST_FLAGS, load64(st + _SANDHI_SSE_ST_FLAGS) | f);
+    return 0;
+}
+
+fn _sandhi_sse_st_unflag(st, f): i64 {
+    store64(st + _SANDHI_SSE_ST_FLAGS, load64(st + _SANDHI_SSE_ST_FLAGS) & (0 - 1 - f));
+    return 0;
+}
+
+# 1 when the `n` bytes at `p` are the field name `name` (`nlen` bytes).
+fn _sandhi_sse_is_field(p, n, name, nlen): bool {
+    if (n != nlen) { return false; }
+    if (memeq(p, name, nlen) == 1) { return true; }
+    return false;
+}
+
+# Apply the field line [ls, le) (terminator excluded, not empty, not a
+# comment) to the state. 0, or the buffer error.
+fn _sandhi_sse_st_field(st, buf, ls, le): i64 {
+    var colon = ls;
+    while (colon < le && load8(buf + colon) != 58) { colon = colon + 1; }
+    var vs = colon;
+    if (vs < le) {
+        vs = vs + 1;
+        if (vs < le && load8(buf + vs) == 32) { vs = vs + 1; }
+    }
+    var nlen = colon - ls;
+    var vlen = le - vs;
+    var max = load64(st + _SANDHI_SSE_ST_MAX);
+    var r = 0;
+    if (_sandhi_sse_is_field(buf + ls, nlen, "data", 4) == 1) {
+        # The spec's data buffer: each value, then a LF; the last LF is
+        # dropped at dispatch.
+        r = _sandhi_sse_buf_put(st + _SANDHI_SSE_ST_DATA, buf + vs, vlen, max);
+        if (r == 0) { r = _sandhi_sse_buf_put(st + _SANDHI_SSE_ST_DATA, "\n", 1, max); }
+        _sandhi_sse_st_flag(st, _SANDHI_SSE_F_DATA | _SANDHI_SSE_F_OPEN);
+    } elif (_sandhi_sse_is_field(buf + ls, nlen, "event", 5) == 1) {
+        store64(st + _SANDHI_SSE_ST_NAME + 8, 0);
+        r = _sandhi_sse_buf_put(st + _SANDHI_SSE_ST_NAME, buf + vs, vlen, max);
+        _sandhi_sse_st_flag(st, _SANDHI_SSE_F_OPEN);
+    } elif (_sandhi_sse_is_field(buf + ls, nlen, "id", 2) == 1) {
+        if (_sandhi_sse_value_has_nul(buf, ls, le) == 0) {
+            store64(st + _SANDHI_SSE_ST_ID + 8, 0);
+            r = _sandhi_sse_buf_put(st + _SANDHI_SSE_ST_ID, buf + vs, vlen, max);
+            _sandhi_sse_st_flag(st, _SANDHI_SSE_F_ID | _SANDHI_SSE_F_OPEN);
+        }
+    } elif (_sandhi_sse_is_field(buf + ls, nlen, "retry", 5) == 1) {
+        var rv = _sandhi_sse_retry_value(buf + vs, vlen);
+        if (rv >= 0) {
+            store64(st + _SANDHI_SSE_ST_RETRY, rv);
+            _sandhi_sse_st_flag(st, _SANDHI_SSE_F_OPEN);
+        }
+    }
+    return r;
+}
+
+# A blank line: dispatch the block's event through `emit(ectx, event)` when
+# it carried data, then start the next block (the last event ID and retry
+# carry on). emit's answer (1 go on, 0 stop, < 0 error), or 1 when nothing
+# was dispatched. The event and its strings belong to the state: valid until
+# the next line is parsed.
+fn _sandhi_sse_st_dispatch(st, emit, ectx): i64 {
+    var r = 1;
+    if ((load64(st + _SANDHI_SSE_ST_FLAGS) & _SANDHI_SSE_F_DATA) != 0) {
+        var dp = load64(st + _SANDHI_SSE_ST_DATA);
+        var dlen = load64(st + _SANDHI_SSE_ST_DATA + 8);
+        if (dlen > 0) { dlen = dlen - 1; }
+        store8(dp + dlen, 0);
+        var name = "message";
+        if (load64(st + _SANDHI_SSE_ST_NAME + 8) > 0) { name = load64(st + _SANDHI_SSE_ST_NAME); }
+        var id = 0;
+        if ((load64(st + _SANDHI_SSE_ST_FLAGS) & _SANDHI_SSE_F_ID) != 0) { id = load64(st + _SANDHI_SSE_ST_ID); }
+        var ev = st + _SANDHI_SSE_ST_EVENT;
+        store64(ev + SANDHI_SSE_OFF_EVENT, name);
+        store64(ev + SANDHI_SSE_OFF_DATA, dp);
+        store64(ev + SANDHI_SSE_OFF_ID, id);
+        store64(ev + SANDHI_SSE_OFF_RETRY, load64(st + _SANDHI_SSE_ST_RETRY));
+        store64(ev + SANDHI_SSE_OFF_RES, 0);
+        r = fncall2(emit, ectx, ev);
+    }
+    store64(st + _SANDHI_SSE_ST_DATA + 8, 0);
+    store64(st + _SANDHI_SSE_ST_NAME + 8, 0);
+    _sandhi_sse_st_unflag(st, _SANDHI_SSE_F_DATA | _SANDHI_SSE_F_OPEN);
+    return r;
+}
+
+# Skip a UTF-8 BOM at the very start of the input. The offset to start
+# parsing at, or -1 while every byte seen could still begin one.
+fn _sandhi_sse_st_bom(st, buf, len): i64 {
+    if ((load64(st + _SANDHI_SSE_ST_FLAGS) & _SANDHI_SSE_F_BOM) != 0) { return 0; }
+    var k = 0;
+    while (k < 3 && k < len) {
+        var want = 0xEF;
+        if (k == 1) { want = 0xBB; }
+        if (k == 2) { want = 0xBF; }
+        if (load8(buf + k) != want) { break; }
+        k = k + 1;
+    }
+    if (k < 3 && k == len) { return 0 - 1; }
+    _sandhi_sse_st_flag(st, _SANDHI_SSE_F_BOM);
+    if (k == 3) { return 3; }
+    return 0;
+}
+
+# Parse every complete line of the `len` bytes at `buf`, the bytes that
+# follow what the last feed consumed. Each event is lent to
+# `emit(ectx, event)`; a 0 from it stops the feed after that event. Returns
+# the bytes consumed (every complete line; with _SANDHI_SSE_F_ONESHOT, those
+# up to `safe`), or -1 when a field outgrows `max`, -2 when no memory, or
+# emit's negative answer. The search for a line end resumes where the last
+# feed's stopped, so a line arriving a byte at a time costs O(n), not O(n^2).
+fn _sandhi_sse_st_feed(st, buf, len, emit, ectx): i64 {
+    var pos = _sandhi_sse_st_bom(st, buf, len);
+    if (pos < 0) { return 0; }
+    if ((load64(st + _SANDHI_SSE_ST_FLAGS) & _SANDHI_SSE_F_SKIP_LF) != 0 && pos < len) {
+        # The CR that ended the last feed's last line, and this LF, are one CRLF.
+        if (load8(buf + pos) == 10) { pos = pos + 1; }
+        _sandhi_sse_st_unflag(st, _SANDHI_SSE_F_SKIP_LF);
+    }
+    store64(st + _SANDHI_SSE_ST_SAFE, pos);
+    var from = pos + load64(st + _SANDHI_SSE_ST_SCAN);
+    if (from > len) { from = len; }
+    store64(st + _SANDHI_SSE_ST_SCAN, 0);
+    while (pos < len) {
+        if (from < pos) { from = pos; }
+        var le = _sandhi_sse_next_line_end(buf, from, len);
+        if (le < 0) {
+            store64(st + _SANDHI_SSE_ST_SCAN, len - pos);
+            break;
+        }
+        var ce = le;
+        if (ce > pos && load8(buf + ce - 1) == 10) { ce = ce - 1; }
+        if (ce > pos && load8(buf + ce - 1) == 13) { ce = ce - 1; }
+        if (le == len && load8(buf + le - 1) == 13) { _sandhi_sse_st_flag(st, _SANDHI_SSE_F_SKIP_LF); }
+        if (ce == pos) {
+            var r = _sandhi_sse_st_dispatch(st, emit, ectx);
+            if (r < 0) { return r; }
+            pos = le;
+            store64(st + _SANDHI_SSE_ST_SAFE, pos);
+            if (r == 0) { break; }
+        } else {
+            if (load8(buf + pos) != 58) {
+                var e = _sandhi_sse_st_field(st, buf, pos, ce);
+                if (e != 0) { return e; }
+            }
+            pos = le;
+            if ((load64(st + _SANDHI_SSE_ST_FLAGS) & _SANDHI_SSE_F_OPEN) == 0) {
+                store64(st + _SANDHI_SSE_ST_SAFE, pos);
+            }
+        }
+    }
+    if ((load64(st + _SANDHI_SSE_ST_FLAGS) & _SANDHI_SSE_F_ONESHOT) != 0) {
+        return load64(st + _SANDHI_SSE_ST_SAFE);
+    }
+    return pos;
+}
+
+# The one-shot parse's emit fn: copy the lent event into `a` (the first word
+# at `ectx`) and push it onto the vec (the second). 1, or -2 when no memory.
+fn _sandhi_sse_emit_vec(ectx, ev): i64 {
+    var a = load64(ectx);
+    var name = _sandhi_sse_dup_a(a, sandhi_sse_event_name(ev));
+    var data = _sandhi_sse_dup_a(a, sandhi_sse_event_data(ev));
+    if (name == 0 || data == 0) { return 0 - 2; }
+    var id = 0;
+    if (sandhi_sse_event_id(ev) != 0) {
+        id = _sandhi_sse_dup_a(a, sandhi_sse_event_id(ev));
+        if (id == 0) { return 0 - 2; }
+    }
+    var e = sandhi_sse_event_new_a(a, name, data, id, sandhi_sse_event_retry(ev));
+    if (e == 0) { return 0 - 2; }
+    if (vec_push_a(a, load64(ectx + 8), e) < 0) { return 0 - 2; }
+    return 1;
+}
+
+# ================================================================
+# Buffer parse — extract complete events
+# ================================================================
+#
+# Returns vec of sandhi_sse_event pointers. Writes the byte offset of
+# the first un-consumed byte into *remaining_out. Events are emitted
+# only on complete dispatch — a blank line after a block that carried
+# data. Partial events (no terminating blank line) stay in the
+# remaining buffer for the next call.
+#
+# ⚠ 1.9.15 — a line that belongs to an event still being built is NOT
+# consumed. A caller re-parsing a growing buffer drops `remaining_out` bytes,
+# and this call's state does not survive it, so a consumed line of an open
+# event would take that event's fields with it: the event was silently LOST
+# (an Anthropic tool-call stream lost the `content_block_start` frame carrying
+# a tool's id and name). A line that left no open event (a comment, an
+# unknown field, an invalid retry) is consumed, so keep-alive traffic that
+# never completes an event still drains.
+#
+# 1.14.1 — the same rules through the incremental state above, with its
+# memory given back before returning: the events, their strings and the vec
+# are all that land in `a`. The last event ID and retry carry across the
+# events of one call, not across calls. Returns 0 when the vec (or the
+# state) cannot be allocated; a later OOM returns the events so far, with
+# `remaining_out` past the last of them.
+fn sandhi_sse_parse_a(a, buf, blen, remaining_out): i64 {
     var events = vec_new_a(a);
     # 1.2.8 OOM guard: subsequent `vec_push_a(a, events, ev)` calls
     # would SIGSEGV on null events; bail early so the caller gets
@@ -310,57 +643,22 @@ fn sandhi_sse_parse_a(a, buf, blen, remaining_out): i64 {
         store64(remaining_out, 0);
         return events;
     }
-
-    var consumed = 0;
-    var pos = 0;
-    while (pos < blen) {
-        var line_end = _sandhi_sse_next_line_end(buf, pos, blen);
-        if (line_end < 0) { pos = blen; }
-        else {
-            if (_sandhi_sse_line_empty(buf, pos, line_end) == 1) {
-                if (load64(ctx + _SANDHI_SSE_CTX_OFF_HAS_FIELDS) == 1) {
-                    var d = load64(ctx + _SANDHI_SSE_CTX_OFF_DATA);
-                    if (d == 0) { d = _sandhi_sse_dup_a(a, ""); }
-                    var ev = sandhi_sse_event_new_a(a,
-                      load64(ctx + _SANDHI_SSE_CTX_OFF_EVENT), d,
-                      load64(ctx + _SANDHI_SSE_CTX_OFF_ID),
-                      load64(ctx + _SANDHI_SSE_CTX_OFF_RETRY));
-                    vec_push_a(a, events, ev);
-                    _sandhi_sse_ctx_reset_a(a, ctx);
-                }
-                consumed = line_end;
-            } else {
-                _sandhi_sse_apply_line_a(a, ctx, buf, pos, line_end);
-                # ⚠ 1.9.15 — DO NOT CONSUME A LINE THAT BELONGS TO AN EVENT STILL BEING BUILT.
-                #
-                # This unconditionally advanced `consumed` past every complete line. But the field
-                # context `ctx` is created per CALL and discarded on return, while `remaining_out` tells
-                # a STREAMING caller how many bytes it may drop from its buffer. So any line consumed
-                # while an event was still open took that event's fields with it: the next call started
-                # after them with a fresh, empty context, saw the blank line, found no fields, and
-                # dispatched nothing. The event was silently LOST — no error, no short read, no
-                # truncation the caller could detect.
-                #
-                # A field line that arrives WITH its terminator but WITHOUT the blank line ending its
-                # event is exactly what a TCP read boundary produces, many times a minute on a busy
-                # stream. Measured downstream before it was understood here: an Anthropic tool-call
-                # stream lost the `content_block_start` frame carrying a tool's id and name while its
-                # `input_json_delta` fragments survived, so the consumer received arguments belonging to
-                # a call with no name — intermittently, depending on where the packet split fell.
-                #
-                # A line may still be consumed when it left NO pending state (a comment, or a field line
-                # the parser ignored): nothing can be lost by dropping it, and keep-alive traffic that
-                # never terminates an event must still drain rather than grow the caller's buffer.
-                if (load64(ctx + _SANDHI_SSE_CTX_OFF_HAS_FIELDS) == 0) { consumed = line_end; }
-            }
-            pos = line_end;
-        }
+    var st = _sandhi_sse_st_new(blen + 1);
+    if (st == 0) {
+        store64(remaining_out, 0);
+        return 0;
     }
-    store64(remaining_out, consumed);
+    _sandhi_sse_st_flag(st, _SANDHI_SSE_F_ONESHOT);
+    var ectx[16];
+    store64(&ectx, a);
+    store64(&ectx + 8, events);
+    var used = _sandhi_sse_st_feed(st, buf, blen, &_sandhi_sse_emit_vec, &ectx);
+    if (used < 0) { used = load64(st + _SANDHI_SSE_ST_SAFE); }
+    _sandhi_sse_st_free(st);
+    store64(remaining_out, used);
     return events;
 }
 
 fn sandhi_sse_parse(buf, blen, remaining_out): i64 {
     return sandhi_sse_parse_a(default_alloc(), buf, blen, remaining_out);
 }
-

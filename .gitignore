@@ -19,6 +19,7 @@
 # symlink to a cyrius checkout (see CLAUDE.md "Dependency wiring").
 /lib/
 
-# tests/sandhi.tcyr writes (and removes) this in the working directory; a
-# killed run can leave it behind.
+# tests/sandhi.tcyr and tests/client.tcyr write (and remove) these in the
+# working directory; a killed run can leave them behind.
 /_t_sandhi_dl_sink.tmp
+/_t_client_*.tmp

@@ -255,6 +255,26 @@ jobs:
         # WebDriver URL helpers, and MCP envelope shape.
         run: cyrius test tests/rpc.tcyr
 
+      - name: Test (server)
+        # 1.14.1: the server's per-loop state, framing, drain and TLS rows.
+        run: cyrius test tests/server.tcyr
+
+      - name: Test (client)
+        # 1.14.1: buffered-client request building, redirects, URL, DNS rows.
+        run: cyrius test tests/client.tcyr
+
+      - name: Test (h2 live)
+        # 1.14.1: h2 exchanges against a scripted loopback peer.
+        run: cyrius test tests/h2_live.tcyr
+
+      - name: Test (stream)
+        # 1.14.1: streaming, SSE and download rows.
+        run: cyrius test tests/stream.tcyr
+
+      - name: Test (discovery)
+        # 1.14.1: RPC-registry, mDNS and daimon resolver rows.
+        run: cyrius test tests/discovery.tcyr
+
       - name: Test (raw include of dist/sandhi.cyr)
         # 1.10.8 (cyrius 6.6.18): every dist bundle carries a compile-verified
         # `# Requires` block, so `include "dist/sandhi.cyr"` alone compiles.
@@ -402,7 +422,7 @@ jobs:
           build/_server_accept_emfile_probe
 
   macos:
-    # 1.10.4: the four suites on macOS (arm64). Through 1.10.3 they ran on
+    # 1.10.4: the suites on macOS (arm64). Through 1.10.3 they ran on
     # Linux only, and the first macOS run found a real defect: XNU's accept(2)
     # ignores SO_RCVTIMEO, so a stop-enabled server parked in accept never
     # re-read its flag (test_server_stop_wakes_blocked_accept hung until the
@@ -448,6 +468,21 @@ jobs:
       - name: Test (rpc)
         run: cyrius test tests/rpc.tcyr
 
+      - name: Test (server)
+        run: cyrius test tests/server.tcyr
+
+      - name: Test (client)
+        run: cyrius test tests/client.tcyr
+
+      - name: Test (h2 live)
+        run: cyrius test tests/h2_live.tcyr
+
+      - name: Test (stream)
+        run: cyrius test tests/stream.tcyr
+
+      - name: Test (discovery)
+        run: cyrius test tests/discovery.tcyr
+
       - name: Test (raw include of dist/sandhi.cyr)
         run: |
           mkdir -p build
@@ -455,7 +490,7 @@ jobs:
           ./build/sandhi-raw-include
 
   windows-build:
-    # 1.11.3: the four suites, cross-built for Windows (PE) here and run
+    # 1.11.3: the suites, cross-built for Windows (PE) here and run
     # natively by the `windows` job below. The binaries are built on Linux
     # with the toolchain's PE backend (`cyrius build --win`, cycc_win) and only
     # executed on Windows, so the Windows job needs no cyrius install. cyrius
@@ -488,13 +523,13 @@ jobs:
       - name: Resolve dependencies
         run: cyrius deps
 
-      - name: Cross-build the four suites (PE)
+      - name: Cross-build the suites (PE)
         run: |
           set -euo pipefail
           [ -x "$HOME/.cyrius/bin/cycc_win" ] || {
             echo "ERROR: cycc_win is not in this cyrius toolchain; cannot build for Windows"; exit 1; }
           mkdir -p build/win
-          for t in sandhi h2 alloc rpc; do
+          for t in sandhi h2 alloc rpc server client h2_live stream discovery; do
             cyrius build --win "tests/$t.tcyr" "build/win/$t-tests.exe"
           done
           ls -l build/win
@@ -537,6 +572,21 @@ jobs:
 
       - name: Test (rpc)
         run: ./build/win/rpc-tests.exe
+
+      - name: Test (server)
+        run: ./build/win/server-tests.exe
+
+      - name: Test (client)
+        run: ./build/win/client-tests.exe
+
+      - name: Test (h2 live)
+        run: ./build/win/h2_live-tests.exe
+
+      - name: Test (stream)
+        run: ./build/win/stream-tests.exe
+
+      - name: Test (discovery)
+        run: ./build/win/discovery-tests.exe
 
   security:
     name: Security Scan

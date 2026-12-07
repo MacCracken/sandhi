@@ -305,9 +305,8 @@ fn _hpack_table_evict_until_fits(t, need): i64 {
 
 # Insert a copy of (name, value) as the newest entry. Evicts as needed.
 # If the entry is larger than max_size, the table is emptied and the
-# entry dropped (RFC 7541 §4.4). Returns 0. An allocation failure drops
-# the insert and leaves the table as the eviction left it, the same
-# observable outcome as the §4.4 drop.
+# entry dropped (RFC 7541 §4.4). Returns 0, or -1 when an allocation
+# failed: the insert is dropped and the table is as the eviction left it.
 #
 # `a` is unused since 1.13.6 (the table owns its storage, see above); the
 # parameter stays for the call sites.
@@ -315,6 +314,12 @@ fn _hpack_table_evict_until_fits(t, need): i64 {
 # 1.9.13 — never install a half-built table. The rebuild that guard
 # protected is gone: an add now appends one block to each vec, and a
 # failed push takes nothing with it.
+#
+# 1.14.1 — an allocation failure answers -1. Through 1.14.0 it answered 0,
+# "the same observable outcome as the §4.4 drop", but it is not: in a §4.4
+# drop the peer's encoder drops the entry too, while here the peer's table
+# keeps it, and every later reference resolved to the wrong entry. The
+# decoder now fails the block on it.
 fn sandhi_hpack_table_add_a(a, t, name, value): i64 {
     if (t == 0) { return 0; }
     var sz = _hpack_entry_size(name, value);
@@ -327,7 +332,7 @@ fn sandhi_hpack_table_add_a(a, t, name, value): i64 {
     var nlen = strlen(name);
     var vlen = strlen(value);
     var blk = fl_alloc(nlen + vlen + 2);
-    if (blk == 0) { return 0; }
+    if (blk == 0) { return 0 - 1; }
     memcpy(blk, name, nlen);
     store8(blk + nlen, 0);
     memcpy(blk + nlen + 1, value, vlen);
@@ -336,15 +341,37 @@ fn sandhi_hpack_table_add_a(a, t, name, value): i64 {
     var values = load64(t + SANDHI_HPACK_TBL_OFF_VALUES);
     if (vec_push_a(default_alloc(), names, blk) != 0) {
         fl_free(blk);
-        return 0;
+        return 0 - 1;
     }
     if (vec_push_a(default_alloc(), values, blk + nlen + 1) != 0) {
         vec_pop(names);
         fl_free(blk);
-        return 0;
+        return 0 - 1;
     }
     store64(t + SANDHI_HPACK_TBL_OFF_CUR_SIZE,
       load64(t + SANDHI_HPACK_TBL_OFF_CUR_SIZE) + sz);
+    return 0;
+}
+
+# Empty a table and give its entries back (each one's block is freed), and
+# put its maximum size back to the size it was built with. The vecs keep
+# their capacity for the next entries. 1.14.1 — a retired h2 conn's tables
+# are emptied (S5-11): through 1.14.0 the decode table's entries, up to 4 KB
+# of freelist blocks, were kept for the life of the process.
+fn _hpack_table_clear(t): i64 {
+    if (t == 0) { return 0; }
+    var names = load64(t + SANDHI_HPACK_TBL_OFF_NAMES);
+    var values = load64(t + SANDHI_HPACK_TBL_OFF_VALUES);
+    var i = 0;
+    var n = vec_len(names);
+    while (i < n) {
+        fl_free(vec_get(names, i));
+        i = i + 1;
+    }
+    vec_truncate(names, 0);
+    vec_truncate(values, 0);
+    store64(t + SANDHI_HPACK_TBL_OFF_CUR_SIZE, 0);
+    store64(t + SANDHI_HPACK_TBL_OFF_MAX_SIZE, load64(t + SANDHI_HPACK_TBL_OFF_LIMIT));
     return 0;
 }
 
@@ -700,7 +727,9 @@ fn sandhi_hpack_decode_field_a(a, t, buf, blen, off_cell, name_out, value_out): 
         var value = load64(val_cell);
         store64(name_out, name);
         store64(value_out, value);
-        sandhi_hpack_table_add_a(a, t, name, value);
+        # 1.14.1 — an insert that could not be made fails the field: the
+        # peer's table has the entry, so this one is out of step (S5-19).
+        if (sandhi_hpack_table_add_a(a, t, name, value) < 0) { return _SANDHI_HPACK_ERR_TRUNCATED; }
         return 0;
     }
 

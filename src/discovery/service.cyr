@@ -6,7 +6,8 @@
 # Struct layout (32 bytes):
 #   +0   name  (cstr — logical service name, may be 0 for unnamed)
 #   +8   host  (cstr — hostname OR dotted-quad IP; non-0)
-#   +16  port  (int — 1..65535)
+#   +16  port  (int — 1..65535, or 0 when the resolver learned none:
+#               an mDNS address answer names no port)
 #   +24  ipv4  (int — pre-resolved address in sock_connect format, or 0
 #               if the caller should resolve the host themselves)
 
@@ -45,7 +46,12 @@ fn sandhi_service_ipv4(s): i64 { return load64(s + SANDHI_SERVICE_OFF_IPV4); }
 #
 # Contract: `lookup_fn(ctx, name)` returns an alloc'd sandhi_service or 0 on miss.
 # Resolvers MUST NOT abort on network failure — return 0 so the chain
-# can try the next backend.
+# can try the next backend — and must not block it indefinitely either
+# (sandhi's daimon and mDNS lookups are time-bounded). The returned
+# service owns its strings: it does not alias the `name` passed in.
+# A resolver built with an `_a` constructor allocates itself, its
+# context and every lookup's result from that allocator, which must
+# therefore outlive the resolver and not be reset while it is in use.
 #
 # Struct layout (16 bytes):
 #   +0   lookup_fn  (fn pointer, matches fncall2 signature: (ctx, name))

@@ -14,8 +14,6 @@
 # post-mortem, closed v5.6.29-1). The small-function shape stays
 # because it reads better; no compiler quirk was at fault.
 
-const _SANDHI_HTTP_RESP_BUF_SIZE = 262144;  # 256 KB — enough for most API responses
-
 # ================================================================
 # Host resolution
 # ================================================================
@@ -26,6 +24,11 @@ const _SANDHI_HTTP_RESP_BUF_SIZE = 262144;  # 256 KB — enough for most API res
 # order uint32), or (0 - 1) on any failure.
 # Resolve `host` via IPv4 literal then DNS, allocating any DNS scratch
 # from `a`. Returns the address on hit, (0 - 1) on miss.
+#
+# 1.14.1 — an IPv6 literal (a host holding ':', which only a bracketed URL
+# host can) is (0 - 1) here without a lookup: the v6 half below parses it.
+# Through 1.14.0 `::1` was sent to the nameserver as an A and then an AAAA
+# query name, and the request failed DISCOVERY once both timed out.
 fn _sandhi_client_resolve_a(a, host): i64 {
     # 1.9.14 — a consumer's resolve hook, when installed, is the ONLY thing
     # that decides what this connects to. See the contract in
@@ -41,6 +44,7 @@ fn _sandhi_client_resolve_a(a, host): i64 {
     }
     var lit = sandhi_net_parse_ipv4(host);
     if (lit != 0 - 1) { return lit; }
+    if (_sandhi_url_host_is_v6(host) == 1) { return 0 - 1; }
     return sandhi_resolve_ipv4_a(a, host);
 }
 
@@ -51,16 +55,33 @@ fn _sandhi_client_resolve(host): i64 {
 # `_sandhi_client_resolve_a` with the DNS lookup bounded by `deadline_ms`
 # (clock_now_ms scale; 0 = the lookup's own timeout). (0 - 1) once the
 # deadline has passed. 1.14.0
+#
+# On Windows the lookup is the system resolver's (getaddrinfo, see
+# `_sandhi_resolve_ipv4_query_tmo_a`), which takes no timeout: there the
+# deadline is checked before the lookup but does not bound it.
 fn _sandhi_client_resolve_dl_a(a, host, deadline_ms): i64 {
     if (_sandhi_client_resolver_fn != 0) { return _sandhi_client_resolve_a(a, host); }
     var lit = sandhi_net_parse_ipv4(host);
     if (lit != 0 - 1) { return lit; }
+    if (_sandhi_url_host_is_v6(host) == 1) { return 0 - 1; }
     var tmo = _sandhi_resolve_timeout_left(deadline_ms);
     if (tmo <= 0) { return 0 - 1; }
     return _sandhi_resolve_ipv4_tmo_a(a, host, tmo);
 }
 
-# IPv6 fallback into `a`. Returns a 16-byte AAAA buffer or 0.
+# The 16-byte address of the IPv6 literal `host`, in `a`, or 0 when it is
+# not one (or on OOM). 1.14.1
+fn _sandhi_client_v6_literal_a(a, host): i64 {
+    var b[16];
+    if (_sandhi_net_parse_ipv6(host, &b) != 0) { return 0; }
+    var out = alloc_via(a, 16);
+    if (out == 0) { return 0; }
+    memcpy(out, &b, 16);
+    return out;
+}
+
+# IPv6 fallback into `a`. Returns a 16-byte AAAA buffer or 0. An IPv6
+# literal is parsed, never looked up (1.14.1).
 fn _sandhi_client_resolve_v6_a(a, host): i64 {
     if (host == 0) { return 0; }
     # 1.9.14 — same hook, v6 half. The caller falls here when the v4 attempt
@@ -70,6 +91,7 @@ fn _sandhi_client_resolve_v6_a(a, host): i64 {
         return fncall3(_sandhi_client_resolver_fn, _sandhi_client_resolver_ctx,
           host, SANDHI_RESOLVE_V6);
     }
+    if (_sandhi_url_host_is_v6(host) == 1) { return _sandhi_client_v6_literal_a(a, host); }
     return sandhi_resolve_ipv6_a(a, host);
 }
 
@@ -81,6 +103,7 @@ fn _sandhi_client_resolve_v6(host): i64 {
 fn _sandhi_client_resolve_v6_dl_a(a, host, deadline_ms): i64 {
     if (host == 0) { return 0; }
     if (_sandhi_client_resolver_fn != 0) { return _sandhi_client_resolve_v6_a(a, host); }
+    if (_sandhi_url_host_is_v6(host) == 1) { return _sandhi_client_v6_literal_a(a, host); }
     var tmo = _sandhi_resolve_timeout_left(deadline_ms);
     if (tmo <= 0) { return 0; }
     return _sandhi_resolve_ipv6_tmo_a(a, host, tmo);
@@ -125,6 +148,9 @@ fn _sandhi_client_full_path(url_struct): i64 {
 # went through a str_builder on the global heap, which nothing frees: about
 # 120 B for every request to a non-default port, arena or not (agnostic,
 # agnosai, selah, pramana).
+#
+# 1.14.1 — an IPv6 literal is written in brackets, `[::1]` or `[::1]:8080`
+# (RFC 9110 §7.2, RFC 3986 §3.2.2). It was `::1:8080`.
 fn _sandhi_client_host_header_a(a, url_struct): i64 {
     var host = sandhi_url_host(url_struct);
     var port = sandhi_url_port(url_struct);
@@ -132,22 +158,27 @@ fn _sandhi_client_host_header_a(a, url_struct): i64 {
     var default_port = 80;
     if (scheme == SANDHI_URL_HTTPS) { default_port = 443; }
     var hlen = strlen(host);
-    if (port == default_port) {
-        var out = alloc_via(a, hlen + 1);
-        if (out == 0) { return 0; }
-        memcpy(out, host, hlen);
-        store8(out + hlen, 0);
-        return out;
-    }
+    var br = 0;
+    if (_sandhi_url_host_is_v6(host) == 1) { br = 1; }
     var digits[24];
-    var dlen = fmt_int_buf(port, &digits);
-    var out2 = alloc_via(a, hlen + 1 + dlen + 1);
-    if (out2 == 0) { return 0; }
-    memcpy(out2, host, hlen);
-    store8(out2 + hlen, 58);  # ':'
-    memcpy(out2 + hlen + 1, &digits, dlen);
-    store8(out2 + hlen + 1 + dlen, 0);
-    return out2;
+    var dlen = 0;
+    if (port != default_port) { dlen = fmt_int_buf(port, &digits); }
+    var total = hlen + br * 2;
+    if (dlen > 0) { total = total + 1 + dlen; }
+    var out = alloc_via(a, total + 1);
+    if (out == 0) { return 0; }
+    var w = 0;
+    if (br == 1) { store8(out, 91); w = 1; }
+    memcpy(out + w, host, hlen);
+    w = w + hlen;
+    if (br == 1) { store8(out + w, 93); w = w + 1; }
+    if (dlen > 0) {
+        store8(out + w, 58);  # ':'
+        memcpy(out + w + 1, &digits, dlen);
+        w = w + 1 + dlen;
+    }
+    store8(out + w, 0);
+    return out;
 }
 
 fn _sandhi_client_host_header(url_struct): i64 {
@@ -198,19 +229,35 @@ fn _sandhi_client_build_request_v(method, full_path, host_header, user_headers, 
       host_header, user_headers, body_len, keep_alive);
 }
 
+# The builder behind the three forms above.
+#
+# 1.14.1 — 0 rather than a request that is not the one asked for:
+#   - when a part did not fit. Every append's -1 was ignored, so when `a`
+#     ran out part way the request went out with a segment missing (a header
+#     value, the Content-Length line, the blank line ending the head) while
+#     later appends that still fit went through.
+#   - when `method`, `full_path` or `host_header` is 0 (an OOM upstream; the
+#     append ran strlen(0)), when `method` is not a token (it is written
+#     into the request line, the one part of it nothing checked, so a method
+#     holding CRLF carried a second request), and when a user header's name
+#     is not a token (see `sandhi_headers_add_a`; a header block from the
+#     wire parser keeps such names).
 fn _sandhi_client_build_request_va(a, method, full_path, host_header, user_headers, body_len, keep_alive): i64 {
+    if (full_path == 0 || host_header == 0) { return 0; }
+    if (_sandhi_hdr_is_token(method) == 0) { return 0; }
     var sb = str_builder_new_a(a);
     # OOM on the builder header alloc → return 0 cleanly. Without
     # this guard, downstream str_builder_add_cstr_a's dereference 0
     # via _sb_grow_a (load64(sb + 8) → SIGSEGV). Matches the
     # graceful-0 OOM pattern from 1.1.0 (sandhi_url_parse_a etc.).
     if (sb == 0) { return 0; }
-    str_builder_add_cstr_a(a, sb, method);
-    str_builder_add_cstr_a(a, sb, " ");
-    str_builder_add_cstr_a(a, sb, full_path);
-    str_builder_add_cstr_a(a, sb, " HTTP/1.1\r\nHost: ");
-    str_builder_add_cstr_a(a, sb, host_header);
-    str_builder_add_cstr_a(a, sb, "\r\n");
+    var bad = 0;
+    bad = bad | str_builder_add_cstr_a(a, sb, method);
+    bad = bad | str_builder_add_cstr_a(a, sb, " ");
+    bad = bad | str_builder_add_cstr_a(a, sb, full_path);
+    bad = bad | str_builder_add_cstr_a(a, sb, " HTTP/1.1\r\nHost: ");
+    bad = bad | str_builder_add_cstr_a(a, sb, host_header);
+    bad = bad | str_builder_add_cstr_a(a, sb, "\r\n");
 
     # Content-Length: present whenever a body will follow. 0 for POST
     # with no body (HTTP/1.1 convention; some servers require it).
@@ -220,9 +267,9 @@ fn _sandhi_client_build_request_va(a, method, full_path, host_header, user_heade
     if (streq(method, "PUT") == 1)  { add_clen = 1; }
     if (streq(method, "PATCH") == 1){ add_clen = 1; }
     if (add_clen == 1) {
-        str_builder_add_cstr_a(a, sb, "Content-Length: ");
-        str_builder_add_int_a(a, sb, body_len);
-        str_builder_add_cstr_a(a, sb, "\r\n");
+        bad = bad | str_builder_add_cstr_a(a, sb, "Content-Length: ");
+        bad = bad | str_builder_add_int_a(a, sb, body_len);
+        bad = bad | str_builder_add_cstr_a(a, sb, "\r\n");
     }
 
     # Default User-Agent + Accept-Encoding + TE — only if caller didn't
@@ -242,15 +289,15 @@ fn _sandhi_client_build_request_va(a, method, full_path, host_header, user_heade
         if (sandhi_headers_has(user_headers, "TE") == 1)              { have_te = 1; }
     }
     if (have_ua == 0) {
-        str_builder_add_cstr_a(a, sb, "User-Agent: sandhi/");
-        str_builder_add_cstr_a(a, sb, sandhi_version());
-        str_builder_add_cstr_a(a, sb, "\r\n");
+        bad = bad | str_builder_add_cstr_a(a, sb, "User-Agent: sandhi/");
+        bad = bad | str_builder_add_cstr_a(a, sb, sandhi_version());
+        bad = bad | str_builder_add_cstr_a(a, sb, "\r\n");
     }
     if (have_ae == 0) {
-        str_builder_add_cstr_a(a, sb, "Accept-Encoding: identity\r\n");
+        bad = bad | str_builder_add_cstr_a(a, sb, "Accept-Encoding: identity\r\n");
     }
     if (have_te == 0) {
-        str_builder_add_cstr_a(a, sb, "TE: trailers\r\n");
+        bad = bad | str_builder_add_cstr_a(a, sb, "TE: trailers\r\n");
     }
 
     # User headers (after auto headers). Caller-supplied
@@ -267,11 +314,12 @@ fn _sandhi_client_build_request_va(a, method, full_path, host_header, user_heade
         var un = sandhi_headers_count(user_headers);
         while (ui < un) {
             var nm = sandhi_headers_name_at(user_headers, ui);
+            if (_sandhi_hdr_is_token(nm) == 0) { return 0; }
             if (_sandhi_client_user_header_is_reserved(nm) == 0) {
-                str_builder_add_cstr_a(a, sb, nm);
-                str_builder_add_cstr_a(a, sb, ": ");
-                str_builder_add_cstr_a(a, sb, sandhi_headers_value_at(user_headers, ui));
-                str_builder_add_cstr_a(a, sb, "\r\n");
+                bad = bad | str_builder_add_cstr_a(a, sb, nm);
+                bad = bad | str_builder_add_cstr_a(a, sb, ": ");
+                bad = bad | str_builder_add_cstr_a(a, sb, sandhi_headers_value_at(user_headers, ui));
+                bad = bad | str_builder_add_cstr_a(a, sb, "\r\n");
             }
             ui = ui + 1;
         }
@@ -281,10 +329,11 @@ fn _sandhi_client_build_request_va(a, method, full_path, host_header, user_heade
         # HTTP/1.1 default — omit Connection altogether. Some old
         # proxies infer keep-alive only when "Keep-Alive" is explicit;
         # the tradeoff is wire bytes. Default behavior: omit.
-        str_builder_add_cstr_a(a, sb, "\r\n");
+        bad = bad | str_builder_add_cstr_a(a, sb, "\r\n");
     } else {
-        str_builder_add_cstr_a(a, sb, "Connection: close\r\n\r\n");
+        bad = bad | str_builder_add_cstr_a(a, sb, "Connection: close\r\n\r\n");
     }
+    if (bad != 0) { return 0; }
     return str_builder_build_a(a, sb);
 }
 
@@ -381,12 +430,18 @@ fn _sandhi_compute_cred_digest(headers): i64 {
     return h;
 }
 
-# Compute the effective connect_ms given a monotonic deadline.
-# Returns connect_ms unchanged when deadline is disabled; otherwise
-# clamps to `deadline - now`. Returns 0 if the deadline has already
-# elapsed (caller treats as TIMEOUT).
+# The effective timeout of one phase under a monotonic deadline: `raw_ms`
+# when there is no deadline (0, "none", for a value <= 0), else the
+# smaller of `raw_ms` and the time left (the time left when `raw_ms` is
+# none), or -1 once the deadline has passed (caller treats as TIMEOUT).
+# 1.14.1 — with no deadline a negative `raw_ms` came back as itself, the
+# -1 "passed" value, so a request with read_ms -1 and no total_ms failed
+# as TIMEOUT before it connected (S3-10).
 fn _sandhi_http_clamp_ms(raw_ms, deadline_ms): i64 {
-    if (deadline_ms <= 0) { return raw_ms; }
+    if (deadline_ms <= 0) {
+        if (raw_ms > 0) { return raw_ms; }
+        return 0;
+    }
     var remaining = deadline_ms - clock_now_ms();
     if (remaining <= 0) { return 0 - 1; }  # sentinel: already elapsed
     if (raw_ms <= 0 || raw_ms > remaining) { return remaining; }
@@ -442,12 +497,24 @@ fn _sandhi_conn_set_rw_ms(conn, read_ms, write_ms): i64 {
 #     more on a fresh conn, when its method is idempotent or none of it was
 #     written. The note here promised that; through 1.13.7 the failure went
 #     back to the caller (hoosh).
+#
+# 1.14.1:
+#   - The request goes out again only when the keep-alive exchange says so
+#     (its `again` cell). Through 1.14.0 any 0 from an exchange was taken
+#     for that signal, and an exchange also answers 0 when `a` cannot fit
+#     the response: a request the server had already answered, POST
+#     included, was sent a second time, with or without a pool.
+#   - A method that is not a token is PARSE, before anything is sent.
+#   - The request is built before a pooled conn is taken, and a request that
+#     cannot be built is INTERNAL without the builder ever seeing the 0 path
+#     or Host an OOM left (it ran strlen(0)), and without closing a conn.
 fn _sandhi_http_do_impl_a(a, method, url, user_headers, body, body_len, max_bytes,
   connect_ms, read_ms, write_ms, total_ms, pool, ctx): i64 {
     sandhi_prof_reset();
     var u = sandhi_url_parse_a(a, url);
     sandhi_prof_capture(SANDHI_PROF_PHASE_URL_PARSE_END);
     if (u == 0) { return _sandhi_resp_err_a(a, SANDHI_ERR_PARSE); }
+    if (_sandhi_hdr_is_token(method) == 0) { return _sandhi_resp_err_a(a, SANDHI_ERR_PARSE); }
 
     # A fresh deadline applies per _sandhi_http_do call; the redirect follower
     # re-enters here for each hop, so each hop gets its own `total_ms` budget.
@@ -464,14 +531,8 @@ fn _sandhi_http_do_impl_a(a, method, url, user_headers, body, body_len, max_byte
     # policy-bound conns are single-use) and bypasses 0-RTT.
     var has_policy = 0;
     if (_sandhi_reqctx_tls_policy(ctx) != 0 && use_tls == 1) { has_policy = 1; }
-
     var keep_alive = 0;
-    var conn = 0;
-    if (pool != 0 && has_policy == 0) {
-        keep_alive = 1;
-        conn = _sandhi_pool_take(pool, host, port, use_tls);
-        if (conn != 0) { _sandhi_conn_set_rw_ms(conn, read_ms, write_ms); }
-    }
+    if (pool != 0 && has_policy == 0) { keep_alive = 1; }
 
     # 1.3.2 — request build moved BEFORE conn-open so the bytes are
     # available to pass as early-data when 0-RTT eligible. For the
@@ -480,19 +541,23 @@ fn _sandhi_http_do_impl_a(a, method, url, user_headers, body, body_len, max_byte
     # only on the URL + headers + body + keep_alive).
     var full_path = _sandhi_client_full_path_a(a, u);
     var host_hdr = _sandhi_client_host_header_a(a, u);
+    if (full_path == 0 || host_hdr == 0) { return _sandhi_resp_err_a(a, SANDHI_ERR_INTERNAL); }
     var req = _sandhi_client_build_request_va(a, method, full_path, host_hdr,
       user_headers, body_len, keep_alive);
     sandhi_prof_capture(SANDHI_PROF_PHASE_REQ_BUILD_END);
-    if (req == 0 || host_hdr == 0 || full_path == 0) {
-        if (conn != 0) { sandhi_conn_close(conn); }
-        return _sandhi_resp_err_a(a, SANDHI_ERR_INTERNAL);
-    }
+    if (req == 0) { return _sandhi_resp_err_a(a, SANDHI_ERR_INTERNAL); }
 
+    var conn = 0;
+    if (keep_alive == 1) {
+        conn = _sandhi_pool_take(pool, host, port, use_tls);
+        if (conn != 0) { _sandhi_conn_set_rw_ms(conn, read_ms, write_ms); }
+    }
     var retry_ok = 0;
     if (_sandhi_method_is_idempotent(method) == 1) { retry_ok = 1; }
     var reused = 0;
     if (conn != 0) { reused = 1; }
     var resp = 0;
+    var again[8];
     var attempt = 0;
     while (attempt < 2) {
         if (conn == 0) {
@@ -502,16 +567,18 @@ fn _sandhi_http_do_impl_a(a, method, url, user_headers, body, body_len, max_byte
             if (conn == 0) { return _sandhi_resp_err_a(a, load64(&oe)); }
         }
         sandhi_prof_capture(SANDHI_PROF_PHASE_CONN_OPEN_END);
+        store64(&again, 0);
         if (keep_alive == 1) {
-            resp = _sandhi_http_exchange_keepalive_a(a, conn, req, body, body_len, max_bytes,
-              read_ms, write_ms, deadline_ms, pool, host, port, use_tls, reused, retry_ok);
+            resp = _sandhi_http_exchange_keepalive_rc_a(a, conn, req, body, body_len, max_bytes,
+              read_ms, write_ms, deadline_ms, pool, host, port, use_tls, reused, retry_ok, &again);
         } else {
             resp = _sandhi_http_exchange_a(a, conn, req, body, body_len, max_bytes,
               read_ms, write_ms, deadline_ms);
         }
         sandhi_prof_capture(SANDHI_PROF_PHASE_EXCHANGE_END);
-        if (resp != 0) { return resp; }
-        # A reused conn failed before its response began; the exchange closed it.
+        # Anything but the exchange's own "send it again" is the answer, a 0
+        # (no room for the response, read as INTERNAL) included.
+        if (load64(&again) == 0) { return resp; }
         conn = 0;
         reused = 0;
         attempt = attempt + 1;
@@ -525,11 +592,14 @@ fn _sandhi_http_do_impl(method, url, user_headers, body, body_len, max_bytes,
       max_bytes, connect_ms, read_ms, write_ms, total_ms, pool, 0);
 }
 
-# Resolve the URL's host and open a conn to it for `_sandhi_http_do_impl_a`:
-# the conn, or 0 with the SANDHI_ERR_* kind stored at `err_cell`. The DNS
-# lookup and the TLS handshake are bounded by `deadline_ms` (0 = none) as the
-# connect is: a handshake's reads and writes get the deadline's remainder as
-# their timeout when it is sooner than `read_ms` / `write_ms`.
+# Resolve the URL's host and open a conn to it: the conn, or 0 with the
+# SANDHI_ERR_* kind stored at `err_cell`. The DNS lookup, the connect and the
+# TLS handshake are bounded by `deadline_ms` (0 = none): the lookup and the
+# connect by its remainder, the handshake as a whole through the request
+# context (1.14.1; through 1.14.0 only per recv). The one open every client
+# path should share (`_sandhi_http_do_impl_a`; stream, download and the h2
+# promotion since 1.14.1): `req` is read only for 0-RTT, so it may be 0 when
+# `ctx` does not opt in.
 fn _sandhi_http_open_a(a, u, method, req, connect_ms, read_ms, write_ms,
   deadline_ms, has_policy, ctx, err_cell): i64 {
     store64(err_cell, SANDHI_ERR_CONNECT);
@@ -561,6 +631,8 @@ fn _sandhi_http_open_a(a, u, method, req, connect_ms, read_ms, write_ms,
         store64(err_cell, SANDHI_ERR_TIMEOUT);
         return 0;
     }
+    # 1.14.1 — the TLS handshake is bounded by the deadline as a whole (S3-04).
+    _sandhi_reqctx_set_deadline(ctx, deadline_ms);
     # 1.4.6 — install the TLS policy hook before opening. _pre arms
     # the hook in this dispatch's request context (consumed by finalize;
     # 1.10.7, it was a module global) when the
@@ -653,7 +725,9 @@ fn _sandhi_conn_send_all_dl(conn, buf, len, write_ms, deadline_ms, sent_cell): i
             _sandhi_conn_set_timeout_ms(sandhi_conn_fd(conn), armed, _SANDHI_SO_SNDTIMEO);
         }
         var t0 = clock_now_ms();
+        _sandhi_conn_tls_bound(conn, write_ms, deadline_ms);   # 1.14.1
         var n = sandhi_conn_send(conn, buf + sent, len - sent);
+        _sandhi_conn_tls_bound(conn, 0, 0);
         if (n == 0 - _SANDHI_EAGAIN) { return 0 - _SANDHI_EAGAIN; }
         if (n <= 0) {
             if (armed > 0 && clock_now_ms() - t0 >= armed) { return 0 - _SANDHI_EAGAIN; }
@@ -665,33 +739,21 @@ fn _sandhi_conn_send_all_dl(conn, buf, len, write_ms, deadline_ms, sent_cell): i
     return 0;
 }
 
-# The message of a response refused for its size, in `a`, or 0 on OOM:
-# "http: the response exceeds max_response_bytes (<max>)", or with the
-# Content-Length it declared when it did. 1.14.0 (selah: the kind alone is
-# PROTOCOL, the kind a malformed response gets).
-fn _sandhi_http_cap_msg_a(a, declared, max): i64 {
-    var sb = str_builder_new_a(a);
-    if (sb == 0) { return 0; }
-    if (declared >= 0) {
-        str_builder_add_cstr_a(a, sb, "http: the response declares Content-Length ");
-        str_builder_add_int_a(a, sb, declared);
-        str_builder_add_cstr_a(a, sb, ", over max_response_bytes (");
-    } else {
-        str_builder_add_cstr_a(a, sb, "http: the response exceeds max_response_bytes (");
-    }
-    str_builder_add_int_a(a, sb, max);
-    str_builder_add_cstr_a(a, sb, ")");
-    var b = str_builder_build_a(a, sb);
-    if (b == 0) { return 0; }
-    return str_data(b);
-}
-
 # Send the request (unless 0-RTT already delivered it) and the body, then
 # read the framed response through `_sandhi_http_recv_framed_a` into a
 # buffer from `a` that starts at 16 KiB and grows toward `max_bytes`. Fills
 # the exchange cell `x` (pool.cyr) and returns the bytes read or the read's
 # negative sentinel (or the send's). Never closes `conn`. 1.14.0: shared by
 # both exchanges, which each carried a copy of it.
+#
+# 1.14.1:
+#   - The first receive buffer is taken before anything is sent, so a
+#     request whose response could not even start to be read is never sent
+#     (`0 - _SANDHI_RECV_OOM`, nothing written).
+#   - The conn's 0-RTT status is used once. It was written only when the conn
+#     opened, so a pooled conn opened with accepted early data skipped the
+#     request line and headers of every later request on it and sent only
+#     the body, which the server read as a request of its own.
 fn _sandhi_http_exchange_io_a(a, conn, req, body, body_len, max_bytes,
   read_ms, write_ms, deadline_ms, x): i64 {
     var i = 0;
@@ -701,6 +763,15 @@ fn _sandhi_http_exchange_io_a(a, conn, req, body, body_len, max_bytes,
     if (deadline_ms > 0 && clock_now_ms() >= deadline_ms) { return 0 - _SANDHI_EAGAIN; }
     var req_data = str_data(req);
     var req_len = strlen(req_data);
+    var max = max_bytes;
+    if (max <= 0) { max = _SANDHI_HTTP_RESP_BUF_SIZE; }
+    var first = max;
+    if (first > _SANDHI_HTTP_RESP_BUF_FIRST) { first = _SANDHI_HTTP_RESP_BUF_FIRST; }
+    # 1.2.6 OOM guard: no buffer, no read (it would write to address 0).
+    var rbuf = alloc_via(a, first + 1);
+    if (rbuf == 0) { return 0 - _SANDHI_RECV_OOM; }
+    store64(x + _SANDHI_XCHG_OFF_BUF, rbuf);
+    store64(x + _SANDHI_XCHG_OFF_CAP, first);
     # 1.3.2 — TLS 1.3 0-RTT branch. When `conn` was opened with the
     # request bytes also written as early data (eligibility gated to
     # session-resumed TLS + replay-safe methods at conn-open time),
@@ -711,7 +782,9 @@ fn _sandhi_http_exchange_io_a(a, conn, req, body, body_len, max_bytes,
     #   NOT_SENT (0)  — no early data was attempted; normal path.
     # NOT_SENT also covers every plaintext / non-resumed TLS exchange,
     # so the default path stays identical to pre-1.3.2 behavior.
-    if (sandhi_conn_0rtt_status(conn) == TLS_EARLY_DATA_ACCEPTED) {
+    var ed = sandhi_conn_0rtt_status(conn);
+    store64(conn + SANDHI_CONN_OFF_0RTT_STATUS, TLS_EARLY_DATA_NOT_SENT);
+    if (ed == TLS_EARLY_DATA_ACCEPTED) {
         store64(x + _SANDHI_XCHG_OFF_SENT, req_len);
     } else {
         var sw = _sandhi_conn_send_all_dl(conn, req_data, req_len, write_ms, deadline_ms,
@@ -723,15 +796,6 @@ fn _sandhi_http_exchange_io_a(a, conn, req, body, body_len, max_bytes,
           x + _SANDHI_XCHG_OFF_SENT);
         if (sb < 0) { return sb; }
     }
-    var max = max_bytes;
-    if (max <= 0) { max = _SANDHI_HTTP_RESP_BUF_SIZE; }
-    var first = max;
-    if (first > _SANDHI_HTTP_RESP_BUF_FIRST) { first = _SANDHI_HTTP_RESP_BUF_FIRST; }
-    # 1.2.6 OOM guard: no buffer, no read (it would write to address 0).
-    var rbuf = alloc_via(a, first + 1);
-    if (rbuf == 0) { return 0 - _SANDHI_RECV_OOM; }
-    store64(x + _SANDHI_XCHG_OFF_BUF, rbuf);
-    store64(x + _SANDHI_XCHG_OFF_CAP, first);
     return _sandhi_http_recv_framed_a(a, conn, x, max, read_ms, deadline_ms,
       _sandhi_req_is_head(req_data));
 }
@@ -774,6 +838,11 @@ fn _sandhi_http_exchange_err_a(a, nread, x, max_bytes): i64 {
 # stalls this read until the deadline and we return TIMEOUT despite having
 # the whole response buffered. We close the conn right after regardless.
 # EOF-delimited (HTTP/1.0, no CL/chunked) still works.
+#
+# 1.14.1 — a peer that closes before any response byte is CONNECT, as a reset
+# is (the retry verbs retry it); it was a PROTOCOL parse of an empty buffer.
+# The response to a HEAD request is parsed without a body (the framing read
+# already ended it at the header block).
 fn _sandhi_http_exchange_a(a, conn, req, body, body_len, max_bytes,
   read_ms, write_ms, deadline_ms): i64 {
     var x[48];
@@ -781,8 +850,10 @@ fn _sandhi_http_exchange_a(a, conn, req, body, body_len, max_bytes,
       read_ms, write_ms, deadline_ms, &x);
     sandhi_conn_close(conn);
     if (nread < 0) { return _sandhi_http_exchange_err_a(a, nread, &x, max_bytes); }
+    if (load64(&x + _SANDHI_XCHG_OFF_GOT) == 0) { return _sandhi_resp_err_a(a, SANDHI_ERR_CONNECT); }
     sandhi_prof_record_recv(load64(&x + _SANDHI_XCHG_OFF_CAP), nread);
-    return sandhi_http_response_parse_a(a, load64(&x + _SANDHI_XCHG_OFF_BUF), nread);
+    return _sandhi_http_response_parse_nb_a(a, load64(&x + _SANDHI_XCHG_OFF_BUF), nread,
+      _sandhi_req_is_head(str_data(req)));
 }
 
 fn _sandhi_http_exchange(conn, req, body, body_len, max_bytes, deadline_ms): i64 {
@@ -804,6 +875,22 @@ fn _sandhi_http_exchange(conn, req, body, body_len, max_bytes, deadline_ms): i64
 # closed and 0 comes back: the caller sends the request again on a fresh one.
 fn _sandhi_http_exchange_keepalive_a(a, conn, req, body, body_len, max_bytes,
   read_ms, write_ms, deadline_ms, pool, host, port, use_tls, reused, retry_ok): i64 {
+    var again[8];
+    return _sandhi_http_exchange_keepalive_rc_a(a, conn, req, body, body_len, max_bytes,
+      read_ms, write_ms, deadline_ms, pool, host, port, use_tls, reused, retry_ok, &again);
+}
+
+# `_sandhi_http_exchange_keepalive_a` with its "send it again" answer in the
+# word at `again_cell`: 1 on that path (the response is then 0), else 0.
+#
+# 1.14.1 — the caller loops on this cell alone. A 0 response also means `a`
+# could not fit the response, and the caller re-sent on that too. A peer that
+# closes before any response byte on a conn that is not retried is CONNECT
+# (was a PROTOCOL parse of an empty buffer); a HEAD's response is parsed
+# without a body.
+fn _sandhi_http_exchange_keepalive_rc_a(a, conn, req, body, body_len, max_bytes,
+  read_ms, write_ms, deadline_ms, pool, host, port, use_tls, reused, retry_ok, again_cell): i64 {
+    store64(again_cell, 0);
     var x[48];
     var nread = _sandhi_http_exchange_io_a(a, conn, req, body, body_len, max_bytes,
       read_ms, write_ms, deadline_ms, &x);
@@ -814,14 +901,16 @@ fn _sandhi_http_exchange_keepalive_a(a, conn, req, body, body_len, max_bytes,
         if (reused == 1 && load64(&x + _SANDHI_XCHG_OFF_GOT) == 0
           && (nread == 0 - 1 || nread == 0)
           && (retry_ok == 1 || load64(&x + _SANDHI_XCHG_OFF_SENT) == 0)) {
+            store64(again_cell, 1);
             return 0;
         }
         if (nread < 0) { return _sandhi_http_exchange_err_a(a, nread, &x, max_bytes); }
-        return sandhi_http_response_parse_a(a, load64(&x + _SANDHI_XCHG_OFF_BUF), nread);
+        return _sandhi_resp_err_a(a, SANDHI_ERR_CONNECT);
     }
     sandhi_prof_record_recv(load64(&x + _SANDHI_XCHG_OFF_CAP), nread);
     var server_sent_close = load64(&x + _SANDHI_XCHG_OFF_CLOSE);
-    var resp = sandhi_http_response_parse_a(a, load64(&x + _SANDHI_XCHG_OFF_BUF), nread);
+    var resp = _sandhi_http_response_parse_nb_a(a, load64(&x + _SANDHI_XCHG_OFF_BUF), nread,
+      _sandhi_req_is_head(str_data(req)));
     var status = sandhi_http_status(resp);
     var ek = sandhi_http_err_kind(resp);
     # A conn goes back only after a 2xx or 3xx: any other status closes it,
@@ -1091,44 +1180,192 @@ fn _sandhi_is_redirect(status): bool {
     return false;
 }
 
+# The length of the reference in `loc`: up to its '#', or all of it.
+fn _sandhi_loc_ref_len(loc): i64 {
+    var i = 0;
+    while (load8(loc + i) != 0 && load8(loc + i) != 35) { i = i + 1; }
+    return i;
+}
+
+# 1 when the reference loc[0, n) starts with a scheme: a ':' before any '/'
+# or '?' (RFC 3986 §4.2: a relative reference's first segment holds none).
+fn _sandhi_loc_has_scheme(loc, n): bool {
+    var i = 0;
+    while (i < n) {
+        var c = load8(loc + i);
+        if (c == 58) { return true; }
+        if (c == 47 || c == 63) { return false; }
+        i = i + 1;
+    }
+    return false;
+}
+
+# A NUL-terminated copy of s[0, n) in `a`, or 0 on OOM.
+fn _sandhi_loc_dup_n_a(a, s, n): i64 {
+    var out = alloc_via(a, n + 1);
+    if (out == 0) { return 0; }
+    if (n > 0) { memcpy(out, s, n); }
+    store8(out + n, 0);
+    return out;
+}
+
+# remove_dot_segments (RFC 3986 §5.2.4) over the absolute path inp[0, n),
+# written to `out` (room for n bytes); returns its length. The output is
+# the kept segments, each with its leading '/': a segment pushes "/seg",
+# ".." drops the last one pushed, "." nothing, and either as the last
+# segment leaves a trailing '/'. An empty result is "/".
+fn _sandhi_loc_remove_dots(inp, n, out): i64 {
+    var o = 0;
+    var p = 1;
+    loop {
+        var e = p;
+        while (e < n && load8(inp + e) != 47) { e = e + 1; }
+        var sl = e - p;
+        var last = 0;
+        if (e >= n) { last = 1; }
+        var dot1 = 0;
+        if (sl == 1 && load8(inp + p) == 46) { dot1 = 1; }
+        var dot2 = 0;
+        if (sl == 2 && load8(inp + p) == 46 && load8(inp + p + 1) == 46) { dot2 = 1; }
+        if (dot2 == 1) {
+            while (o > 0 && load8(out + o - 1) != 47) { o = o - 1; }
+            if (o > 0) { o = o - 1; }
+        }
+        if (dot1 == 0 && dot2 == 0) {
+            store8(out + o, 47);
+            if (sl > 0) { memcpy(out + o + 1, inp + p, sl); }
+            o = o + 1 + sl;
+        } elif (last == 1) {
+            store8(out + o, 47);
+            o = o + 1;
+        }
+        if (last == 1) { break; }
+        p = e + 1;
+    }
+    if (o == 0) {
+        store8(out, 47);
+        o = 1;
+    }
+    return o;
+}
+
+# "scheme://authority" + path[0, plen) + ("?" + q[0, qlen) when `has_q`) for
+# the parsed base `u`, in `a`; 0 on OOM. An IPv6 host is bracketed and a
+# port other than the scheme's default kept.
+fn _sandhi_loc_join_a(a, u, path, plen, q, qlen, has_q): i64 {
+    var host = sandhi_url_host(u);
+    var hlen = strlen(host);
+    var br = 0;
+    if (_sandhi_url_host_is_v6(host) == 1) { br = 1; }
+    var pfx = "http://";
+    var dport = 80;
+    if (sandhi_url_scheme(u) == SANDHI_URL_HTTPS) {
+        pfx = "https://";
+        dport = 443;
+    }
+    var pl = strlen(pfx);
+    var digits[24];
+    var dl = 0;
+    if (sandhi_url_port(u) != dport) { dl = fmt_int_buf(sandhi_url_port(u), &digits); }
+    var total = pl + hlen + br * 2 + plen;
+    if (dl > 0) { total = total + 1 + dl; }
+    if (has_q == 1) { total = total + 1 + qlen; }
+    var out = alloc_via(a, total + 1);
+    if (out == 0) { return 0; }
+    memcpy(out, pfx, pl);
+    var w = pl;
+    if (br == 1) { store8(out + w, 91); w = w + 1; }
+    memcpy(out + w, host, hlen);
+    w = w + hlen;
+    if (br == 1) { store8(out + w, 93); w = w + 1; }
+    if (dl > 0) {
+        store8(out + w, 58);
+        memcpy(out + w + 1, &digits, dl);
+        w = w + 1 + dl;
+    }
+    if (plen > 0) { memcpy(out + w, path, plen); }
+    w = w + plen;
+    if (has_q == 1) {
+        store8(out + w, 63);
+        if (qlen > 0) { memcpy(out + w + 1, q, qlen); }
+        w = w + 1 + qlen;
+    }
+    store8(out + w, 0);
+    return out;
+}
+
 # Resolve a Location header value against a base URL. Returns an alloc'd
 # cstr with a fully-qualified URL, or 0 if resolution fails.
+#
+# 1.14.1 — RFC 3986 §5.2 reference resolution, every allocation checked:
+#   - an `http(s)://` reference is taken as it is; any other scheme is not
+#     followed (0);
+#   - `//authority...` keeps the base's scheme (it was appended to the
+#     base's authority as a path, `http://good.com//evil.com/x`);
+#   - `/path`, a relative path (`next`, `../x`, merged with the base's
+#     directory) and `?query` resolve against the base, dot segments
+#     removed. A relative path and a query-only reference used to answer 0,
+#     so the 3xx came back unfollowed as OK;
+#   - the '#fragment' is dropped, and an IPv6 base host keeps its brackets
+#     (`http://::1:8080/b` could not be parsed).
+# Through 1.14.0 the relative form was built in a str_builder whose
+# appends' failures were ignored and whose build result went to str_data
+# unchecked: a nearly exhausted `a` crashed the process (str_data(0)).
 fn _sandhi_resolve_location_a(a, base_url, location): i64 {
     if (location == 0) { return 0; }
+    var n = _sandhi_loc_ref_len(location);
     if (_sandhi_url_sceq(location, "http://", 7) == 1
       || _sandhi_url_sceq(location, "https://", 8) == 1) {
-        var llen = strlen(location);
-        var out = alloc_via(a, llen + 1);
-        if (out == 0) { return 0; }
-        memcpy(out, location, llen);
-        store8(out + llen, 0);
-        return out;
+        return _sandhi_loc_dup_n_a(a, location, n);
     }
-    if (load8(location) != 47) { return 0; }
+    if (_sandhi_loc_has_scheme(location, n) == 1) { return 0; }
     var u = sandhi_url_parse_a(a, base_url);
     if (u == 0) { return 0; }
-    # 1.2.8: was `str_builder_new()` (default_alloc) — partial-
-    # arena leak found during the OOM audit. The fn is `_a` and
-    # callers expect every alloc on `a`; the str_builder scratch
-    # was bypassing that. Threaded through `_a` variants now;
-    # OOM null-guard added on `str_builder_new_a`.
-    var sb = str_builder_new_a(a);
-    if (sb == 0) { return 0; }
-    if (sandhi_url_scheme(u) == SANDHI_URL_HTTPS) {
-        str_builder_add_cstr_a(a, sb, "https://");
-    } else {
-        str_builder_add_cstr_a(a, sb, "http://");
+    if (n >= 2 && load8(location) == 47 && load8(location + 1) == 47) {
+        var sch = "http:";
+        if (sandhi_url_scheme(u) == SANDHI_URL_HTTPS) { sch = "https:"; }
+        var sl = strlen(sch);
+        var np = alloc_via(a, sl + n + 1);
+        if (np == 0) { return 0; }
+        memcpy(np, sch, sl);
+        memcpy(np + sl, location, n);
+        store8(np + sl + n, 0);
+        return np;
     }
-    str_builder_add_cstr_a(a, sb, sandhi_url_host(u));
-    var scheme = sandhi_url_scheme(u);
-    var default_port = 80;
-    if (scheme == SANDHI_URL_HTTPS) { default_port = 443; }
-    if (sandhi_url_port(u) != default_port) {
-        str_builder_add_cstr_a(a, sb, ":");
-        str_builder_add_int_a(a, sb, sandhi_url_port(u));
+    var qp = 0;
+    while (qp < n && load8(location + qp) != 63) { qp = qp + 1; }
+    var has_q = 0;
+    var q = location + qp + 1;
+    var qlen = n - qp - 1;
+    if (qp < n) { has_q = 1; } else { qlen = 0; }
+    var bpath = sandhi_url_path(u);
+    if (qp == 0) {
+        # An empty path: the base's path, and its query unless this has one.
+        if (has_q == 0) {
+            q = sandhi_url_query(u);
+            if (q != 0) {
+                has_q = 1;
+                qlen = strlen(q);
+            }
+        }
+        return _sandhi_loc_join_a(a, u, bpath, strlen(bpath), q, qlen, has_q);
     }
-    str_builder_add_cstr_a(a, sb, location);
-    return _sandhi_json_dup_a(a, str_data(str_builder_build_a(a, sb)));
+    var dlen = 0;
+    if (load8(location) != 47) {
+        var k = 0;
+        while (load8(bpath + k) != 0) {
+            if (load8(bpath + k) == 47) { dlen = k + 1; }
+            k = k + 1;
+        }
+    }
+    var mlen = dlen + qp;
+    var merged = alloc_via(a, mlen + 1);
+    var clean = alloc_via(a, mlen + 1);
+    if (merged == 0 || clean == 0) { return 0; }
+    if (dlen > 0) { memcpy(merged, bpath, dlen); }
+    memcpy(merged + dlen, location, qp);
+    var clen = _sandhi_loc_remove_dots(merged, mlen, clean);
+    return _sandhi_loc_join_a(a, u, clean, clen, q, qlen, has_q);
 }
 
 fn _sandhi_resolve_location(base_url, location): i64 {
@@ -1155,13 +1392,23 @@ fn _sandhi_streq_ci(a, b): bool {
 
 # 1 if `next_url` has the same scheme+host+port as `prev_url`. Used
 # to decide whether to forward sensitive headers across a redirect.
+#
+# 1.14.1 — both predicates read the URLs through `_sandhi_url_scan`, which
+# allocates nothing. They parsed both URLs on the global heap, which nothing
+# frees: four parses a redirect hop, each a copy of a server-chosen
+# Location, kept whatever allocator the request was given.
 fn _sandhi_url_same_authority(prev_url, next_url): bool {
-    var pu = sandhi_url_parse(prev_url);
-    var nu = sandhi_url_parse(next_url);
-    if (pu == 0 || nu == 0) { return false; }
-    if (sandhi_url_scheme(pu) != sandhi_url_scheme(nu)) { return false; }
-    if (sandhi_url_port(pu) != sandhi_url_port(nu)) { return false; }
-    if (streq(sandhi_url_host(pu), sandhi_url_host(nu)) != 1) { return false; }
+    var ps[64];
+    var ns[64];
+    if (_sandhi_url_scan(prev_url, &ps) == 0 || _sandhi_url_scan(next_url, &ns) == 0) { return false; }
+    if (load64(&ps + _SANDHI_URL_SP_SCHEME) != load64(&ns + _SANDHI_URL_SP_SCHEME)) { return false; }
+    if (load64(&ps + _SANDHI_URL_SP_PORT) != load64(&ns + _SANDHI_URL_SP_PORT)) { return false; }
+    var phs = load64(&ps + _SANDHI_URL_SP_HOST_S);
+    var phl = load64(&ps + _SANDHI_URL_SP_HOST_E) - phs;
+    var nhs = load64(&ns + _SANDHI_URL_SP_HOST_S);
+    var nhl = load64(&ns + _SANDHI_URL_SP_HOST_E) - nhs;
+    if (phl != nhl) { return false; }
+    if (memeq(prev_url + phs, next_url + nhs, phl) != 1) { return false; }
     return true;
 }
 
@@ -1169,22 +1416,39 @@ fn _sandhi_url_same_authority(prev_url, next_url): bool {
 # downgrade we refuse to follow per the curl CVE-2025-0167 /
 # 14524 cluster lessons.
 fn _sandhi_url_is_https_downgrade(prev_url, next_url): bool {
-    var pu = sandhi_url_parse(prev_url);
-    var nu = sandhi_url_parse(next_url);
-    if (pu == 0 || nu == 0) { return false; }
-    if (sandhi_url_scheme(pu) == SANDHI_URL_HTTPS
-      && sandhi_url_scheme(nu) == SANDHI_URL_HTTP) { return true; }
+    var ps[64];
+    var ns[64];
+    if (_sandhi_url_scan(prev_url, &ps) == 0 || _sandhi_url_scan(next_url, &ns) == 0) { return false; }
+    if (load64(&ps + _SANDHI_URL_SP_SCHEME) == SANDHI_URL_HTTPS
+      && load64(&ns + _SANDHI_URL_SP_SCHEME) == SANDHI_URL_HTTP) { return true; }
     return false;
 }
 
 # Return a fresh sandhi_headers struct that's a copy of `src` with
 # `Authorization`, `Cookie`, and `Proxy-Authorization` stripped.
 # Used when a redirect crosses authorities — the caller's secret
-# wasn't intended for the new origin.
+# wasn't intended for the new origin. 0 for `src == 0`, and since 1.14.1
+# 0 rather than a partial copy when `a` runs out (see the `_ok` form).
 fn _sandhi_strip_sensitive_headers_a(a, src): i64 {
-    if (src == 0) { return 0; }
+    var out[8];
+    if (_sandhi_strip_sensitive_headers_ok_a(a, src, &out) == 0) { return 0; }
+    return load64(&out);
+}
+
+fn _sandhi_strip_sensitive_headers(src): i64 {
+    return _sandhi_strip_sensitive_headers_a(default_alloc(), src);
+}
+
+# `_sandhi_strip_sensitive_headers_a` that tells running out of room from
+# having nothing to copy: 1 with the copy (0 for `src == 0`) at `out_cell`,
+# 0 when `a` could not hold all of it. 1.14.1 — the copy dropped each header
+# it could not add, and all of them when the block itself did not fit, so the
+# next hop went out without them.
+fn _sandhi_strip_sensitive_headers_ok_a(a, src, out_cell): bool {
+    store64(out_cell, 0);
+    if (src == 0) { return true; }
     var out = sandhi_headers_new_a(a);
-    if (out == 0) { return 0; }
+    if (out == 0) { return false; }
     var n = sandhi_headers_count(src);
     var i = 0;
     while (i < n) {
@@ -1194,14 +1458,13 @@ fn _sandhi_strip_sensitive_headers_a(a, src): i64 {
         if (_sandhi_streq_ci(name, "authorization") == 1)        { keep = 0; }
         if (_sandhi_streq_ci(name, "cookie") == 1)               { keep = 0; }
         if (_sandhi_streq_ci(name, "proxy-authorization") == 1)  { keep = 0; }
-        if (keep == 1) { sandhi_headers_add_a(a, out, name, value); }
+        if (keep == 1) {
+            if (sandhi_headers_add_a(a, out, name, value) == 0 - 2) { return false; }
+        }
         i = i + 1;
     }
-    return out;
-}
-
-fn _sandhi_strip_sensitive_headers(src): i64 {
-    return _sandhi_strip_sensitive_headers_a(default_alloc(), src);
+    store64(out_cell, out);
+    return true;
 }
 
 # The headers for a redirect's next hop, from the current hop's `h`: the
@@ -1214,14 +1477,25 @@ fn _sandhi_strip_sensitive_headers(src): i64 {
 # a cross-authority hop the new host's session was keyed under the first
 # host's credentials, which the hop no longer sent.
 fn _sandhi_http_hop_headers_a(a, ctx, u, next, h): i64 {
-    var nh = h;
+    var nh[8];
+    _sandhi_http_hop_headers_ok_a(a, ctx, u, next, h, &nh);
+    return load64(&nh);
+}
+
+# `_sandhi_http_hop_headers_a` with the headers at `out_cell`: 1, or 0 when
+# the stripped copy did not fit in `a` (the hop must not go out without
+# them; `out_cell` then holds 0, and the digest is that of no headers, as
+# the wrapper has always answered). 1.14.1
+fn _sandhi_http_hop_headers_ok_a(a, ctx, u, next, h, out_cell): bool {
+    store64(out_cell, h);
+    var ok = 1;
     if (_sandhi_url_same_authority(u, next) == 0) {
-        nh = _sandhi_strip_sensitive_headers_a(a, h);
+        if (_sandhi_strip_sensitive_headers_ok_a(a, h, out_cell) == 0) { ok = 0; }
     }
     if (ctx != 0) {
-        store64(ctx + SANDHI_REQCTX_OFF_CRED_DIGEST, _sandhi_compute_cred_digest(nh));
+        store64(ctx + SANDHI_REQCTX_OFF_CRED_DIGEST, _sandhi_compute_cred_digest(load64(out_cell)));
     }
-    return nh;
+    return ok == 1;
 }
 
 # Redirect-following driver. Keep compact — each iteration reassigns
@@ -1270,8 +1544,14 @@ fn _sandhi_http_follow_a(a, method, url, headers, body, body_len, max_hops,
         }
 
         # Strip sensitive headers if crossing authorities, and key the
-        # hop's TLS session under what it sends.
-        h = _sandhi_http_hop_headers_a(a, ctx, u, next, h);
+        # hop's TLS session under what it sends. A copy that does not fit
+        # ends the chain with INTERNAL (1.14.1).
+        var nh[8];
+        if (_sandhi_http_hop_headers_ok_a(a, ctx, u, next, h, &nh) == 0) {
+            store64(r + SANDHI_RESP_OFF_ERR_KIND, SANDHI_ERR_INTERNAL);
+            return r;
+        }
+        h = load64(&nh);
 
         if (sandhi_http_status(r) == 303) { m = "GET"; b = 0; bl = 0; }
         u = next;

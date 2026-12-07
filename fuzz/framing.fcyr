@@ -1,0 +1,289 @@
+# Fuzz: the keep-alive framing read's resumable scanners (1.14.1) — the
+# chunked-body scanner (`_sandhi_pool_chunked_step`), the header-terminator
+# search (`_sandhi_pool_hdr_scan`) and the interim-response skip
+# (`_sandhi_pool_final_head`), over untrusted server bytes fed in random
+# slices, as reads deliver them. Differential: each fed in pieces must answer
+# what one pass over the same bytes answers, and agree with the response
+# parser — a chunked body the scanner calls complete parses OK, one it calls
+# malformed is PROTOCOL. A fault, an over-read (exit 134) or a broken
+# invariant fails, and fuzz/fz_driver.cyr names the case and its seed.
+# Stdlib auto-included via cyrius.cyml; sandhi modules below (single-pass order).
+
+include "src/version_str.cyr"
+include "src/error.cyr"
+include "src/obs/trace.cyr"
+include "src/obs/prof.cyr"
+include "src/http/headers.cyr"
+include "src/http/url.cyr"
+include "src/tls_policy/session_cache.cyr"
+include "src/http/conn.cyr"
+include "src/http/response.cyr"
+include "src/http/pool.cyr"
+include "fuzz/fz_driver.cyr"
+
+const _FR_CAP = 70000;
+var _fr_buf = 0;
+var _fr_msg = 0;
+
+fn _fr_put(b, p, s) {
+    var n = strlen(s);
+    memcpy(b + p, s, n);
+    return p + n;
+}
+
+# A line end: mostly CRLF, sometimes a bare LF or a CR alone.
+fn _fr_eol(b, p) {
+    var r = fz_below(10);
+    if (r == 0) { return _fr_put(b, p, "\n"); }
+    if (r == 1) { return _fr_put(b, p, "\r"); }
+    return _fr_put(b, p, "\r\n");
+}
+
+# `v` in hex, lower or upper case, sometimes with leading zeros.
+fn _fr_hex(b, p, v) {
+    var digs[24];
+    var n = 0;
+    var x = v;
+    if (x == 0) { store8(&digs, 48); n = 1; }
+    while (x > 0) {
+        var d = x & 15;
+        var c = 48 + d;
+        if (d >= 10) {
+            c = 87 + d;
+            if (fz_one_in(2) == 1) { c = 55 + d; }
+        }
+        store8(&digs + n, c);
+        n = n + 1;
+        x = x >> 4;
+    }
+    if (fz_one_in(8) == 1) { store8(b + p, 48); p = p + 1; }
+    while (n > 0) {
+        n = n - 1;
+        store8(b + p, load8(&digs + n));
+        p = p + 1;
+    }
+    return p;
+}
+
+# Build case k's chunked body into _fr_buf; its length.
+fn _fr_chunked(k) {
+    var b = _fr_buf;
+    var p = 0;
+    var nc = fz_below(12);
+    if (k % 7 == 3) { nc = 200 + fz_below(400); }
+    var i = 0;
+    while (i < nc && p < _FR_CAP - 2000) {
+        var sz = 1 + fz_below(40);
+        if (fz_one_in(20) == 1) { sz = fz_below(1500); }
+        p = _fr_hex(b, p, sz);
+        if (fz_one_in(6) == 1) { p = _fr_put(b, p, ";ext=v"); }
+        p = _fr_eol(b, p);
+        var j = 0;
+        while (j < sz) {
+            store8(b + p + j, 97 + fz_below(26));
+            j = j + 1;
+        }
+        p = p + sz;
+        p = _fr_eol(b, p);
+        i = i + 1;
+    }
+    p = _fr_put(b, p, "0");
+    p = _fr_eol(b, p);
+    var nt = fz_below(3);
+    var t = 0;
+    while (t < nt) {
+        p = _fr_put(b, p, "X-T: ");
+        p = _fr_hex(b, p, fz_below(100000));
+        p = _fr_eol(b, p);
+        t = t + 1;
+    }
+    p = _fr_eol(b, p);
+    if (fz_one_in(3) == 1) { p = _fr_put(b, p, "HTTP/1.1 200 OK\r\n"); }   # bytes past the end
+    if (k % 2 == 1) { p = fz_mutate(b, p, _FR_CAP - 64); }
+    return p;
+}
+
+# One pass over buf[0, n): the verdict, and the end at `end_cell`.
+fn _fr_one(buf, n, end_cell) {
+    var st[32];
+    _sandhi_pool_chunked_init(&st, 0);
+    var v = _sandhi_pool_chunked_step(buf, n, &st);
+    store64(end_cell, load64(&st + _SANDHI_CHK_POS));
+    return v;
+}
+
+fn _fr_case_chunked(k) {
+    var n = _fr_chunked(k);
+    var a = fz_arena();
+    var buf = fz_exact(a, _fr_buf, n);
+    if (buf == 0) { fz_mix(0 - 9); return 0; }
+    var e1[8];
+    var v1 = _fr_one(buf, n, &e1);
+    fz_mix(v1);
+    fz_mix(load64(&e1));
+    # In random slices, one scanner: the same verdict and the same end, and
+    # complete at no prefix the one pass calls incomplete.
+    var st[32];
+    _sandhi_pool_chunked_init(&st, 0);
+    var have = 0;
+    var v2 = 0;
+    while (have < n && v2 == 0) {
+        var step = 1 + fz_below(64);
+        if (fz_one_in(4) == 1) { step = 1 + fz_below(4096); }
+        have = have + step;
+        if (have > n) { have = n; }
+        v2 = _sandhi_pool_chunked_step(buf, have, &st);
+        if (v2 != 0) {
+            var e3[8];
+            if (_fr_one(buf, have, &e3) != v2) { syscall(60, 3); }
+            if (v2 == 1 && load64(&e3) != load64(&st + _SANDHI_CHK_POS)) { syscall(60, 4); }
+        }
+    }
+    if (v2 != v1) { syscall(60, 5); }
+    if (v1 == 1 && load64(&st + _SANDHI_CHK_POS) != load64(&e1)) { syscall(60, 6); }
+    if (v1 == 1 && load64(&e1) > n) { syscall(60, 7); }
+    # Against the parser, over the head and the bytes the scanner framed.
+    if (v1 != 0) {
+        var head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        var hl = strlen(head);
+        var bl = n;
+        if (v1 == 1) { bl = load64(&e1); }
+        memcpy(_fr_msg, head, hl);
+        memcpy(_fr_msg + hl, buf, bl);
+        var msg = fz_exact(a, _fr_msg, hl + bl);
+        if (msg == 0) { fz_mix(0 - 9); return 0; }
+        var r = sandhi_http_response_parse_a(a, msg, hl + bl);
+        var ek = sandhi_http_err_kind(r);
+        fz_mix(ek);
+        if (v1 == 1 && ek != SANDHI_OK && ek != SANDHI_ERR_INTERNAL) { syscall(60, 8); }
+        if (v1 == 0 - 1 && ek != SANDHI_ERR_PROTOCOL && ek != SANDHI_ERR_INTERNAL) { syscall(60, 9); }
+    }
+    return 0;
+}
+
+# A header block, a few interim responses ahead of it sometimes, its lines
+# ended any way, then a body.
+fn _fr_heads(k) {
+    var b = _fr_buf;
+    var p = 0;
+    var ni = fz_below(4);
+    var i = 0;
+    while (i < ni) {
+        var st = 100 + fz_below(4);
+        if (fz_one_in(5) == 1) { st = 101; }
+        p = _fr_put(b, p, "HTTP/1.1 ");
+        store8(b + p, 48 + st / 100);
+        store8(b + p + 1, 48 + (st / 10) % 10);
+        store8(b + p + 2, 48 + st % 10);
+        p = p + 3;
+        p = _fr_put(b, p, " Info");
+        p = _fr_eol(b, p);
+        if (fz_one_in(2) == 1) {
+            p = _fr_put(b, p, "Link: </a>");
+            p = _fr_eol(b, p);
+        }
+        p = _fr_eol(b, p);
+        i = i + 1;
+    }
+    p = _fr_put(b, p, "HTTP/1.1 200 OK");
+    p = _fr_eol(b, p);
+    var nl = fz_below(8);
+    if (k % 5 == 2) { nl = 600 + fz_below(200); }
+    if (k % 11 == 4) { nl = 5000; }                     # past the 64 KiB header cap
+    var l = 0;
+    while (l < nl && p < _FR_CAP - 200) {
+        p = _fr_put(b, p, "X-H: v");
+        p = _fr_hex(b, p, fz_below(1000000));
+        p = _fr_eol(b, p);
+        l = l + 1;
+    }
+    p = _fr_eol(b, p);
+    p = _fr_put(b, p, "body\r\n\r\nmore");
+    if (k % 2 == 1) { p = fz_mutate(b, p, _FR_CAP - 64); }
+    return p;
+}
+
+fn _fr_case_heads(k) {
+    var n = _fr_heads(k);
+    var a = fz_arena();
+    var buf = fz_exact(a, _fr_buf, n + 1);
+    if (buf == 0) { fz_mix(0 - 9); return 0; }
+    # The terminator search in slices answers what the one-pass search does at
+    # the same length: after every slice for a short block, at the end for a
+    # long one (each one-pass search is linear in the block).
+    var hs[16];
+    store64(&hs, 0);
+    store64(&hs + 8, 0);
+    var have = 0;
+    var r = 0 - 1;
+    while (have < n && r < 0) {
+        have = have + 1 + fz_below(48);
+        if (have > n) { have = n; }
+        r = _sandhi_pool_hdr_scan(buf, have, &hs);
+        if (n <= 4096 && r != _sandhi_resp_headers_end(buf, have)) { syscall(60, 10); }
+    }
+    if (r != _sandhi_resp_headers_end(buf, have)) { syscall(60, 10); }
+    fz_mix(r);
+    # The interim skip, in slices: what is left starts at a final response.
+    var fs[24];
+    store64(&fs, 0);
+    store64(&fs + 8, 0);
+    store64(&fs + 16, 0);
+    have = 0;
+    var got = 0;
+    var he = 0 - 1;
+    while (got < n && he == 0 - 1) {
+        var step = 1 + fz_below(64);
+        if (got + step > n) { step = n - got; }
+        memcpy(buf + have, _fr_buf + got, step);
+        got = got + step;
+        have = have + step;
+        store8(buf + have, 0);
+        he = _sandhi_pool_final_head(buf, have, &fs);
+        have = have - load64(&fs + 16);
+        if (have < 0) { syscall(60, 11); }
+    }
+    fz_mix(he);
+    fz_mix(have);
+    if (he >= 0) {
+        if (he + 2 > have) { syscall(60, 12); }
+        var s = _sandhi_resp_status(buf, he);
+        if (s >= 100 && s <= 199 && s != 101) { syscall(60, 13); }
+        if (_sandhi_resp_headers_end(buf, have) < 0) { syscall(60, 14); }
+    }
+    if (he == 0 - 2 && have <= 65536 && (have < 12 || _sandhi_resp_status(buf, 12) != 0)) {
+        syscall(60, 15);
+    }
+    return 0;
+}
+
+fn _fr_case(k) {
+    if (k % 3 == 2) { return _fr_case_heads(k); }
+    return _fr_case_chunked(k);
+}
+
+fn main() {
+    alloc_init();
+    _fr_buf = alloc(_FR_CAP + 64);
+    _fr_msg = alloc(_FR_CAP + 128);
+
+    # --- baselines ---
+    var ok = "5\r\nhello\r\n0\r\nA: 1\r\n\r\n";
+    if (_sandhi_pool_chunked_complete(ok, 0, strlen(ok)) != 1) { syscall(60, 20); }
+    var cut = "5\r\nhello\r\n0\r\nA:";
+    if (_sandhi_pool_chunked_complete(cut, 0, strlen(cut)) != 0) { syscall(60, 21); }
+    var bad = "zz\r\n";
+    if (_sandhi_pool_chunked_complete(bad, 0, strlen(bad)) != 0 - 1) { syscall(60, 22); }
+
+    # --- degenerate / boundary (must not crash) ---
+    _sandhi_pool_chunked_complete("", 0, 0);
+    _sandhi_pool_chunked_complete("0", 0, 1);
+    _sandhi_pool_chunked_complete("\r\n", 0, 2);
+    _sandhi_pool_chunked_complete("ffffffffffffffffff\r\n", 0, 20);
+
+    # --- the seeded corpus ---
+    return fz_run("framing fuzz", 6000, &_fr_case);
+}
+
+var _ec = main();
+syscall(60, _ec);

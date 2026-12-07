@@ -1,7 +1,15 @@
-# Fuzz: sandhi_sse_parse — WHATWG Server-Sent Events stream parser (untrusted
-# event stream body). Must not crash / OOB-read / spin on multiline data, huge
-# fields, CR-only / LF-only / CRLF line endings, colon-less lines, comment lines,
-# non-numeric retry, embedded NUL, no trailing newline.
+# Fuzz: the WHATWG Server-Sent Events parser (untrusted event-stream body):
+# the incremental parser the stream drives (`_sandhi_sse_st_feed`) and the
+# one-shot `sandhi_sse_parse_a`. A seeded corpus of event streams (data /
+# event / id / retry / comment / unknown / colon-less lines, CR / LF / CRLF
+# ends, a leading BOM, NULs, long fields, blank lines) plus mutations, each
+# case with a fresh arena (1.14.1; through 1.14.0 fixed probes and
+# unstructured random bytes). The oracle: the incremental parser fed the case
+# in random pieces dispatches exactly the events, and fails at exactly the
+# point, that it does fed the case whole (a CRLF split across feeds is one
+# line end; nothing is re-parsed or lost at a piece boundary). A fault, an
+# over-read (exit 134), a broken invariant or a split that changes the events
+# fails, and fuzz/fz_driver.cyr names the case and its seed.
 # Stdlib auto-included via cyrius.cyml; sandhi modules below (single-pass order).
 
 include "src/version_str.cyr"
@@ -10,95 +18,231 @@ include "src/obs/trace.cyr"
 include "src/obs/prof.cyr"
 include "src/http/headers.cyr"
 include "src/http/sse.cyr"
+include "fuzz/fz_driver.cyr"
 
-var _fz_s = 1;
+const _SS_CAP = 40000;
+var _ss_buf = 0;
+var _ss_pend = 0;
 
-# One draw from the LCG's high bits; its low bits are short-period (`s % 256` repeats every 256).
-fn _fz_next() {
-    _fz_s = (_fz_s * 1103515245 + 12345) & 0x7fffffff;
-    return (_fz_s >> 16) & 0x7fff;
+# The digest of one feed run's events, folded per event.
+var _ss_dig = 0;
+var _ss_count = 0;
+
+fn _ss_put(b, p, s) {
+    var n = strlen(s);
+    memcpy(b + p, s, n);
+    return p + n;
 }
 
-fn _fz_fill(n, seed) {
-    var b = alloc(n + 1);
+# Append `n` bytes: printable, or (sometimes) any byte.
+fn _ss_bytes(b, p, n) {
+    var any = fz_one_in(8);
     var i = 0;
-    _fz_s = seed;
     while (i < n) {
-        var c = _fz_next() % 256;
-        # bias toward SSE-relevant bytes: ':' \n \r 'd' space
-        if ((i % 5) == 0) { var pick = _fz_next() % 6; if (pick == 0) { c = 58; } if (pick == 1) { c = 10; } if (pick == 2) { c = 13; } if (pick == 3) { c = 100; } if (pick == 4) { c = 32; } }
-        store8(b + i, c);
+        var c = 32 + fz_below(95);
+        if (any == 1) { c = fz_below(256); }
+        store8(b + p + i, c);
         i = i + 1;
     }
-    store8(b + n, 0);
-    return b;
+    return p + n;
 }
 
-fn _sse(buf, blen) {
-    var rem = alloc(8); store64(rem, 0);
-    sandhi_sse_parse(buf, blen, rem);
+# A line end: LF, CRLF or CR.
+fn _ss_eol(b, p) {
+    var k = fz_below(6);
+    if (k == 0) { return _ss_put(b, p, "\r"); }
+    if (k == 1) { return _ss_put(b, p, "\r\n"); }
+    return _ss_put(b, p, "\n");
+}
+
+# Append one line in one of its shapes.
+fn _ss_line(b, p) {
+    var shape = fz_below(14);
+    if (shape <= 3) {
+        p = _ss_put(b, p, "data:");
+        if (fz_one_in(2) == 1) { p = _ss_put(b, p, " "); }
+        var vn = fz_below(40);
+        if (fz_one_in(30) == 1) { vn = fz_below(3000); }
+        p = _ss_bytes(b, p, vn);
+    } elif (shape == 4) {
+        p = _ss_put(b, p, "event: ");
+        p = _ss_bytes(b, p, fz_below(12));
+    } elif (shape == 5) {
+        p = _ss_put(b, p, "id: ");
+        p = _ss_bytes(b, p, fz_below(10));
+        if (fz_one_in(5) == 1) { store8(b + p, 0); p = p + 1; }
+    } elif (shape == 6) {
+        p = _ss_put(b, p, "retry: ");
+        if (fz_one_in(3) == 1) { p = _ss_bytes(b, p, fz_below(6)); }
+        else {
+            var d = 1 + fz_below(20);
+            var i = 0;
+            while (i < d) { store8(b + p, 48 + fz_below(10)); p = p + 1; i = i + 1; }
+        }
+    } elif (shape == 7) {
+        p = _ss_put(b, p, ": ");
+        p = _ss_bytes(b, p, fz_below(20));
+    } elif (shape == 8) {
+        p = _ss_put(b, p, "foo: ");
+        p = _ss_bytes(b, p, fz_below(10));
+    } elif (shape == 9) {
+        p = _ss_put(b, p, "data");
+    } elif (shape == 10) {
+        p = _ss_bytes(b, p, fz_below(16));
+    }
+    # shape 11-13: a blank line (the line end alone).
+    return _ss_eol(b, p);
+}
+
+# Build case k's stream into _ss_buf; its length.
+fn _ss_build(k) {
+    var b = _ss_buf;
+    var shape = k % 5;
+    var p = 0;
+    if (fz_one_in(8) == 1) { p = _ss_put(b, p, "\xEF\xBB\xBF"); }
+    if (shape == 2) {
+        var rn = fz_below(2000);
+        var i = 0;
+        while (i < rn) {
+            var c = fz_below(256);
+            var pick = fz_below(5);
+            if (pick == 0) { c = 58; } elif (pick == 1) { c = 10; } elif (pick == 2) { c = 13; }
+            store8(b + p + i, c);
+            i = i + 1;
+        }
+        return p + rn;
+    }
+    var nl = fz_below(60);
+    if (shape == 3) { nl = 200 + fz_below(600); }
+    var l = 0;
+    while (l < nl && p < _SS_CAP - 3200) {
+        p = _ss_line(b, p);
+        l = l + 1;
+    }
+    if (shape == 1 || shape == 4) { p = fz_mutate(b, p, _SS_CAP); }
+    return p;
+}
+
+# The harness's emit fn: fold the lent event into `_ss_dig` (never kept).
+fn _ss_emit(ctx, ev) {
+    if (ev == 0) { syscall(60, 5); }
+    var nm = sandhi_sse_event_name(ev);
+    var dt = sandhi_sse_event_data(ev);
+    if (nm == 0 || dt == 0) { syscall(60, 6); }
+    var h = _ss_dig;
+    var i = 0;
+    while (load8(dt + i) != 0) { h = (h ^ load8(dt + i)) * 1099511628211; i = i + 1; }
+    i = 0;
+    while (load8(nm + i) != 0) { h = (h ^ load8(nm + i)) * 1099511628211; i = i + 1; }
+    var id = sandhi_sse_event_id(ev);
+    if (id != 0) {
+        i = 0;
+        while (load8(id + i) != 0) { h = (h ^ load8(id + i)) * 1099511628211; i = i + 1; }
+    }
+    h = (h ^ (sandhi_sse_event_retry(ev) & 0xffff)) * 1099511628211;
+    _ss_dig = h;
+    _ss_count = _ss_count + 1;
+    return 1;
+}
+
+# Feed `buf[0, n)` to a fresh incremental parser (fields capped at `max`) in
+# pieces of at most `piece` bytes (0: whole). Its digest, with the feed's
+# error folded in.
+fn _ss_run(buf, n, max, piece) {
+    _ss_dig = 0;
+    _ss_count = 0;
+    var st = _sandhi_sse_st_new(max);
+    if (st == 0) { syscall(60, 9); }
+    var pl = 0;
+    var off = 0;
+    var err = 0;
+    while (off < n && err == 0) {
+        var take = n - off;
+        if (piece > 0 && take > piece) { take = piece; }
+        memcpy(_ss_pend + pl, buf + off, take);
+        pl = pl + take;
+        off = off + take;
+        var used = _sandhi_sse_st_feed(st, _ss_pend, pl, &_ss_emit, 0);
+        if (used < 0) { err = used; }
+        elif (used > pl) { syscall(60, 7); }
+        elif (used > 0) {
+            var i = 0;
+            while (used + i < pl) { store8(_ss_pend + i, load8(_ss_pend + used + i)); i = i + 1; }
+            pl = pl - used;
+        }
+    }
+    _sandhi_sse_st_free(st);
+    return (_ss_dig ^ (err * 7919)) * 1099511628211 + _ss_count;
+}
+
+fn _ss_case(k) {
+    var n = _ss_build(k);
+    fz_mix(n);
+    var a = fz_arena();
+    var buf = fz_exact(a, _ss_buf, n);
+    if (buf == 0) { fz_mix(0 - 9); return 0; }
+    var max = n + 1;
+    if (fz_one_in(6) == 1) { max = 1 + fz_below(256); }
+    var whole = _ss_run(buf, n, max, 0);
+    var piece = 1 + fz_below(64);
+    if (fz_one_in(4) == 1) { piece = 1; }
+    if (_ss_run(buf, n, max, piece) != whole) { syscall(60, 8); }
+    fz_mix(whole);
+    # The one-shot parse of the same bytes.
+    var rem[8];
+    store64(&rem, 0);
+    var ev = sandhi_sse_parse_a(a, buf, n, &rem);
+    if (ev == 0) { fz_mix(0 - 1); return 0; }
+    if (load64(&rem) < 0 || load64(&rem) > n) { syscall(60, 4); }
+    fz_mix(vec_len(ev));
+    fz_mix(load64(&rem));
+    var i = 0;
+    while (i < vec_len(ev)) {
+        var e = vec_get(ev, i);
+        if (e == 0) { syscall(60, 3); }
+        fz_mix_cstr(sandhi_sse_event_data(e));
+        fz_mix_cstr(sandhi_sse_event_name(e));
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn _ss_probe(raw) {
+    var rem[8];
+    store64(&rem, 0);
+    return sandhi_sse_parse(raw, strlen(raw), &rem);
 }
 
 fn main() {
     alloc_init();
+    _ss_buf = alloc(_SS_CAP + 64);
+    _ss_pend = alloc(_SS_CAP + 64);
 
     # --- baseline: a well-formed event must parse ---
-    var ok = "event: msg\ndata: hello\nid: 1\n\n";
-    var rem0 = alloc(8); store64(rem0, 0);
-    sandhi_sse_parse(ok, strlen(ok), rem0);   # non-crash baseline (value not asserted)
+    var ok = _ss_probe("event: msg\ndata: hello\nid: 1\n\n");
+    if (ok == 0 || vec_len(ok) != 1) { syscall(60, 10); }
+    if (streq(sandhi_sse_event_data(vec_get(ok, 0)), "hello") != 1) { syscall(60, 11); }
 
-    # --- degenerate / boundary ---
-    _sse("", 0);
-    _sse("\n", 1);
-    _sse("\n\n", 2);
-    _sse("\r", 1);
-    _sse("\r\n\r\n", 4);
-    _sse("data", 4);                       # no colon, no newline
-    _sse("data:", 5);
-    _sse("data: x", 7);                    # no trailing newline
-    _sse(": comment only\n\n", 16);
-    _sse("nocolon line\n\n", 14);
-    _sse("data: a\rdata: b\n\n", 16);      # bare CR mid-field
-    _sse("retry: notanumber\n\n", 19);
-    _sse("retry: 99999999999999999999\n\n", 30);
-    _sse("data: line1\ndata: line2\ndata: line3\n\n", 38);   # multiline data
-    _sse("id: \x01\x02\n\n", 10);
+    # --- degenerate / boundary (must not crash) ---
+    _ss_probe("");
+    _ss_probe("\n");
+    _ss_probe("\n\n");
+    _ss_probe("\r");
+    _ss_probe("\r\n\r\n");
+    _ss_probe("data");
+    _ss_probe("data:");
+    _ss_probe("data: x");
+    _ss_probe(": comment only\n\n");
+    _ss_probe("nocolon line\n\n");
+    _ss_probe("data: a\rdata: b\n\n");
+    _ss_probe("retry: notanumber\n\n");
+    _ss_probe("retry: 99999999999999999999\n\n");
+    _ss_probe("id: \x01\x02\n\n");
+    _ss_probe("\xEF\xBB");
+    _ss_probe("\xEF\xBB\xBF");
 
-    # --- huge single field ---
-    var big = _fz_fill(9000, 3);
-    memcpy(big, "data: ", 6);
-    _sse(big, 9000);
-
-    # --- many events (count pressure) ---
-    var many = alloc(16384);
-    var mw = 0;
-    var k = 0;
-    while (k < 1000) {
-        if (mw + 16 >= 16380) { k = 1000; }
-        else { memcpy(many + mw, "data: x\nid: 1\n\n", 14); mw = mw + 14; k = k + 1; }
-    }
-    _sse(many, mw);
-
-    # --- raw / biased random of many sizes ---
-    var sizes[48];
-    store64(&sizes + 0, 1); store64(&sizes + 8, 16); store64(&sizes + 16, 128);
-    store64(&sizes + 24, 1024); store64(&sizes + 32, 8192); store64(&sizes + 40, 32768);
-    var zi = 0;
-    while (zi < 6) {
-        var sz = load64(&sizes + zi * 8);
-        var seed = 7 + sz;
-        var iter = 0;
-        while (iter < 20) {
-            var rb = _fz_fill(sz, seed);
-            _sse(rb, sz);
-            seed = seed + 2654435761;
-            iter = iter + 1;
-        }
-        zi = zi + 1;
-    }
-
-    syscall(1, 1, "sse fuzz: ok\n", 13);
-    syscall(60, 0);
+    # --- the seeded corpus ---
+    return fz_run("sse fuzz", 10000, &_ss_case);
 }
 
 var _ec = main();

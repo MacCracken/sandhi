@@ -6,11 +6,12 @@
 > [`proposals/`](proposals/README.md); bugs + consumer-coordination in
 > [`issues/`](issues/README.md). When an item ships it moves out of this file
 > (into the CHANGELOG), so everything here is still to-do. Last swept clean of
-> completed work on **2026-12-07** at 1.14.0, which opened the 1.14.x line with the pin
-> to cyrius 6.7.18 and the eight consumer-filed defects of 2026-11-02 – 11-17 (the
-> maintainer's call), so the line's first proposal item moves to 1.14.1. 1.13.6 shipped
-> every remaining 1.13.x item at once; four items found during it are at the end of
-> 1.14.x. The 1.11.x and 1.12.x lines are complete too (the 1.12.x traits item was
+> completed work on **2026-12-07** at 1.14.1, the P(-1) audit and repair sweep (the
+> maintainer's call), which also shipped the four items 1.13.6 had found; the line's first
+> proposal item, JSON-RPC batch, moves to 1.14.2. What the audit left open is the last
+> 1.14.x entry and, where it needs a stdlib verb, *Blocked on another repo*. 1.14.0 opened
+> the line with the pin to cyrius 6.7.18 and the eight consumer-filed defects of 2026-11-02
+> – 11-17. The 1.11.x, 1.12.x and 1.13.x lines are complete (the 1.12.x traits item was
 > re-scoped to the transport seam: CHANGELOG [1.12.3]). History is in the CHANGELOG.
 
 ## Context (post-fold)
@@ -39,7 +40,7 @@ is currently **cyrius 6.7.18** (since 1.14.0; the full trail is in `state.md`).
 
 ## 1.14.x — Proposals: RPC and TLS surface
 
-- **1.14.1 — JSON-RPC 2.0 batch** (`src/rpc/dispatch.cyr` + `src/rpc/mcp.cyr`):
+- **1.14.2 — JSON-RPC 2.0 batch** (`src/rpc/dispatch.cyr` + `src/rpc/mcp.cyr`):
   send an array of requests in one POST, demultiplex the responses by `id`. MCP
   tool discovery (many small calls) is the motivating use. Settle partial failure,
   notification-vs-request mixing and ordering in the proposal before coding.
@@ -50,25 +51,50 @@ is currently **cyrius 6.7.18** (since 1.14.0; the full trail is in `state.md`).
   buffers + `_sandhi_alpn_*`): a caller-supplied advertise list, per request (it
   builds on the 1.13 request-context slot, not a process-wide list).
   [Proposal](proposals/2026-06-23-tls-alpn-extensions.md).
-- **Graceful GOAWAY on h2** (`src/http/h2/response.cyr`, `dispatch.cyr`; found at
-  1.13.6). A GOAWAY fails the exchange in flight as `SANDHI_ERR_REMOTE`, even when its
-  last-stream-id says the peer will still finish that stream. Read on to the stream's
-  end when it is covered, and retire the conn after.
-- **The h2 response caps are fixed** (`src/http/h2/response.cyr`; found at 1.13.6). A
-  response header block over 16 KB (`_SANDHI_H2_HBLOCK_CAP`), or a body over 1 MiB
-  (`_SANDHI_H2_BODY_CAP`), fails as `SANDHI_ERR_PROTOCOL`, where the HTTP/1.1 path takes
-  `max_response_bytes`. Honour the request's `max_response_bytes` on h2, and size the
-  header block by what arrives.
-- **The session cache keeps an evicted entry's memory** (`src/tls_policy/session_cache.cyr`;
-  found at 1.13.6). The cache's entries and keys live on the global heap, where
-  `free_via` is a no-op, so once the cache is full each new host keeps a 16-byte entry
-  and its key (about 50 B) for the life of the process. Bounded by the eviction rate, not
-  the cache size. A freelist (`fl_alloc` / `fl_free`) owns them instead, as the HPACK
-  tables do since 1.13.6.
-- **`fuzz/json.fcyr` rarely reaches its parser's interesting paths** (found at 1.13.6
-  while moving the draws to the high bits): its random section rarely produces a key the
-  extractor matches. Seed it with the shapes it needs (a known key) ahead of the random
-  tail. (`dns` and `hpack`, filed with it, became seeded mutation corpora at 1.13.7.)
+- **1.14.5 — what the 1.14.1 audit left open** (provisional, may slip; after the three
+  proposal items above). Each is the remainder of a finding whose main fix shipped in
+  1.14.1; the finding ids are the CHANGELOG [1.14.1] ones.
+  - **`run_async` cooperative per-connection I/O** (`src/server/mod.cyr`; S2-06, P2). Each
+    connection's budget now starts at accept, so a batch of slow clients costs about one
+    `request_ms`, not one each; but reads and writes still block inside the batch, so one
+    slow client holds the loop for up to `request_ms` (a refused one for the 1 s drain, a
+    non-reading one for `idle_ms`). Park non-blocking reads and writes on the runtime's
+    epoll fd with a per-task timer.
+  - **An MCP stream answered with `application/json`** (`src/http/stream.cyr`,
+    `src/rpc/mcp.cyr`; S7-17, P2). Streamable HTTP lets a server answer a POST with one
+    JSON object instead of an event stream; `sandhi_rpc_mcp_stream` then hands the callback
+    nothing. Deliver such a body as one event (its data the body), bounded by
+    `max_response_bytes`.
+  - **The pool keeps an emptied route** (`src/http/pool.cyr`; S3-16, P3). Stale conns are
+    now reaped on every route, but a route's key (the pool's allocator) and vector (the
+    global heap) stay for the pool's life: about 150-300 B per distinct host. Deleting the
+    route reclaims nothing until route storage is freelist-backed; do both together.
+  - **daimon register / deregister are unbounded** (`src/discovery/daimon.cyr`; with
+    S7-11, P3). The lookup is bounded at 5 s since 1.14.1; bound the other two calls the
+    same way.
+  - **A pin that cannot match is accepted by the constructor** (`src/tls_policy/policy.cyr`;
+    S6-17, P3). Only a 64-hex-digit SHA-256 pin can match (it fails closed otherwise).
+    Validating at construction must stay fail-closed: a constructor that returned 0 would
+    leave a caller who skips the check with no policy at all. The policy rows that build
+    with placeholder pins (`tests/sandhi.tcyr` "abc123", "pin", "old-pin";
+    `tests/alloc.tcyr` "deadbeef") change with it.
+  - **`programs/_policy_runtime_probe.cyr` has no libssl trust-store row** (S6-03; optional,
+    moot at 2.0). The fail-closed refusal is covered offline by `tests/stream.tcyr`.
+  - **A unary MCP call whose event stream the server keeps open** (`src/rpc/mcp.cyr`; found
+    by the 1.14.1 review). The spec says a server SHOULD close the stream after its
+    response; one that does not holds the call until it closes or a registered `total_ms`
+    ends it. Read the stream incrementally and stop at the matching response event.
+  - **mDNS lookups bind 5353 beside the resident responder** (`src/discovery/local.cyr`;
+    found by the 1.14.1 review). With `SO_REUSEADDR` the kernel may hand a unicast datagram
+    meant for avahi / systemd-resolved to sandhi's socket during its 500 ms window. Weigh
+    one-shot queries from an ephemeral port (RFC 6762 §5.1, answered by unicast) against
+    the QU/QM behaviour the rows pin.
+  - **New surface, held for a consumer ask** (CLAUDE.md: small and earned surface; listed so
+    they are not lost): `sandhi_sse_event_data_len` for SSE data holding a NUL (S6-14; the
+    data is a NUL-terminated string, cut at a NUL); a per-lookup allocator for discovery,
+    `sandhi_resolver_lookup_a` / `sandhi_discovery_chain_resolve_a` (S7-20; the `_a`
+    resolvers keep each lookup's results in the resolver's allocator); and a way for a
+    pooled server's caller to wait for its in-flight workers after a stop (S2-10).
 
 ## 1.15.x — Proposals: client egress
 
@@ -146,6 +172,15 @@ move a sandhi pin.
 
 ## Blocked on another repo (no line until it moves)
 
+- **Stdlib asks from the 1.14.1 audit** ([`issues/2026-12-07-stdlib-asks-from-the-1-14-1-audit.md`](issues/2026-12-07-stdlib-asks-from-the-1-14-1-audit.md)).
+  Six stdlib verbs sandhi must not reimplement: a DNS lookup with a deadline on Windows
+  (`total_ms` does not bound DNS there, S4-25); `net_conf_scan` / `net_is_localhost` public
+  and an IPv6 text parser (sandhi calls the private scanners and carries its own parser
+  meanwhile); a timed lock or trylock (closes the h2 shared-conn wait's last window); an
+  allocation-failure hook for `fl_alloc` and `vec` (gives S5-19(b) a regression row); an
+  atomic `thread_local_alloc`; and an inactivity timeout for native TLS I/O beside its
+  deadline (so `read_ms` / `write_ms` also apply over TLS when `total_ms` is set). Each
+  takes a patch on the open line once its cyrius release ships.
 - **Daimon resolver context: auth token + timeouts** (`src/discovery/daimon.cyr`).
   The resolver ctx reserves a +8 slot (held 0) for an auth token / per-request
   timeouts, but daimon's registry contract defines no auth surface, and its
@@ -168,7 +203,7 @@ move a sandhi pin.
   probes were wrong; see that CHANGELOG entry).
 - **Test-unit include lists are partial by design.** `tests/h2.tcyr` includes
   `h2/dispatch.cyr` but not `client.cyr`, so it compiles with unreachable undefined
-  refs (23 reported on 6.6.15); `sandhi.tcyr` / `rpc.tcyr` carry one each. Not a
+  refs (22 at 1.14.1); `sandhi.tcyr`, `rpc.tcyr` and `server.tcyr` carry one each. Not a
   defect (the refusing linker proves them unreachable), but the noise can hide a
   new warning. Complete the lists only if it does, watching the per-program fixup
   cap (architecture/001).
@@ -179,9 +214,10 @@ move a sandhi pin.
 - **Fuzz-corpus expansion.** Add harnesses as new parse surfaces land; each
   proposal above that parses wire input (batch responses, merge-patch documents,
   `Set-Cookie`, the CONNECT response) brings its own `fuzz/*.fcyr`. The server's
-  request-header readers got theirs at 1.13.2 (`fuzz/server_request.fcyr`). Other
-  candidates: Huffman-decode direct, the h2 frame header, the WebDriver / Appium /
-  MCP envelope extract.
+  request-header readers got theirs at 1.13.2 (`fuzz/server_request.fcyr`); 1.14.1 added
+  the server's chunked decoder, the client's framed read, the streaming chunked decoder,
+  the h2 frame reader and the mDNS answer parser, and RPC envelope paths in `json.fcyr`.
+  Another candidate: Huffman decoding on its own.
 - **Native client vs `openssl s_server -tls1_2` on the Ed25519 fixture —
   unverified.** The 1.10.7 session-cache investigation saw the native client fail
   that handshake (`-3`) with the cache off. Not reproduced or root-caused; it may be

@@ -1,0 +1,281 @@
+# Fuzz: _sandhi_stream_decode_chunked_into — the client's streaming chunked
+# decoder, shared by the stream and the download (untrusted response body),
+# and the resumable header-block search `_sandhi_stream_headers_end_from`
+# (1.14.1; S7-15: neither had a harness). A seeded corpus of chunked bodies
+# (1-byte to 4 KiB chunks, hex in either case, extensions, whitespace before
+# them, CRLF or LF line ends, trailers) whole, truncated, mutated, or with a
+# size line that can never parse (`zz`), each fed in random pieces through a
+# small output buffer. The oracle: the pieces and the output room change
+# nothing (the bytes decoded and the outcome are those of one whole pass); a
+# valid body decodes to exactly its payload and ends; a truncated one decodes
+# a prefix of it and waits for more; a `zz` size line is refused, never
+# waited on. A fault, an over-read (exit 134) or a broken oracle fails, and
+# fuzz/fz_driver.cyr names the case and its seed.
+# Stdlib auto-included via cyrius.cyml; sandhi modules below (single-pass order).
+
+include "src/version_str.cyr"
+include "src/error.cyr"
+include "src/obs/trace.cyr"
+include "src/obs/prof.cyr"
+include "src/http/headers.cyr"
+include "src/http/url.cyr"
+include "src/tls_policy/session_cache.cyr"
+include "src/http/conn.cyr"
+include "src/tls_policy/policy.cyr"
+include "src/tls_policy/fingerprint.cyr"
+include "src/tls_policy/apply.cyr"
+include "src/http/response.cyr"
+include "src/net/resolve.cyr"
+include "src/http/client.cyr"
+include "src/http/pool.cyr"
+include "src/http/h2/huffman.cyr"
+include "src/http/h2/hpack.cyr"
+include "src/http/h2/frame.cyr"
+include "src/http/h2/conn.cyr"
+include "src/http/h2/request.cyr"
+include "src/http/h2/response.cyr"
+include "src/http/h2/pool_glue.cyr"
+include "src/http/h2/dispatch.cyr"
+include "src/http/sse.cyr"
+include "src/http/stream.cyr"
+include "src/tls_policy/alpn.cyr"
+include "src/rpc/json.cyr"
+include "src/main.cyr"
+include "fuzz/fz_driver.cyr"
+
+const _SC_CAP = 90000;
+var _sc_buf = 0;
+var _sc_payload = 0;
+var _sc_plen = 0;
+var _sc_out = 0;
+var _sc_olen = 0;
+
+# The case's kind: 0 valid, 1 truncated, 2 a `zz` size line, 3 mutated.
+var _sc_kind = 0;
+
+fn _sc_put(b, p, s) {
+    var n = strlen(s);
+    memcpy(b + p, s, n);
+    return p + n;
+}
+
+fn _sc_eol(b, p) {
+    if (fz_one_in(8) == 1) { return _sc_put(b, p, "\n"); }
+    return _sc_put(b, p, "\r\n");
+}
+
+# Append `v` in hex, in a random case, with (sometimes) leading zeros.
+fn _sc_hex(b, p, v) {
+    var digits[24];
+    var nd = 0;
+    var x = v;
+    if (x == 0) { store8(&digits, 48); nd = 1; }
+    while (x > 0) {
+        var d = x & 15;
+        var c = 48 + d;
+        if (d >= 10) {
+            c = 87 + d;
+            if (fz_one_in(2) == 1) { c = 55 + d; }
+        }
+        store8(&digits + nd, c);
+        nd = nd + 1;
+        x = x >> 4;
+    }
+    if (fz_one_in(10) == 1) { p = _sc_put(b, p, "00"); }
+    while (nd > 0) {
+        nd = nd - 1;
+        store8(b + p, load8(&digits + nd));
+        p = p + 1;
+    }
+    return p;
+}
+
+# A size line's tail: whitespace, an extension, the line end.
+fn _sc_size_tail(b, p) {
+    if (fz_one_in(6) == 1) { p = _sc_put(b, p, " "); }
+    if (fz_one_in(4) == 1) {
+        p = _sc_put(b, p, ";ext");
+        if (fz_one_in(2) == 1) { p = _sc_put(b, p, "=v"); }
+    }
+    return _sc_eol(b, p);
+}
+
+# Build case k's body into _sc_buf (its payload in _sc_payload); its length.
+fn _sc_build(k) {
+    var b = _sc_buf;
+    _sc_kind = 0;
+    var shape = k % 6;
+    var plen = fz_below(3000);
+    if (fz_one_in(10) == 1) { plen = fz_below(20000); }
+    var i = 0;
+    while (i < plen) { store8(_sc_payload + i, fz_below(256)); i = i + 1; }
+    _sc_plen = plen;
+    var maxc = 1;
+    var pick = fz_below(5);
+    if (pick == 1) { maxc = 8; } elif (pick == 2) { maxc = 64; } elif (pick == 3) { maxc = 512; } elif (pick == 4) { maxc = 4096; }
+    var bad_at = 0 - 1;
+    if (shape == 4) { bad_at = fz_below(8); }
+    var p = 0;
+    var off = 0;
+    var nchunk = 0;
+    while (off < plen && p < _SC_CAP - 5000) {
+        var left = plen - off;
+        var cs = 1 + fz_below(maxc);
+        if (cs > left) { cs = left; }
+        if (nchunk == bad_at) {
+            p = _sc_put(b, p, "zz\r\n");
+            _sc_kind = 2;
+        }
+        p = _sc_hex(b, p, cs);
+        p = _sc_size_tail(b, p);
+        memcpy(b + p, _sc_payload + off, cs);
+        p = p + cs;
+        p = _sc_eol(b, p);
+        off = off + cs;
+        nchunk = nchunk + 1;
+    }
+    _sc_plen = off;
+    if (shape == 4 && _sc_kind != 2) {
+        p = _sc_put(b, p, "zz\r\n");
+        _sc_kind = 2;
+    }
+    p = _sc_put(b, p, "0");
+    p = _sc_size_tail(b, p);
+    if (fz_one_in(4) == 1) { p = _sc_put(b, p, "X-Trailer: v\r\n"); }
+    p = _sc_eol(b, p);
+    if (shape == 2) {
+        _sc_kind = 1;
+        p = fz_below(p + 1);
+    }
+    if (shape == 1 || shape == 5) {
+        _sc_kind = 3;
+        p = fz_mutate(b, p, _SC_CAP);
+    }
+    return p;
+}
+
+# Decode `buf[0, n)` fed in pieces of at most `piece` bytes (0: whole) through
+# an output buffer of `room` bytes, collecting what is decoded in _sc_out.
+# The outcome: 0 the terminal chunk was reached, 1 more bytes are wanted,
+# 2 malformed.
+fn _sc_run(buf, n, piece, room) {
+    _sc_olen = 0;
+    var in_sb = _sandhi_sb_new_fl(n + 16, 64);
+    var out_sb = _sandhi_sb_new_fl(room, room);
+    if (in_sb == 0 || out_sb == 0) { syscall(60, 9); }
+    var state[16];
+    store64(&state, 0 - 1);
+    store64(&state + 8, 0);
+    var off = 0;
+    var outcome = 1;
+    while (off < n && outcome == 1) {
+        var take = n - off;
+        if (piece > 0 && take > piece) { take = piece; }
+        if (_sandhi_sb_append(in_sb, buf + off, take) != 0) { syscall(60, 8); }
+        off = off + take;
+        loop {
+            var b0 = _sandhi_sb_len(in_sb);
+            var rc = _sandhi_stream_decode_chunked_into(in_sb, &state, out_sb);
+            var ol = _sandhi_sb_len(out_sb);
+            if (ol > room) { syscall(60, 7); }
+            if (ol > 0) {
+                if (_sc_olen + ol > _SC_CAP) { syscall(60, 6); }
+                memcpy(_sc_out + _sc_olen, _sandhi_sb_ptr(out_sb), ol);
+                _sc_olen = _sc_olen + ol;
+                store64(out_sb + SANDHI_SB_OFF_LEN, 0);
+            }
+            if (rc == 0 - 1) { outcome = 2; break; }
+            if (rc != 0) { syscall(60, 5); }
+            if (_sandhi_chunk_done(&state) == 1) { outcome = 0; break; }
+            if (_sandhi_sb_len(in_sb) == b0 && ol == 0) { break; }
+        }
+    }
+    _sandhi_sb_free(in_sb);
+    _sandhi_sb_free(out_sb);
+    return outcome;
+}
+
+# FNV-1a over the collected output and the outcome.
+fn _sc_digest(outcome) {
+    var h = 1469598103934665603;
+    var i = 0;
+    while (i < _sc_olen) { h = (h ^ load8(_sc_out + i)) * 1099511628211; i = i + 1; }
+    return (h ^ outcome) * 1099511628211 + _sc_olen;
+}
+
+# The header-block search resumed after each piece finds what one search
+# of the whole finds.
+fn _sc_head_search(buf, n) {
+    var whole = _sandhi_sb_new_fl(n + 16, n + 16);
+    var part = _sandhi_sb_new_fl(n + 16, 64);
+    if (whole == 0 || part == 0) { syscall(60, 9); }
+    _sandhi_sb_append(whole, buf, n);
+    var want = _sandhi_stream_headers_end_from(whole, 0);
+    var got = 0 - 1;
+    var scan = 0;
+    var off = 0;
+    while (off < n && got < 0) {
+        var take = 1 + fz_below(32);
+        if (take > n - off) { take = n - off; }
+        _sandhi_sb_append(part, buf + off, take);
+        off = off + take;
+        got = _sandhi_stream_headers_end_from(part, scan);
+        scan = _sandhi_sb_len(part) - 3;
+        if (scan < 0) { scan = 0; }
+    }
+    if (got != want) { syscall(60, 4); }
+    _sandhi_sb_free(whole);
+    _sandhi_sb_free(part);
+    fz_mix(want);
+    return 0;
+}
+
+fn _sc_case(k) {
+    var n = _sc_build(k);
+    fz_mix(n);
+    var a = fz_arena();
+    var buf = fz_exact(a, _sc_buf, n);
+    if (buf == 0) { fz_mix(0 - 9); return 0; }
+    var whole = _sc_run(buf, n, 0, 65536);
+    var wd = _sc_digest(whole);
+    if (_sc_kind == 0) {
+        if (whole != 0) { syscall(60, 10); }
+        if (_sc_olen != _sc_plen || memeq(_sc_out, _sc_payload, _sc_plen) != 1) { syscall(60, 11); }
+    }
+    if (_sc_kind == 1) {
+        if (whole == 2) { syscall(60, 12); }
+        if (_sc_olen > _sc_plen || memeq(_sc_out, _sc_payload, _sc_olen) != 1) { syscall(60, 13); }
+    }
+    if (_sc_kind == 2 && whole != 2) { syscall(60, 14); }
+    var piece = 1 + fz_below(200);
+    if (fz_one_in(4) == 1) { piece = 1; }
+    var room = 1 + fz_below(64);
+    var parts = _sc_run(buf, n, piece, room);
+    if (parts != whole || _sc_digest(parts) != wd) { syscall(60, 15); }
+    fz_mix(wd);
+    _sc_head_search(buf, n);
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    _sc_buf = alloc(_SC_CAP + 64);
+    _sc_payload = alloc(_SC_CAP + 64);
+    _sc_out = alloc(_SC_CAP + 64);
+
+    # --- baseline: a valid body decodes ---
+    var ok = "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+    var a0 = fz_arena();
+    var b0 = fz_exact(a0, ok, strlen(ok));
+    if (_sc_run(b0, strlen(ok), 0, 64) != 0) { syscall(60, 20); }
+    if (_sc_olen != 11 || memeq(_sc_out, "hello world", 11) != 1) { syscall(60, 21); }
+    # --- a `zz` size line is refused, not waited on ---
+    var zz = "zz\r\n0\r\n\r\n";
+    if (_sc_run(zz, strlen(zz), 1, 8) != 2) { syscall(60, 22); }
+
+    # --- the seeded corpus ---
+    return fz_run("stream_chunk fuzz", 10000, &_sc_case);
+}
+
+var _ec = main();
+syscall(60, _ec);

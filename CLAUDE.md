@@ -41,7 +41,7 @@ Project was scaffolded with `cyrius init sandhi` on 2026-04-24. **Do not manuall
 ```bash
 cyrius deps                                                # resolve stdlib deps
 cyrius build programs/smoke.cyr build/sandhi-smoke        # build (link proof, native TLS — no flag)
-cyrius test tests/sandhi.tcyr                              # unit tests — run each suite: sandhi / h2 / alloc / rpc .tcyr (backend-agnostic; no -D)
+cyrius test tests/sandhi.tcyr                              # unit tests — run each suite: sandhi / h2 / alloc / rpc / server / client / h2_live / stream / discovery .tcyr (backend-agnostic; no -D)
 cyrius lint src/*.cyr                                      # static checks
 CYRIUS_DCE=1 cyrius build programs/smoke.cyr build/sandhi-smoke  # release-parity build
 cyrius build -D CYRIUS_TLS_LIBSSL programs/smoke.cyr build/sandhi-smoke-libssl  # deprecated libssl opt-in
@@ -148,7 +148,8 @@ genuinely isn't in that subset — not that regeneration failed.
 
 ### Closeout Pass (before minor/major bump)
 
-1. Full test suite — every `.tcyr` green (`sandhi` / `h2` / `alloc` / `rpc`), on Linux
+1. Full test suite — every `.tcyr` green (`sandhi` / `h2` / `alloc` / `rpc` / `server` /
+   `client` / `h2_live` / `stream` / `discovery`), on Linux
    and on CI's macOS and Windows jobs (Windows runs the suites built with
    `cyrius build --win`; `wine build/win/<suite>-tests.exe` reproduces it locally)
 2. `cyrius lint src/*.cyr` — no unaddressed findings

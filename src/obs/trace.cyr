@@ -18,6 +18,19 @@
 # attribute surface (no `sakshi_span_attr` ships). Span names carry
 # the context callers need (e.g. `sandhi.http.GET.example.com`).
 # This is an upstream API shape, not a sandhi stub.
+#
+# Threads (1.14.1): sakshi's span stack is ONE process-wide stack with a
+# single-threaded contract, and sandhi's request paths run on many threads at
+# once. So sandhi traces one thread at a time: the first thread to begin a span
+# while tracing is on owns sandhi's tracing until its outermost span ends, and
+# a span another thread begins meanwhile is not traced (begin and end are no-ops
+# there). Every end pops only a span its own begin pushed, so turning tracing
+# off or on while a request is in flight never pops a span sandhi did not push
+# (an application's own) and never leaves one behind. Through 1.14.0 every
+# thread pushed and popped the shared stack: eight traced request threads
+# crashed the process, and two drifted its depth for good. An application that
+# opens sakshi spans of its own on another thread while a traced sandhi call is
+# in flight still shares the stack with it (sakshi's contract, not sandhi's).
 
 # Opt-in flag. Default 0 = every span call is a no-op; sandhi stays
 # silent. Consumers that want spans call sandhi_trace_enable(1) once
@@ -26,6 +39,12 @@
 # application that uses sakshi for its own app-level events isn't
 # flooded with sandhi-internal ENTER/EXIT noise it didn't ask for.
 var _sandhi_trace_enabled = 0;
+# Thread id of the thread whose spans sandhi has on sakshi's stack, 0 if none.
+var _sandhi_trace_owner = 0;
+# The owning thread's open sandhi_trace_begin calls.
+var _sandhi_trace_lvl = 0;
+# Bit i set: the owner's begin at nesting level i pushed a sakshi span.
+var _sandhi_trace_pushed = 0;
 
 fn sandhi_trace_enable(on): i64 {
     _sandhi_trace_enabled = on;
@@ -36,19 +55,59 @@ fn sandhi_trace_enabled(): i64 {
     return _sandhi_trace_enabled;
 }
 
-fn sandhi_trace_begin(name): i64 {
-    if (_sandhi_trace_enabled == 0) { return 0; }
-    sakshi_span_enter(name, strlen(name));
+# Push a sakshi span for the owning thread's begin at nesting level `lvl` when
+# tracing is on, recording in `_sandhi_trace_pushed` whether it was pushed
+# (sakshi refuses a span when its 16-deep stack is full).
+fn _sandhi_trace_push(name, lvl): i64 {
+    if (_sandhi_trace_enabled == 0 || name == 0 || lvl >= 63) { return 0; }
+    if (sakshi_span_enter(name, strlen(name)) == 0) {
+        _sandhi_trace_pushed = _sandhi_trace_pushed | (1 << lvl);
+    }
     return 0;
 }
 
+# Begin a span. Only the thread that owns sandhi's tracing pushes one (see the
+# module header); every other thread's begin is a no-op. Off and unowned (the
+# default) costs two global loads.
+fn sandhi_trace_begin(name): i64 {
+    if (_sandhi_trace_enabled == 0 && _sandhi_trace_owner == 0) { return 0; }
+    var me = gettid();
+    var owner = _sandhi_trace_owner;
+    if (owner == me) {
+        var lvl = _sandhi_trace_lvl;
+        _sandhi_trace_push(name, lvl);
+        _sandhi_trace_lvl = lvl + 1;
+        return 0;
+    }
+    if (owner != 0 || _sandhi_trace_enabled == 0) { return 0; }
+    if (atomic_cas(&_sandhi_trace_owner, 0, me) != 1) { return 0; }
+    _sandhi_trace_lvl = 1;
+    _sandhi_trace_pushed = 0;
+    _sandhi_trace_push(name, 0);
+    return 0;
+}
+
+# End the span the matching begin opened: pop it if that begin pushed one, and
+# give up ownership when the owner's outermost span ends. A no-op on any thread
+# that does not own sandhi's tracing, whatever the flag says now.
 fn sandhi_trace_end(): i64 {
-    if (_sandhi_trace_enabled == 0) { return 0; }
-    sakshi_span_exit();
+    if (_sandhi_trace_owner == 0) { return 0; }
+    var me = gettid();
+    if (_sandhi_trace_owner != me) { return 0; }
+    var lvl = _sandhi_trace_lvl - 1;
+    if (lvl < 0) { lvl = 0; }
+    _sandhi_trace_lvl = lvl;
+    if (lvl < 63 && ((_sandhi_trace_pushed >> lvl) & 1) == 1) {
+        _sandhi_trace_pushed = _sandhi_trace_pushed ^ (1 << lvl);
+        sakshi_span_exit();
+    }
+    if (lvl == 0) {
+        _sandhi_trace_pushed = 0;
+        atomic_cas(&_sandhi_trace_owner, me, 0);
+    }
     return 0;
 }
 
 fn sandhi_trace_depth(): i64 {
     return sakshi_span_depth();
 }
-

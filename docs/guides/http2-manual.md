@@ -93,23 +93,30 @@ Since 1.13.6:
   header list larger than the peer's `SETTINGS_MAX_HEADER_LIST_SIZE` is refused before
   anything is sent (`SANDHI_ERR_PROTOCOL`, with a message), and the conn carries on.
 - **Timeouts.** The `_auto` path applies the request's own `read_ms`, `write_ms` and
-  `total_ms` to its exchange; a timeout fails as `SANDHI_ERR_TIMEOUT`. The manual verb
-  (`sandhi_h2_request_a`) keeps whatever timeouts the conn's socket has.
+  `total_ms` to its exchange; a timeout fails as `SANDHI_ERR_TIMEOUT`. Since 1.14.1
+  `total_ms` covers the whole `_auto` request on h2: the promotion (DNS, TLS handshake,
+  preface and SETTINGS), the wait for a shared conn, and every frame read and write, over
+  TLS too. The manual verb (`sandhi_h2_request_a`) keeps whatever timeouts the conn's
+  socket has.
 - **Failure retires the conn.** An exchange that fails after its request reached the
-  wire (a timeout, a protocol error, a GOAWAY) marks the conn dead and closes it; the
-  pool's next take drops it. A peer's `RST_STREAM` ends only that stream, and the conn
-  stays.
+  wire (a timeout, a protocol error, a failed write, a refused stream) marks the conn dead
+  and closes it; the pool's next take passes it over. A peer's `RST_STREAM` ends only that
+  stream, and the conn stays. Since 1.14.1 `_auto` sends a request again, on another conn
+  or HTTP/1.1, when it never reached the wire, when the server says it did not process it
+  (a GOAWAY below its stream, `REFUSED_STREAM`), when the conn's stream ids ran out, or
+  when it is idempotent and its pooled conn was closed while idle.
+- **GOAWAY.** A graceful GOAWAY (`NO_ERROR`) whose last-stream-id covers the stream in
+  flight lets it finish; the conn is retired after it (1.14.1). Any other GOAWAY fails the
+  exchange.
+- **Response size.** The header block grows as it arrives, up to 64 KiB; the body grows up
+  to the request's `max_response_bytes` on the `_auto` path (256 KiB when unset) and to
+  1 MiB on the manual verb. Past either it fails as `SANDHI_ERR_PROTOCOL` with a message
+  (1.14.1; through 1.14.0 both were fixed, at 16 KB and 1 MiB).
+- **Interim responses and trailers.** 1xx responses (such as 103 Early Hints) are
+  discarded; trailers are merged after the same filtering as on HTTP/1.1, and cannot
+  change the status (1.14.1).
 - **Push is off.** The preface's SETTINGS carry `ENABLE_PUSH = 0`, and a `PUSH_PROMISE`
   fails the exchange.
-
-## Limitations of the h2 path
-
-- **GOAWAY fails the exchange in flight,** even when its last-stream-id says the peer
-  will still finish it (roadmap 1.14.x).
-- **Response caps are fixed:** a header block over 16 KB, or a body over 1 MiB, fails
-  as `SANDHI_ERR_PROTOCOL` (roadmap 1.14.x).
-
-The h2 path serves RPC traffic where neither applies.
 
 ## When to choose the h2 path
 

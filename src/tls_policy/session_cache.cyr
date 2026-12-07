@@ -16,9 +16,11 @@
 # Cache shape:
 #   - Process-wide singleton (init on first use)
 #   - Map<key_cstr → entry_ptr>; the map's value pointer is an entry
-#     struct (16 bytes, allocated in default_alloc) holding:
+#     struct (24 bytes, a lib/freelist.cyr block since 1.14.1) holding:
 #         offset  0  session_ptr   (SSL_SESSION* — refcount-bumped)
 #         offset  8  last_used_ms  (monotonic clock_now_ms())
+#         offset 16  key           (the map's copy of the key, also a
+#                                   freelist block)
 #     The entry struct gives 1.4.0 a place to track per-entry state
 #     (TTL + LRU) without forking the map shape.
 #   - Key: `<sni_host>|<hook_fp_hex>|<cred_digest_hex>` — hook
@@ -30,10 +32,12 @@
 #   - SSL_SESSION* entries are owned by the cache (refcount-bumped
 #     by `tls_get_session`); released via `tls_session_free` on
 #     replacement / eviction.
-#   - Allocator: `default_alloc()` — sessions + entry structs are
-#     process-wide singletons that outlive any per-request arena
-#     (same shape as the pool's `_hsv_req_buf` and the HPACK static
-#     table). Entry structs are `free_via`'d on eviction.
+#   - Allocator: entries and keys are `fl_alloc` blocks, freed when the
+#     entry leaves the cache (replaced keys reuse their entry). 1.14.1:
+#     through 1.14.0 both came from `default_alloc()`, where `free_via`
+#     is a no-op, so every eviction past `max_size` kept its entry and
+#     key (about 70 B) for the life of the process, and every eviction
+#     and clear also built a vector of every key on the global heap.
 #
 # Opt-in: default-OFF. Consumers call `sandhi_session_cache_enable(1)`
 # once at process start. When disabled, lookup always returns 0 and
@@ -113,17 +117,45 @@ var _sandhi_session_cache_evict_count     = 0;   # 1.4.0 — LRU evictions
 var _sandhi_session_cache_age_evict_count = 0;   # 1.4.0 — age evictions
 # The cache's mutex, published once by `_sandhi_session_cache_mutex`.
 var _sandhi_session_cache_mtx = 0;
+# Session references the cache has released (`_sandhi_session_cache_release`).
+var _sandhi_session_cache_released = 0;
 
-# Entry struct layout — 16 bytes
+# Release one session reference the cache owns, and count it.
+fn _sandhi_session_cache_release(sess): i64 {
+    if (sess == 0) { return 0; }
+    tls_session_free(sess);
+    atomic_fetch_add(&_sandhi_session_cache_released, 1);
+    return 0;
+}
+
+# Entry struct layout — 24 bytes (see the module header)
 fn _sandhi_session_entry_session(entry): i64 { return load64(entry); }
 fn _sandhi_session_entry_last_used_ms(entry): i64 { return load64(entry + 8); }
 
-fn _sandhi_session_entry_new(session, now_ms): i64 {
-    var entry = alloc_via(default_alloc(), 16);
+# A new entry holding `session` and a copy of the cstr `key`, or 0 on OOM.
+fn _sandhi_session_entry_new(session, now_ms, key): i64 {
+    var klen = strlen(key);
+    var entry = fl_alloc(24);
     if (entry == 0) { return 0; }
+    var kcopy = fl_alloc(klen + 1);
+    if (kcopy == 0) { fl_free(entry); return 0; }
+    memcpy(kcopy, key, klen + 1);
     store64(entry, session);
     store64(entry + 8, now_ms);
+    store64(entry + 16, kcopy);
     return entry;
+}
+
+# The map's key for an entry.
+fn _sandhi_session_entry_key(entry): i64 { return load64(entry + 16); }
+
+# Release an entry that has left the map: its session, its key, itself.
+fn _sandhi_session_entry_drop(entry): i64 {
+    _sandhi_session_cache_release(_sandhi_session_entry_session(entry));
+    var k = _sandhi_session_entry_key(entry);
+    if (k != 0) { fl_free(k); }
+    fl_free(entry);
+    return 0;
 }
 
 fn _sandhi_session_entry_touch(entry, now_ms): i64 {
@@ -284,44 +316,40 @@ fn _sandhi_session_cache_key_into(buf, sni_host, hook_fp, cred_digest): i64 {
     return n + 34;
 }
 
+# The oldest entry the eviction scan has seen.
+var _sandhi_session_cache_scan_entry = 0;
+
+# `map_iter` callback: keep the entry with the smallest `last_used_ms`.
+fn _sandhi_session_cache_scan_oldest(key, entry): i64 {
+    if (entry == 0) { return 0; }
+    var cur = _sandhi_session_cache_scan_entry;
+    if (cur == 0 || _sandhi_session_entry_last_used_ms(entry) < _sandhi_session_entry_last_used_ms(cur)) {
+        _sandhi_session_cache_scan_entry = entry;
+    }
+    return 0;
+}
+
 # 1.4.0 — walk all entries, find the key whose entry has the
 # smallest `last_used_ms`, and evict it. Releases the SSL_SESSION*
 # (via tls_session_free), deletes the key from the map, and frees
 # the entry struct. Used by `store` when the cache is at
 # `max_size`. No-op if the map is empty. The caller holds the
-# cache's lock.
+# cache's lock, under which alone `_sandhi_session_cache_scan_entry`
+# is written. Returns 1 when an entry was evicted, 0 when there was
+# none to evict.
 fn _sandhi_session_cache_evict_oldest(): i64 {
     if (_sandhi_session_cache_map == 0) { return 0; }
-    var keys = map_keys(_sandhi_session_cache_map);
-    var n = vec_len(keys);
-    if (n == 0) { return 0; }
-    var oldest_key = 0;
-    var oldest_ms = 0;
-    var first = 1;
-    var i = 0;
-    while (i < n) {
-        var k = vec_get(keys, i);
-        var entry = map_get(_sandhi_session_cache_map, k);
-        if (entry != 0) {
-            var lu = _sandhi_session_entry_last_used_ms(entry);
-            if (first == 1 || lu < oldest_ms) {
-                oldest_ms = lu;
-                oldest_key = k;
-                first = 0;
-            }
-        }
-        i = i + 1;
-    }
-    if (oldest_key == 0) { return 0; }
-    var victim = map_get(_sandhi_session_cache_map, oldest_key);
-    if (victim != 0) {
-        var sess = _sandhi_session_entry_session(victim);
-        if (sess != 0) { tls_session_free(sess); }
-        map_delete(_sandhi_session_cache_map, oldest_key);
-        free_via(default_alloc(), victim);
-        _sandhi_session_cache_evict_count = _sandhi_session_cache_evict_count + 1;
-    }
-    return 0;
+    # 1.14.1 — a walk of the map's slots, where `map_keys` built a vector of
+    # every key on the global heap for each eviction.
+    _sandhi_session_cache_scan_entry = 0;
+    map_iter(_sandhi_session_cache_map, &_sandhi_session_cache_scan_oldest);
+    var victim = _sandhi_session_cache_scan_entry;
+    _sandhi_session_cache_scan_entry = 0;
+    if (victim == 0) { return 0; }
+    map_delete(_sandhi_session_cache_map, _sandhi_session_entry_key(victim));
+    _sandhi_session_entry_drop(victim);
+    _sandhi_session_cache_evict_count = _sandhi_session_cache_evict_count + 1;
+    return 1;
 }
 
 # Lookup a cached session for (sni_host, hook_fp, cred_digest).
@@ -388,10 +416,8 @@ fn _sandhi_session_cache_lookup_locked(key): i64 {
     if (now - last_used > _sandhi_session_cache_max_age_ms) {
         # Stale entry — server has likely rotated session-ticket
         # keys. Evict + return miss.
-        var sess = _sandhi_session_entry_session(entry);
-        if (sess != 0) { tls_session_free(sess); }
         map_delete(_sandhi_session_cache_map, key);
-        free_via(default_alloc(), entry);
+        _sandhi_session_entry_drop(entry);
         _sandhi_session_cache_age_evict_count = _sandhi_session_cache_age_evict_count + 1;
         _sandhi_session_cache_miss_count = _sandhi_session_cache_miss_count + 1;
         return 0;
@@ -411,14 +437,30 @@ fn _sandhi_session_cache_lookup_locked(key): i64 {
 # this is a NEW key (no prior entry to replace), evict the
 # entry with the oldest `last_used_ms` to make room.
 #
-# No-op when disabled / cache uninitialized / session is 0.
+# A no-op for session 0. Any other session is the cache's from here: one
+# it does not keep (the cache disabled, no host or one over 255 bytes, no
+# lock) is released at once.
+#
+# 1.14.1 — those returns used to keep nothing and release nothing: one
+# SSL_SESSION reference lost per connection whose store met them, as when
+# another thread disabled the cache between the open's enabled() check and
+# this call (S3-13).
 fn sandhi_session_cache_store(sni_host, hook_fp, cred_digest, session): i64 {
-    if (_sandhi_session_cache_enabled == 0) { return 0; }
-    if (sni_host == 0 || session == 0) { return 0; }
+    if (session == 0) { return 0; }
+    if (_sandhi_session_cache_enabled == 0 || sni_host == 0) {
+        _sandhi_session_cache_release(session);
+        return 0;
+    }
     var key[290];
-    if (_sandhi_session_cache_key_into(&key, sni_host, hook_fp, cred_digest) < 0) { return 0; }
+    if (_sandhi_session_cache_key_into(&key, sni_host, hook_fp, cred_digest) < 0) {
+        _sandhi_session_cache_release(session);
+        return 0;
+    }
     var mx = _sandhi_session_cache_lock();
-    if (mx == 0) { return 0; }
+    if (mx == 0) {
+        _sandhi_session_cache_release(session);
+        return 0;
+    }
     _sandhi_session_cache_store_locked(&key, session);
     _sandhi_session_cache_unlock(mx);
     return 0;
@@ -426,8 +468,17 @@ fn sandhi_session_cache_store(sni_host, hook_fp, cred_digest, session): i64 {
 
 # The store's body, by cache key (the caller's buffer: a new entry gets
 # its own copy). The caller holds the cache's lock.
+#
+# 1.14.1 — storing the session an entry already holds (a TLS 1.2 resumption
+# hands back the same SSL_SESSION, one reference up) kept both references for
+# one entry, so it was never freed; the caller's is released now. And a new
+# key evicts until the cache is under `max_size`, not one entry, so a lowered
+# max takes effect (S3-13).
 fn _sandhi_session_cache_store_locked(key, session): i64 {
-    if (_sandhi_session_cache_map == 0) { return 0; }
+    if (_sandhi_session_cache_map == 0) {
+        _sandhi_session_cache_release(session);
+        return 0;
+    }
     var now = clock_now_ms();
     var prior = map_get(_sandhi_session_cache_map, key);
     if (prior != 0) {
@@ -435,31 +486,29 @@ fn _sandhi_session_cache_store_locked(key, session): i64 {
         # old session pointer. Doesn't count against eviction
         # since the slot count is unchanged.
         var old_sess = _sandhi_session_entry_session(prior);
-        if (old_sess != 0 && old_sess != session) {
-            tls_session_free(old_sess);
+        if (old_sess == session) {
+            _sandhi_session_cache_release(session);
+        } elif (old_sess != 0) {
+            _sandhi_session_cache_release(old_sess);
         }
         store64(prior, session);
         store64(prior + 8, now);
         return 0;
     }
-    # New key — check if we need to evict to stay within bounds.
-    if (map_size(_sandhi_session_cache_map) >= _sandhi_session_cache_max_size) {
-        _sandhi_session_cache_evict_oldest();
+    # New key — evict until it fits within the bound.
+    while (map_size(_sandhi_session_cache_map) >= _sandhi_session_cache_max_size) {
+        if (_sandhi_session_cache_evict_oldest() == 0) { break; }
     }
-    var entry = _sandhi_session_entry_new(session, now);
-    var klen = strlen(key);
-    var hkey = alloc_via(default_alloc(), klen + 1);
-    if (entry == 0 || hkey == 0) {
+    var entry = _sandhi_session_entry_new(session, now, key);
+    if (entry == 0) {
         # OOM allocating the entry struct or the key. Release the
         # caller's session (we promised ownership transfer); return.
-        tls_session_free(session);
+        _sandhi_session_cache_release(session);
         return 0;
     }
-    memcpy(hkey, key, klen + 1);
-    if (map_set_a(default_alloc(), _sandhi_session_cache_map, hkey, entry) != 0) {
+    if (map_set_a(default_alloc(), _sandhi_session_cache_map, _sandhi_session_entry_key(entry), entry) != 0) {
         # The map could not grow: release what this store took.
-        free_via(default_alloc(), entry);
-        tls_session_free(session);
+        _sandhi_session_entry_drop(entry);
     }
     return 0;
 }
@@ -485,7 +534,7 @@ fn sandhi_session_cache_miss_count(): i64 {
 
 # 1.4.0 — drop every cached session and free entry structs.
 # Releases each `SSL_SESSION*` via `tls_session_free` and frees
-# the entry struct via `free_via(default_alloc(), ...)`. Useful
+# the entry struct and its key (freelist blocks, 1.14.1). Useful
 # on logout / context-rotation / shutdown. Counters are NOT
 # reset — call `_reset_stats()` for that.
 fn sandhi_session_cache_clear(): i64 {
@@ -496,22 +545,17 @@ fn sandhi_session_cache_clear(): i64 {
     return 0;
 }
 
+# `map_iter` callback for the clear: release one entry (the map itself is
+# cleared after the walk, so the slot is not read again).
+fn _sandhi_session_cache_drop_cb(key, entry): i64 {
+    if (entry != 0) { _sandhi_session_entry_drop(entry); }
+    return 0;
+}
+
 # The clear's body. The caller holds the cache's lock.
 fn _sandhi_session_cache_clear_locked(): i64 {
     if (_sandhi_session_cache_map == 0) { return 0; }
-    var keys = map_keys(_sandhi_session_cache_map);
-    var n = vec_len(keys);
-    var i = 0;
-    while (i < n) {
-        var k = vec_get(keys, i);
-        var entry = map_get(_sandhi_session_cache_map, k);
-        if (entry != 0) {
-            var sess = _sandhi_session_entry_session(entry);
-            if (sess != 0) { tls_session_free(sess); }
-            free_via(default_alloc(), entry);
-        }
-        i = i + 1;
-    }
+    map_iter(_sandhi_session_cache_map, &_sandhi_session_cache_drop_cb);
     map_clear(_sandhi_session_cache_map);
     return 0;
 }

@@ -50,8 +50,9 @@
 # the brk/fdlopen repeated-request crash) are both fixed in cyrius
 # 6.1.19 (see CHANGELOG [1.4.5] + architecture/004), so the opt-in is
 # now crash-safe and native reaches public hosts. libssl stays
-# deprecated; policy-bearing connections still route through it until
-# native TLS-policy enforcement lands.
+# deprecated and retires at 2.0. Native has enforced every TLS policy
+# (trust store, mTLS, SPKI pin) since 1.6.0; on libssl an SPKI pin and a
+# trust-store policy fail closed (`apply.cyr`).
 
 # Switch the active backend to native. Returns 0 on success, -1 if the
 # native stack was not compiled in (only possible under the deprecated
@@ -72,13 +73,17 @@ fn sandhi_tls_backend(): i64 {
 }
 
 # 1 if the native stack is compiled in (so `sandhi_tls_use_native`
-# succeeds), else 0. Probes without permanently changing the active
-# backend (saves + restores it).
+# succeeds), else 0: only a `-D CYRIUS_TLS_LIBSSL` build leaves it out.
+#
+# 1.14.1 — answered from the build, never by writing the backend. It set
+# the process-wide backend to native and back to probe, so an open on
+# another thread in between ran on the wrong backend, and a policy's
+# `pin_available()` check could see one backend while its open used the
+# other (S6-18).
 fn sandhi_tls_native_available(): i64 {
-    var cur = tls_get_backend();
-    var rc = tls_set_backend(TLS_BACKEND_NATIVE);
-    if (rc != 0) { return 0; }
-    tls_set_backend(cur);
+    #ifndef CYRIUS_TLS_LIBSSL
     return 1;
+    #endif
+    return 0;
 }
 

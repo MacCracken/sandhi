@@ -13,12 +13,33 @@
 #     the TX rejects it — source != group — so it falls to the unconnected RX);
 #     the group-join means it ALSO catches a multicast answer.
 #   - Opt-in (QM — `sandhi_discovery_local_mc_resolver`, 1.5.5): plain-IN query;
-#     the responder multicasts its answer to the group, caught on the RX.
+#     the responder multicasts its answer to the group, caught on the RX. Its TX
+#     is bound to 5353 too (1.14.1): a query from any other port is a legacy
+#     one (§6.7), which a responder answers by unicast to that port — where the
+#     TX, closed right after sending, never read it.
 #
 # Both bounded by SO_RCVTIMEO (500 ms) so a missing responder doesn't hang the
 # chain. Query ID = 0 (RFC 6762 §18.1 — responses carry ID 0; match by name).
 # QTYPE = A. IP_MULTICAST_TTL for the outgoing query is 255 (RFC 6762 §11;
 # link-scope is enforced by the group address, not the TTL).
+#
+# Matching (1.14.1): a datagram answers only when it is a response (QR=1,
+# opcode 0, rcode 0) carrying an A record whose owner is the name asked for,
+# or a CNAME target reached from it; its question section, which a response
+# should not have (§6), is skipped rather than required. Through 1.14.0 the
+# unicast DNS parser judged each datagram against the question in the
+# datagram itself, so another host's Known-Answer query (QR=0, a question and
+# its cached answer) for a different name came back as this name's address,
+# while a conformant answer (no question) was refused. The parse allocates
+# nothing (its scratch is on the stack): through 1.14.0 every datagram's
+# parse cost global heap, about 63 KB for a crafted one.
+#
+# Sharing 5353 (1.14.1): both sockets set SO_REUSEADDR as well as
+# SO_REUSEPORT, so they bind beside a resident responder (avahi-daemon,
+# systemd-resolved) that set only SO_REUSEADDR; through 1.14.0 that bind
+# failed and every lookup missed in 0 ms. A bind that still fails logs one
+# sakshi WARN, the first time, so "cannot listen" is told apart from "no
+# answer".
 #
 # Reference: RFC 6762 (Multicast DNS). RFC 6763 (DNS-SD service-by-type
 # browsing) is a distinct feature class; this is a `<name>.local` name resolver
@@ -35,6 +56,8 @@ const _SANDHI_MDNS_TIMEOUT_MS = 500;
 # loop filters by name; the total-time bound is the SO_RCVTIMEO deadline.
 const _SANDHI_MDNS_MC_TTL = 255;
 const _SANDHI_MDNS_MC_MAX_RECV = 8;
+# Set once the bind-failure warning has been logged.
+var _sandhi_local_bind_warned = 0;
 
 # Build a `<name>.local` cstr in `a`. If `name` already ends in
 # `.local` (case-insensitive), the input is dup'd into `a`; otherwise
@@ -132,42 +155,208 @@ fn _sandhi_discovery_local_ctx_new_a(a): i64 {
 # installs a source-address filter, so a socket connected to the group
 # drops every answer (responders send from their own unicast IP, not the
 # group). The fix is a TWO-SOCKET split:
-#   - RX socket: UNCONNECTED, bound to 5353 + SO_REUSEPORT + group-joined.
-#     `sock_recv` (sys_read) on an unconnected bound socket delivers the
-#     next datagram from ANY source — so it sees the answer.
+#   - RX socket: UNCONNECTED, bound to 5353 + SO_REUSEADDR + SO_REUSEPORT +
+#     group-joined. `sock_recv` (sys_read) on an unconnected bound socket
+#     delivers the next datagram from ANY source — so it sees the answer.
 #   - TX socket: connected to the group, used only to send the query
-#     (sys_write needs a connected socket).
+#     (sys_write needs a connected socket), bound to 5353 the same way.
 # 1.6.12 extends this to the default QU resolver: for a QU query the answer
 # is UNICAST to the query's source port, so the TX is bound to 5353 (the RX
-# port, via SO_REUSEPORT) — the reply lands on 5353 where the unconnected RX
-# listens; the connected TX's source-filter rejects it (source != group), so
-# it falls to RX. Loopback live tests (tests/sandhi.tcyr discovery/local/mc_qm
-# + qu_unicast) exercise both RX paths end-to-end so this can't silently
+# port) — the reply lands on 5353 where the unconnected RX listens; the
+# connected TX's source-filter rejects it (source != group), so it falls to
+# RX. Loopback live tests (tests/sandhi.tcyr discovery/local/mc_qm +
+# qu_unicast) exercise both RX paths end-to-end so this can't silently
 # regress again.
 
-# Open the RX (receive) socket: unconnected, SO_REUSEPORT, bound to `port`,
-# joined to `group` on interface `iface` (0 = INADDR_ANY = default iface).
-# Parametrized so the loopback live test can drive the exact same code on an
-# isolated group/port over the loopback interface. Returns the fd, or -1 on
-# any failure (incl. AGNOS, where the net multicast helpers return -1).
+# Let `fd` share its port with the host's mDNS responder: SO_REUSEADDR (what
+# avahi-daemon and systemd-resolved set; not on Windows, where the stdlib's
+# sock_reuse is SO_EXCLUSIVEADDRUSE) and SO_REUSEPORT. -1 when SO_REUSEPORT
+# cannot be set.
+fn _sandhi_local_share_port(fd): i64 {
+    #ifndef CYRIUS_TARGET_WIN
+    sock_reuse(fd);
+    #endif
+    if (sock_reuseport(fd) < 0) { return 0 - 1; }
+    return 0;
+}
+
+# Log, the first time only, that port `port` could not be bound.
+fn _sandhi_local_bind_failed(port): i64 {
+    if (atomic_cas(&_sandhi_local_bind_warned, 0, 1) != 1) { return 0; }
+    var msg = "sandhi mdns: cannot bind the mDNS port; local lookups miss";
+    var val[24];
+    var n = fmt_int_buf(port, &val);
+    sakshi_log_kv(SK_WARN, msg, strlen(msg), "port", 4, &val, n);
+    return 0;
+}
+
+# Open the RX (receive) socket: unconnected, SO_REUSEADDR + SO_REUSEPORT,
+# bound to `port`, joined to `group` on interface `iface` (0 = INADDR_ANY =
+# default iface). Parametrized so the loopback live test can drive the exact
+# same code on an isolated group/port over the loopback interface. Returns the
+# fd, or -1 on any failure (incl. AGNOS, where the net multicast helpers
+# return -1).
 fn _sandhi_local_mc_rx_open(group, port, iface): i64 {
     var fd_tag, fd = udp_socket();
     if (is_err_result(fd_tag) == 1) { return 0 - 1; }
-    if (sock_reuseport(fd) < 0) { sock_close(fd); return 0 - 1; }
-    if (is_err_result(sock_bind(fd, 0, port)) == 1) { sock_close(fd); return 0 - 1; }
+    if (_sandhi_local_share_port(fd) < 0) { sock_close(fd); return 0 - 1; }
+    if (is_err_result(sock_bind(fd, 0, port)) == 1) {
+        sock_close(fd);
+        _sandhi_local_bind_failed(port);
+        return 0 - 1;
+    }
     if (net_join_multicast(fd, group, iface) < 0) { sock_close(fd); return 0 - 1; }
     _sandhi_conn_set_timeout_ms(fd, _SANDHI_MDNS_TIMEOUT_MS, _SANDHI_SO_RCVTIMEO);
     return fd;
 }
 
+# 1 when the name at `off` of the packet `buf` (`blen` bytes; compression
+# pointers followed, within the resolver's hop budget) is the uncompressed
+# wire-format name `want` (`wlen` bytes, root label included), ASCII letters
+# compared case-insensitively. 0 on a mismatch or a malformed name.
+fn _sandhi_local_name_is(buf, blen, off, want, wlen): bool {
+    var oc[8];
+    var lc[8];
+    var hc[8];
+    var lab[64];
+    store64(&oc, off);
+    store64(&hc, 0);
+    var wi = 0;
+    loop {
+        if (_sandhi_resolve_read_label(buf, blen, &oc, &lab, &lc, &hc) < 0) { return false; }
+        if (wi >= wlen) { return false; }
+        var l = load64(&lc);
+        if (load8(want + wi) != l) { return false; }
+        if (l == 0) { return true; }
+        if (wi + 1 + l > wlen) { return false; }
+        var i = 0;
+        while (i < l) {
+            var x = load8(&lab + i);
+            var y = load8(want + wi + 1 + i);
+            if (x >= 65 && x <= 90) { x = x + 32; }
+            if (y >= 65 && y <= 90) { y = y + 32; }
+            if (x != y) { return false; }
+            i = i + 1;
+        }
+        wi = wi + 1 + l;
+    }
+    return false;
+}
+
+# Copy the name at `off` of the packet `buf` into `out` (256 bytes) as an
+# uncompressed wire-format name, root label included; its length, or -1 when
+# it is malformed or longer than 255 bytes.
+fn _sandhi_local_name_copy(buf, blen, off, out): i64 {
+    var oc[8];
+    var lc[8];
+    var hc[8];
+    var lab[64];
+    store64(&oc, off);
+    store64(&hc, 0);
+    var w = 0;
+    loop {
+        if (_sandhi_resolve_read_label(buf, blen, &oc, &lab, &lc, &hc) < 0) { return 0 - 1; }
+        var l = load64(&lc);
+        if (w + 1 + l > 255) { return 0 - 1; }
+        store8(out + w, l);
+        memcpy(out + w + 1, &lab, l);
+        w = w + 1 + l;
+        if (l == 0) { return w; }
+    }
+    return 0 - 1;
+}
+
+# The IPv4 address (network byte order, as sock_connect takes it) an mDNS
+# datagram `buf` (`blen` bytes) answers for the name `want` (uncompressed wire
+# format, `wlen` bytes, root label included; 0 = the name of the datagram's
+# own first question), or -1. Only a response counts (QR=1, opcode 0, rcode 0;
+# RFC 6762 §18), whatever its ID (§18.1); its questions are skipped; an A
+# record (class IN, the cache-flush bit ignored) answers when its owner is the
+# wanted name, or a CNAME target reached from it (at most
+# _SANDHI_RESOLVE_MAX_CNAME_HOPS hops); the records of every section are
+# searched. Every read is bounds-checked; nothing is allocated.
+fn _sandhi_local_mdns_answer(buf, blen, want, wlen): i64 {
+    if (buf == 0 || blen < 12) { return 0 - 1; }
+    var s: [u8] = 0;
+    slice_set(&s, buf, blen);
+    if ((s[2] & 0x80) == 0) { return 0 - 1; }
+    if ((s[2] & 0x78) != 0) { return 0 - 1; }
+    if ((s[3] & 0x0F) != 0) { return 0 - 1; }
+    var qd = _sandhi_resolve_be16(&s, 4);
+    var nrr = _sandhi_resolve_be16(&s, 6) + _sandhi_resolve_be16(&s, 8) + _sandhi_resolve_be16(&s, 10);
+    if (nrr == 0) { return 0 - 1; }
+    var cur[256];
+    var cl = 0;
+    if (want != 0) {
+        if (wlen <= 0 || wlen > 255) { return 0 - 1; }
+        memcpy(&cur, want, wlen);
+        cl = wlen;
+    }
+    var off = 12;
+    var qi = 0;
+    while (qi < qd) {
+        if (qi == 0 && want == 0) {
+            cl = _sandhi_local_name_copy(buf, blen, off, &cur);
+            if (cl < 0) { return 0 - 1; }
+        }
+        off = _sandhi_resolve_skip_name(buf, blen, off);
+        if (off < 0 || off + 4 > blen) { return 0 - 1; }
+        off = off + 4;
+        qi = qi + 1;
+    }
+    if (cl <= 0) { return 0 - 1; }
+    var hops = 0;
+    while (hops <= _SANDHI_RESOLVE_MAX_CNAME_HOPS) {
+        var cname = 0 - 1;
+        var p = off;
+        var i = 0;
+        while (i < nrr) {
+            var owner = p;
+            p = _sandhi_resolve_skip_name(buf, blen, p);
+            if (p < 0 || p + 10 > blen) { return 0 - 1; }
+            var rtype = _sandhi_resolve_be16(&s, p);
+            var rclass = _sandhi_resolve_be16(&s, p + 2) & 0x7FFF;
+            var rdlen = _sandhi_resolve_be16(&s, p + 8);
+            p = p + 10;
+            if (p + rdlen > blen) { return 0 - 1; }
+            if (rclass == 1 && (rtype == _SANDHI_RR_A || (rtype == _SANDHI_RR_CNAME && cname < 0))) {
+                if (_sandhi_local_name_is(buf, blen, owner, &cur, cl) == 1) {
+                    if (rtype == _SANDHI_RR_CNAME) {
+                        cname = p;
+                    } elif (rdlen == 4) {
+                        return s[p] | (s[p + 1] << 8) | (s[p + 2] << 16) | (s[p + 3] << 24);
+                    }
+                }
+            }
+            p = p + rdlen;
+            i = i + 1;
+        }
+        if (cname < 0) { return 0 - 1; }
+        cl = _sandhi_local_name_copy(buf, blen, cname, &cur);
+        if (cl < 0) { return 0 - 1; }
+        hops = hops + 1;
+    }
+    return 0 - 1;
+}
+
 # Recv-loop on an already-open RX socket: read datagrams (unconnected → from
-# any source), parse each with `expected_id`, return the first A record whose
-# answer-name matches the question (the parser enforces both). Bounded by the
-# SO_RCVTIMEO deadline + a hard attempt cap (a group-joined socket can see
-# unrelated group traffic). Returns the IPv4 address or 0 on miss/OOM.
-fn _sandhi_local_mc_recv_match(a, fd, expected_id): i64 {
-    var rbuf = alloc_via(a, _SANDHI_RESOLVE_BUF_SIZE);
-    if (rbuf == 0) { return 0; }
+# any source) and return the address the first one answers for `qname` (a
+# dotted cstr; 0 = each datagram's own first question), per
+# `_sandhi_local_mdns_answer`. Bounded by the SO_RCVTIMEO deadline + a hard
+# attempt cap (a group-joined socket sees unrelated group traffic). The
+# datagram buffer (an mDNS packet is at most 9000 bytes, RFC 6762 §17) and
+# the parse's scratch are on the stack, so no datagram costs `a` or the global
+# heap anything. Returns the IPv4 address or 0 on miss.
+fn _sandhi_local_mc_recv_for(a, fd, qname): i64 {
+    var want[256];
+    var wp = 0;
+    var wlen = 0;
+    if (qname != 0) {
+        wlen = _sandhi_resolve_encode_labels(qname, &want);
+        if (wlen < 0) { return 0; }
+        wp = &want;
+    }
+    var rbuf[9000];
     var deadline = clock_now_ns() + _SANDHI_MDNS_TIMEOUT_MS * 1000000;
     var ip = 0;
     var done = 0;
@@ -177,12 +366,12 @@ fn _sandhi_local_mc_recv_match(a, fd, expected_id): i64 {
         if (clock_now_ns() >= deadline) {
             done = 1;
         } else {
-            var rr_tag, rlen = sock_recv(fd, rbuf, _SANDHI_RESOLVE_BUF_SIZE);
+            var rr_tag, rlen = sock_recv(fd, &rbuf, 9000);
             if (is_err_result(rr_tag) == 1) {
                 done = 1;
             } else {
                 if (rlen > 0) {
-                    var got = _sandhi_resolve_parse_response(rbuf, rlen, expected_id);
+                    var got = _sandhi_local_mdns_answer(&rbuf, rlen, wp, wlen);
                     if (got != (0 - 1)) { ip = got; done = 1; }
                 }
             }
@@ -191,14 +380,23 @@ fn _sandhi_local_mc_recv_match(a, fd, expected_id): i64 {
     return ip;
 }
 
+# The 1.5.5 recv-loop's shape, kept for its callers: each datagram is judged
+# against its own first question (`_sandhi_local_mc_recv_for` with no name).
+# `expected_id` is ignored — an mDNS reader ignores the ID (RFC 6762 §18.1).
+# The resolvers match the name they asked for instead.
+fn _sandhi_local_mc_recv_match(a, fd, expected_id): i64 {
+    return _sandhi_local_mc_recv_for(a, fd, 0);
+}
+
 # 1.6.12 — shared two-socket mDNS query. RX is UNCONNECTED (bound 5353 +
-# SO_REUSEPORT + group-joined) so it sees the answer from ANY source; TX is
-# connected to the group, send-only (sock_send/sys_write needs a connected
-# socket). `qclass_hi` picks QU (0x80 — request a unicast answer) or QM (0x00 —
-# responder multicasts). `tx_port` binds the TX source port: 5353 (REUSEPORT,
-# alongside RX) for QU so the unicast reply lands on RX's port; 0 = ephemeral for
-# QM (whose reply is multicast to the group regardless). id=0 per RFC 6762 §18.1.
-# Returns the IPv4 address, or 0 on miss / OOM / unsupported (AGNOS → rx_open -1).
+# SO_REUSEADDR + SO_REUSEPORT + group-joined) so it sees the answer from ANY
+# source; TX is connected to the group, send-only (sock_send/sys_write needs a
+# connected socket). `qclass_hi` picks QU (0x80 — request a unicast answer) or
+# QM (0x00 — responder multicasts). `tx_port` binds the TX source port: 5353
+# (alongside RX) so a QU reply lands on RX's port and a QM query is not a
+# legacy one (both resolvers pass 5353 since 1.14.1); 0 = ephemeral. id=0 per
+# RFC 6762 §18.1. Returns the IPv4 address, or 0 on miss / OOM / unsupported
+# (AGNOS → rx_open -1).
 fn _sandhi_local_query_2sock_a(a, name, qclass_hi, tx_port): i64 {
     if (name == 0) { return 0; }
     if (_SANDHI_MDNS_GROUP == 0) {
@@ -206,9 +404,8 @@ fn _sandhi_local_query_2sock_a(a, name, qclass_hi, tx_port): i64 {
     }
     var qname = _sandhi_local_qname_a(a, name);
     if (qname == 0) { return 0; }
-    var qbuf = alloc_via(a, _SANDHI_RESOLVE_BUF_SIZE);
-    if (qbuf == 0) { return 0; }
-    var qlen = _sandhi_local_build_query_cls(0, qname, qbuf, qclass_hi);
+    var qbuf[512];
+    var qlen = _sandhi_local_build_query_cls(0, qname, &qbuf, qclass_hi);
     if (qlen < 0) { return 0; }
 
     var rx = _sandhi_local_mc_rx_open(_SANDHI_MDNS_GROUP, _SANDHI_MDNS_PORT, 0);
@@ -218,11 +415,8 @@ fn _sandhi_local_query_2sock_a(a, name, qclass_hi, tx_port): i64 {
     if (is_err_result(tx_tag) == 1) {
         net_drop_multicast(rx, _SANDHI_MDNS_GROUP, 0); sock_close(rx); return 0;
     }
-    # QU binds TX to 5353 (REUSEPORT, alongside RX) so the responder's unicast
-    # reply lands on port 5353 where the unconnected RX listens. QM (tx_port=0)
-    # leaves TX ephemeral — its reply is multicast to the group → RX sees it anyway.
     if (tx_port != 0) {
-        if (sock_reuseport(tx) < 0) {
+        if (_sandhi_local_share_port(tx) < 0) {
             sock_close(tx); net_drop_multicast(rx, _SANDHI_MDNS_GROUP, 0); sock_close(rx); return 0;
         }
         if (is_err_result(sock_bind(tx, 0, tx_port)) == 1) {
@@ -234,13 +428,13 @@ fn _sandhi_local_query_2sock_a(a, name, qclass_hi, tx_port): i64 {
     if (is_err_result(cr_tag) == 1) {
         sock_close(tx); net_drop_multicast(rx, _SANDHI_MDNS_GROUP, 0); sock_close(rx); return 0;
     }
-    var sr_tag, sr = sock_send(tx, qbuf, qlen);
+    var sr_tag, sr = sock_send(tx, &qbuf, qlen);
     sock_close(tx);
     if (is_err_result(sr_tag) == 1) {
         net_drop_multicast(rx, _SANDHI_MDNS_GROUP, 0); sock_close(rx); return 0;
     }
 
-    var ip = _sandhi_local_mc_recv_match(a, rx, 0);
+    var ip = _sandhi_local_mc_recv_for(a, rx, qname);
     net_drop_multicast(rx, _SANDHI_MDNS_GROUP, 0);
     sock_close(rx);
     return ip;
@@ -265,6 +459,20 @@ fn _sandhi_local_query(name): i64 {
     return _sandhi_local_query_a(default_alloc(), name);
 }
 
+# The service a lookup of `name` answered with `ip`, allocated from `a`: its
+# name a copy of `name` (1.14.1: it was the caller's pointer), its host the
+# `.local` name, its port 0 (an mDNS address record names no port) and its
+# address `ip`. 0 on OOM.
+fn _sandhi_local_service_a(a, name, ip): i64 {
+    var qname = _sandhi_local_qname_a(a, name);
+    if (qname == 0) { return 0; }
+    var nl = strlen(name);
+    var ncopy = alloc_via(a, nl + 1);
+    if (ncopy == 0) { return 0; }
+    memcpy(ncopy, name, nl + 1);
+    return sandhi_service_new_a(a, ncopy, qname, 0, ip);
+}
+
 # Resolver callback. Reads the Allocator from ctx (0 → default) and
 # threads it through the query + service-build path.
 fn _sandhi_local_lookup(ctx, name): i64 {
@@ -276,14 +484,15 @@ fn _sandhi_local_lookup(ctx, name): i64 {
     }
     var ip = _sandhi_local_query_a(a, name);
     if (ip == 0) { return 0; }
-    var qname = _sandhi_local_qname_a(a, name);
-    if (qname == 0) { return 0; }
-    return sandhi_service_new_a(a, name, qname, 0, ip);
+    return _sandhi_local_service_a(a, name, ip);
 }
 
 # Build the mDNS resolver backed by `a`. Both the resolver wrapper and
-# its ctx are allocated from `a`; the lookup callback also routes its
-# transient + service-struct allocations through `a`. Returns 0 on OOM.
+# its ctx are allocated from `a`, and the lookup callback routes every
+# lookup's allocations (the query name and the returned service) there
+# too: `a` must outlive the resolver and must not be reset while the
+# resolver is in use (a reset frees the resolver the chain still calls
+# through). Returns 0 on OOM.
 fn sandhi_discovery_local_resolver_a(a): i64 {
     var ctx = _sandhi_discovery_local_ctx_new_a(a);
     if (ctx == 0) { return 0; }
@@ -298,7 +507,8 @@ fn sandhi_discovery_local_resolver(): i64 {
 # 1.6.12: the default resolver now joins the multicast group (two-socket
 # receive — the 1.5.4 connect()-filter fix), so it shares the QM resolver's
 # AGNOS limitation; report unavailable there (it would always miss). Linux/macOS
-# unchanged (1, wired since 0.9.3).
+# unchanged (1, wired since 0.9.3). A port that cannot be bound at lookup
+# time is logged (see the module header), not reported here.
 fn sandhi_discovery_local_available(): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
     return 0;
@@ -313,12 +523,13 @@ fn sandhi_discovery_local_available(): i64 {
 # bit and multicast their answer to 224.0.0.251:5353.
 # ================================================================
 
-# Multicast (QM) query: plain-IN ID=0 query (responder multicasts), TX ephemeral.
-# Byte-identical to the 1.5.5 implementation — now shares the two-socket helper
-# with the default QU path. Returns the IPv4 address or 0 on miss / OOM /
-# unsupported (AGNOS → rx_open -1).
+# Multicast (QM) query: plain-IN ID=0 query (responder multicasts). Shares the
+# two-socket helper with the default QU path; since 1.14.1 its TX is bound to
+# 5353 as QU's is, so responders treat it as a multicast query rather than a
+# legacy one answered by unicast to a closed port. Returns the IPv4 address or
+# 0 on miss / OOM / unsupported (AGNOS → rx_open -1).
 fn _sandhi_local_query_mc_a(a, name): i64 {
-    return _sandhi_local_query_2sock_a(a, name, 0x00, 0);
+    return _sandhi_local_query_2sock_a(a, name, 0x00, _SANDHI_MDNS_PORT);
 }
 
 fn _sandhi_local_query_mc(name): i64 {
@@ -336,15 +547,14 @@ fn _sandhi_local_lookup_mc(ctx, name): i64 {
     }
     var ip = _sandhi_local_query_mc_a(a, name);
     if (ip == 0) { return 0; }
-    var qname = _sandhi_local_qname_a(a, name);
-    if (qname == 0) { return 0; }
-    return sandhi_service_new_a(a, name, qname, 0, ip);
+    return _sandhi_local_service_a(a, name, ip);
 }
 
-# Opt-in multicast (QM) mDNS resolver (1.5.5). Same resolver/ctx shape as
-# `sandhi_discovery_local_resolver_a`, but the lookup sends a plain-IN query and
-# relies on the responder multicasting its answer. Use this — or chain it after
-# the default QU resolver — for responders that only multicast. Returns 0 on OOM.
+# Opt-in multicast (QM) mDNS resolver (1.5.5). Same resolver/ctx shape — and
+# the same allocator contract — as `sandhi_discovery_local_resolver_a`, but the
+# lookup sends a plain-IN query and relies on the responder multicasting its
+# answer. Use this — or chain it after the default QU resolver — for
+# responders that only multicast. Returns 0 on OOM.
 fn sandhi_discovery_local_mc_resolver_a(a): i64 {
     var ctx = _sandhi_discovery_local_ctx_new_a(a);
     if (ctx == 0) { return 0; }

@@ -101,8 +101,15 @@ fn _sandhi_resp_new(status, body_ptr, body_len, headers, err_kind): i64 {
 
 # Error-response shortcut from `a`. Headers is always an empty block
 # (never 0) so downstream code can iterate without null-checking.
+#
+# 1.14.1 — 0 when the header block does not fit. The struct was built with a
+# 0 header block whenever `a` could fit its 48 bytes but not the block's
+# 128-byte data, breaking the promise above; the accessors read a 0 response
+# as INTERNAL.
 fn _sandhi_resp_err_a(a, err_kind): i64 {
-    return _sandhi_resp_new_a(a, 0, 0, 0, sandhi_headers_new_a(a), err_kind);
+    var h = sandhi_headers_new_a(a);
+    if (h == 0) { return 0; }
+    return _sandhi_resp_new_a(a, 0, 0, 0, h, err_kind);
 }
 
 fn _sandhi_resp_err(err_kind): i64 {
@@ -121,6 +128,36 @@ fn _sandhi_resp_err_msg_a(a, err_kind, msg): i64 {
 
 fn _sandhi_resp_err_msg(err_kind, msg): i64 {
     return _sandhi_resp_err_msg_a(default_alloc(), err_kind, msg);
+}
+
+# The default max_response_bytes, 256 KB.
+const _SANDHI_HTTP_RESP_BUF_SIZE = 262144;
+
+# The message of a response refused for its size, in `a`, or 0 on OOM:
+# "http: the response exceeds max_response_bytes (<max>)", or with the
+# Content-Length it declared when it did. 1.14.0 (selah: the kind alone is
+# PROTOCOL, the kind a malformed response gets). In this module since
+# 1.14.1, where the h2 receive reaches it too.
+#
+# 1.14.1 — 0 when any part did not fit, rather than the message with that part
+# missing.
+fn _sandhi_http_cap_msg_a(a, declared, max): i64 {
+    var sb = str_builder_new_a(a);
+    if (sb == 0) { return 0; }
+    var bad = 0;
+    if (declared >= 0) {
+        bad = bad | str_builder_add_cstr_a(a, sb, "http: the response declares Content-Length ");
+        bad = bad | str_builder_add_int_a(a, sb, declared);
+        bad = bad | str_builder_add_cstr_a(a, sb, ", over max_response_bytes (");
+    } else {
+        bad = bad | str_builder_add_cstr_a(a, sb, "http: the response exceeds max_response_bytes (");
+    }
+    bad = bad | str_builder_add_int_a(a, sb, max);
+    bad = bad | str_builder_add_cstr_a(a, sb, ")");
+    if (bad != 0) { return 0; }
+    var b = str_builder_build_a(a, sb);
+    if (b == 0) { return 0; }
+    return str_data(b);
 }
 
 # Parse status line. Returns the int status code, or 0 on malformed.
@@ -334,6 +371,22 @@ fn _sandhi_resp_trailer_forbidden(name): bool {
     if (_sandhi_resp_streq_ci(name, "Cookie") == 1)              { return true; }
     if (_sandhi_resp_streq_ci(name, "Proxy-Authorization") == 1) { return true; }
     if (_sandhi_resp_streq_ci(name, "Proxy-Authenticate") == 1)  { return true; }
+    # 1.14.1 — the rest of RFC 7230 §4.1.2's list (RFC 9110 §6.5.1): the
+    # fields that say how to process the content, response control data and
+    # the authentication challenge. They were merged, so a 302 whose only
+    # Location came in the trailers was followed, and a trailer Content-Type
+    # was what callers read as the content type.
+    if (_sandhi_resp_streq_ci(name, "Content-Encoding") == 1)    { return true; }
+    if (_sandhi_resp_streq_ci(name, "Content-Type") == 1)        { return true; }
+    if (_sandhi_resp_streq_ci(name, "Content-Range") == 1)       { return true; }
+    if (_sandhi_resp_streq_ci(name, "Location") == 1)            { return true; }
+    if (_sandhi_resp_streq_ci(name, "Retry-After") == 1)         { return true; }
+    if (_sandhi_resp_streq_ci(name, "Age") == 1)                 { return true; }
+    if (_sandhi_resp_streq_ci(name, "Expires") == 1)             { return true; }
+    if (_sandhi_resp_streq_ci(name, "Date") == 1)                { return true; }
+    if (_sandhi_resp_streq_ci(name, "Vary") == 1)                { return true; }
+    if (_sandhi_resp_streq_ci(name, "Warning") == 1)             { return true; }
+    if (_sandhi_resp_streq_ci(name, "WWW-Authenticate") == 1)    { return true; }
     return false;
 }
 
@@ -403,28 +456,61 @@ fn _sandhi_resp_merge_trailers(buf, blen, start, headers): i64 {
     return _sandhi_resp_merge_trailers_a(default_alloc(), buf, blen, start, headers);
 }
 
-# 1 if the headers block declares Transfer-Encoding: chunked.
-fn _sandhi_resp_is_chunked(headers): bool {
-    var te = sandhi_headers_get(headers, "Transfer-Encoding");
-    if (te == 0) { return false; }
+# 1 when the last transfer coding in the Transfer-Encoding value `v` is
+# `chunked`. The value is a comma-separated list (RFC 9112 §6.1); empty
+# elements are skipped, and each element's coding name is the token after
+# its leading whitespace, compared without case (RFC 9112 §7). Parameters
+# (`;...`, quoted strings included) never end an element. 1.14.1
+fn _sandhi_resp_te_chunked_last(v): bool {
+    if (v == 0) { return false; }
+    var last_s = 0;
+    var last_n = 0;
     var i = 0;
-    while (load8(te + i) != 0) {
-        if (load8(te + i) == 99
-          && load8(te + i + 1) == 104
-          && load8(te + i + 2) == 117
-          && load8(te + i + 3) == 110
-          && load8(te + i + 4) == 107
-          && load8(te + i + 5) == 101
-          && load8(te + i + 6) == 100) {
-            return true;
+    loop {
+        while (load8(v + i) == 32 || load8(v + i) == 9) { i = i + 1; }
+        var s = i;
+        while (_sandhi_hdr_tchar(load8(v + i)) == 1) { i = i + 1; }
+        if (i > s) {
+            last_s = s;
+            last_n = i - s;
         }
+        var q = 0;
+        while (load8(v + i) != 0 && (q == 1 || load8(v + i) != 44)) {
+            var c = load8(v + i);
+            if (q == 1 && c == 92 && load8(v + i + 1) != 0) {
+                i = i + 1;
+            } elif (c == 34) {
+                q = 1 - q;
+            }
+            i = i + 1;
+        }
+        if (load8(v + i) == 0) { break; }
         i = i + 1;
     }
-    return false;
+    if (last_n != 7) { return false; }
+    var k = 0;
+    while (k < 7) {
+        if (_sandhi_hdr_to_lower(load8(v + last_s + k)) != load8("chunked" + k)) { return false; }
+        k = k + 1;
+    }
+    return true;
 }
 
-# Parse the decimal Content-Length value from a cstr. Returns 0 on
-# empty, `0 - 1` on malformed.
+# 1 if the headers block's Transfer-Encoding ends in the chunked coding.
+#
+# 1.14.1 — through 1.14.0 this looked for the bytes `chunked` anywhere in the
+# value with exact case. Transfer codings are case-insensitive and chunked
+# frames the body only when it is the last coding (RFC 9112 §6.3), so
+# `Chunked` went unrecognized (the chunk framing came back as the body, under
+# OK), `chunked, gzip` and `notchunked` were decoded as chunked. Shared by the
+# buffered parse, the keep-alive framing read, the stream and the download.
+fn _sandhi_resp_is_chunked(headers): bool {
+    if (headers == 0) { return false; }
+    return _sandhi_resp_te_chunked_last(sandhi_headers_get(headers, "Transfer-Encoding"));
+}
+
+# Parse the decimal Content-Length value from a cstr. Returns 0 for a
+# null `v` (no field), `0 - 1` on malformed.
 #
 # 0.9.1 P1 — strict per RFC 7230 §3.3.2: pure decimal digits only,
 # leading/trailing space tolerated. Previously non-digit bytes
@@ -432,16 +518,24 @@ fn _sandhi_resp_is_chunked(headers): bool {
 # like `"10, 20"` would parse as 1020 — different from any sane
 # parser's reading. That kind of disagreement is the CL.CL leg of
 # the smuggling triad (CL.TE handled in 0.9.0 P0 #2).
+#
+# 1.14.1 — a value past 2^63 - 1 and an empty value are malformed. The
+# accumulator wrapped (`18446744073709551621`, 2^64 + 5, read as 5, so the
+# body was framed at 5 bytes and reported OK) and an empty value read as 0.
+# The server's parser has refused both since 1.9.12. No smaller cap: a
+# download may exceed any.
 fn _sandhi_resp_parse_clen(v): i64 {
     if (v == 0) { return 0; }
     var i = 0;
     # Skip leading whitespace.
     while (load8(v + i) == 32 || load8(v + i) == 9) { i = i + 1; }
-    if (load8(v + i) == 0) { return 0; }
+    if (load8(v + i) == 0) { return 0 - 1; }
     var n = 0;
     var seen_digit = 0;
     while (load8(v + i) >= 48 && load8(v + i) <= 57) {
-        n = n * 10 + (load8(v + i) - 48);
+        var d = load8(v + i) - 48;
+        if (n > (0x7FFFFFFFFFFFFFFF - d) / 10) { return 0 - 1; }
+        n = n * 10 + d;
         seen_digit = 1;
         i = i + 1;
     }
@@ -483,17 +577,32 @@ fn _sandhi_resp_body_copy(buf, start, len): i64 {
 # Frame the body using `a` for every per-response allocation: chunked
 # scratch cells, body-copy buffers, and the response struct itself.
 fn _sandhi_resp_frame_a(a, buf, blen, status, headers, body_start): i64 {
+    return _sandhi_resp_frame_nb_a(a, buf, blen, status, headers, body_start, 0);
+}
+
+# `_sandhi_resp_frame_a` for a response that has no body when `no_body` is 1
+# (the request was HEAD) or its status is 204 or 304: its body is empty
+# whatever Transfer-Encoding or Content-Length say (RFC 9112 §6.3), the set
+# the keep-alive framing read ends at the header block.
+#
+# 1.14.1:
+#   - A bodiless response that declared `Transfer-Encoding: chunked` (as a
+#     HEAD response may) had its chunks decoded from an empty body and failed
+#     PROTOCOL, status 0.
+#   - Any Transfer-Encoding with a Content-Length is PROTOCOL (RFC 9112
+#     §6.3), not only one this recognized as chunked: `CHUNKED` with a
+#     Content-Length was framed by the length.
+fn _sandhi_resp_frame_nb_a(a, buf, blen, status, headers, body_start, no_body): i64 {
     var body_ptr = 0;
     var body_len = 0;
-    var chunked = _sandhi_resp_is_chunked(headers);
+    var te_v = sandhi_headers_get(headers, "Transfer-Encoding");
+    var chunked = _sandhi_resp_te_chunked_last(te_v);
     # 1.9.13 — one Content-Length lookup, not two. This scanned the header list
     # here to set `has_clen` and scanned it again below to read the value; both
     # are linear walks with a case-insensitive compare per entry. Hoisted.
     var clen_v = sandhi_headers_get(headers, "Content-Length");
-    var has_clen = 0;
-    if (clen_v != 0) { has_clen = 1; }
 
-    if (chunked == 1 && has_clen == 1) {
+    if (te_v != 0 && clen_v != 0) {
         return _sandhi_resp_err_a(a, SANDHI_ERR_PROTOCOL);
     }
 
@@ -504,7 +613,12 @@ fn _sandhi_resp_frame_a(a, buf, blen, status, headers, body_start): i64 {
         return _sandhi_resp_err_a(a, SANDHI_ERR_PROTOCOL);
     }
 
-    if (chunked == 1) {
+    if (no_body == 1 || status == 204 || status == 304) {
+        if (clen_v != 0 && _sandhi_resp_parse_clen(clen_v) < 0) {
+            return _sandhi_resp_err_a(a, SANDHI_ERR_PROTOCOL);
+        }
+        body_ptr = _sandhi_resp_body_copy_a(a, buf, body_start, 0);
+    } elif (chunked == 1) {
         var outp_cell = alloc_via(a, 8);
         var outl_cell = alloc_via(a, 8);
         if (outp_cell == 0 || outl_cell == 0) {
@@ -567,10 +681,17 @@ fn _sandhi_resp_frame(buf, blen, status, headers, body_start): i64 {
 
 # Parse a complete response buffer into `a`. Headers / body / struct
 # all flow through `a`; an arena reset reclaims the entire response
-# in one shot. Returns a response struct (never 0 — even on parse
-# failure the err-response is allocated from `a`); the caller can
-# detect parse failure via sandhi_http_err_kind.
+# in one shot. Returns a response struct; the caller can detect parse
+# failure via sandhi_http_err_kind. 0 only when `a` cannot fit even the
+# error response, which every accessor reads as INTERNAL.
 fn sandhi_http_response_parse_a(a, buf, blen): i64 {
+    return _sandhi_http_response_parse_nb_a(a, buf, blen, 0);
+}
+
+# `sandhi_http_response_parse_a` for the response to a HEAD request when
+# `no_body` is 1: framed with no body (see `_sandhi_resp_frame_nb_a`).
+# The client's exchanges parse through it. 1.14.1
+fn _sandhi_http_response_parse_nb_a(a, buf, blen, no_body): i64 {
     if (buf == 0 || blen <= 0) {
         return _sandhi_resp_err_a(a, SANDHI_ERR_PROTOCOL);
     }
@@ -615,7 +736,7 @@ fn sandhi_http_response_parse_a(a, buf, blen): i64 {
     if (load8(buf + hend) == 10) { body_start = hend + 2; }
     if (body_start > blen) { body_start = blen; }
 
-    return _sandhi_resp_frame_a(a, buf, blen, status, headers, body_start);
+    return _sandhi_resp_frame_nb_a(a, buf, blen, status, headers, body_start, no_body);
 }
 
 fn sandhi_http_response_parse(buf, blen): i64 {

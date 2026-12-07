@@ -15,37 +15,90 @@
 # Mobile session setup
 # ================================================================
 
+# The W3C new-session body Appium 2.x expects, allocated from `a`:
+#   {"capabilities":{"alwaysMatch":{"platformName":"Android",
+#    "appium:automationName":"UiAutomator2", <extras>}}}
+# where <extras> are the members of `extra_caps_json` (a JSON object,
+# braces included, or 0 for none). Returns 0 on OOM and -1 when the
+# extras are not one JSON object. 1.14.1: through 1.14.0 the extras went
+# in as the value of a made-up "appium:extras" capability, which Appium
+# ignores, so appium:app, appium:deviceName and the rest never reached
+# the driver.
+fn _sandhi_ap_caps_body_a(a, platform_name, automation_name, extra_caps_json): i64 {
+    var always = sandhi_json_obj_new_a(a);
+    if (always == 0) { return 0; }
+    if (sandhi_json_add_string_a(a, always, "platformName", platform_name) != 0
+      || sandhi_json_add_string_a(a, always, "appium:automationName", automation_name) != 0) {
+        return 0;
+    }
+    var am = sandhi_json_build_a(a, always);
+    if (am == 0) { return 0; }
+    if (extra_caps_json != 0) {
+        var en = strlen(extra_caps_json);
+        var e0 = _sandhi_json_skip_ws(extra_caps_json, en, 0);
+        if (e0 >= en || load8(extra_caps_json + e0) != 123) { return 0 - 1; }
+        var e1 = _sandhi_json_skip_container(extra_caps_json, en, e0);
+        if (e1 < 0 || _sandhi_json_skip_ws(extra_caps_json, en, e1) != en) { return 0 - 1; }
+        var i0 = _sandhi_json_skip_ws(extra_caps_json, en, e0 + 1);
+        var i1 = e1 - 1;
+        while (i1 > i0 && _sandhi_json_is_ws(load8(extra_caps_json + i1 - 1)) == 1) { i1 = i1 - 1; }
+        if (i1 > i0) {
+            var al = strlen(am);
+            var ml = i1 - i0;
+            var spliced = alloc_via(a, al + ml + 2);
+            if (spliced == 0) { return 0; }
+            memcpy(spliced, am, al - 1);
+            store8(spliced + al - 1, 44);
+            memcpy(spliced + al, extra_caps_json + i0, ml);
+            store8(spliced + al + ml, 125);
+            store8(spliced + al + ml + 1, 0);
+            am = spliced;
+        }
+    }
+    var caps = sandhi_json_obj_new_a(a);
+    if (caps == 0) { return 0; }
+    if (sandhi_json_add_raw_a(a, caps, "alwaysMatch", am) != 0) { return 0; }
+    var root = sandhi_json_obj_new_a(a);
+    if (root == 0) { return 0; }
+    if (sandhi_json_add_object_a(a, root, "capabilities", caps) != 0) { return 0; }
+    return sandhi_json_build_a(a, root);
+}
+
 # Start a new Appium session. `platform_name` is "Android" or "iOS".
 # `automation_name` is "UiAutomator2" / "XCUITest" / etc. Extra caps
 # may be passed via `extra_caps_json` (a pre-built JSON object fragment
-# including its braces, or 0 for none).
+# including its braces, or 0 for none); its members are merged into
+# alwaysMatch beside the two above (so they should not repeat them).
+# SANDHI_ERR_PARSE when the extras are not one JSON object.
 #
-# The body shape is the W3C-compatible one Appium 2.x expects:
-#   {"capabilities":{"alwaysMatch":{"platformName":"Android",
-#    "appium:automationName":"UiAutomator2", ...}}}
+# The body shape is the W3C-compatible one Appium 2.x expects (see
+# `_sandhi_ap_caps_body_a`).
 # 1.2.4 Batch F: each verb gains an `_a` variant; bare versions
 # stay as back-compat wrappers passing `default_alloc()`. Each
 # `_a` threads `a` through URL build, JSON envelope build, and
 # `sandhi_rpc_call_a` (paired since 1.1.0).
 fn sandhi_ap_new_session_a(a, base_url, platform_name, automation_name, extra_caps_json): i64 {
-    var always = sandhi_json_obj_new_a(a);
-    if (always == 0) { return _sandhi_rpc_resp_new_a(a, 0, 0, 0, SANDHI_ERR_INTERNAL, 0); }
-    sandhi_json_add_string_a(a, always, "platformName", platform_name);
-    sandhi_json_add_string_a(a, always, "appium:automationName", automation_name);
-    if (extra_caps_json != 0) {
-        sandhi_json_add_raw_a(a, always, "appium:extras", extra_caps_json);
-    }
-    var caps = sandhi_json_obj_new_a(a);
-    if (caps == 0) { return _sandhi_rpc_resp_new_a(a, 0, 0, 0, SANDHI_ERR_INTERNAL, 0); }
-    sandhi_json_add_object_a(a, caps, "alwaysMatch", always);
-    var root = sandhi_json_obj_new_a(a);
-    if (root == 0) { return _sandhi_rpc_resp_new_a(a, 0, 0, 0, SANDHI_ERR_INTERNAL, 0); }
-    sandhi_json_add_object_a(a, root, "capabilities", caps);
-    return sandhi_wd_new_session_a(a, base_url, sandhi_json_build_a(a, root));
+    var body = _sandhi_ap_caps_body_a(a, platform_name, automation_name, extra_caps_json);
+    if (body == 0) { return _sandhi_rpc_fail_a(a, SANDHI_ERR_INTERNAL); }
+    if (body == 0 - 1) { return _sandhi_rpc_fail_a(a, SANDHI_ERR_PARSE); }
+    return sandhi_wd_new_session_a(a, base_url, body);
 }
 
 fn sandhi_ap_new_session(base_url, platform_name, automation_name, extra_caps_json): i64 {
     return sandhi_ap_new_session_a(default_alloc(), base_url, platform_name, automation_name, extra_caps_json);
+}
+
+# POST `{"<key>":"<value>"}` to the session's `suffix`, or answer INTERNAL
+# when the URL or body cannot be built (a 0 base or session id included).
+fn _sandhi_ap_post_one_a(a, base_url, session_id, suffix, key, value): i64 {
+    var url = _sandhi_wd_session_url_a(a, base_url, session_id, suffix);
+    if (url == 0) { return _sandhi_rpc_fail_a(a, SANDHI_ERR_INTERNAL); }
+    var body_obj = sandhi_json_obj_new_a(a);
+    if (body_obj == 0) { return _sandhi_rpc_fail_a(a, SANDHI_ERR_INTERNAL); }
+    if (sandhi_json_add_string_a(a, body_obj, key, value) != 0) {
+        return _sandhi_rpc_fail_a(a, SANDHI_ERR_INTERNAL);
+    }
+    return _sandhi_wd_post_obj_a(a, url, body_obj);
 }
 
 # ================================================================
@@ -55,7 +108,7 @@ fn sandhi_ap_new_session(base_url, platform_name, automation_name, extra_caps_js
 # GET /session/{id}/contexts — list available contexts.
 fn sandhi_ap_get_contexts_a(a, base_url, session_id): i64 {
     var url = _sandhi_wd_session_url_a(a, base_url, session_id, "/contexts");
-    return sandhi_rpc_call_a(a, url, "GET", 0, SANDHI_RPC_DIALECT_WEBDRIVER);
+    return _sandhi_wd_call_a(a, url, "GET", 0);
 }
 
 fn sandhi_ap_get_contexts(base_url, session_id): i64 {
@@ -65,11 +118,7 @@ fn sandhi_ap_get_contexts(base_url, session_id): i64 {
 # POST /session/{id}/context — switch to `context_name` (e.g.
 # "NATIVE_APP" or "WEBVIEW_com.example.app").
 fn sandhi_ap_set_context_a(a, base_url, session_id, context_name): i64 {
-    var url = _sandhi_wd_session_url_a(a, base_url, session_id, "/context");
-    var body_obj = sandhi_json_obj_new_a(a);
-    if (body_obj == 0) { return _sandhi_rpc_resp_new_a(a, 0, 0, 0, SANDHI_ERR_INTERNAL, 0); }
-    sandhi_json_add_string_a(a, body_obj, "name", context_name);
-    return sandhi_rpc_call_a(a, url, "POST", sandhi_json_build_a(a, body_obj), SANDHI_RPC_DIALECT_WEBDRIVER);
+    return _sandhi_ap_post_one_a(a, base_url, session_id, "/context", "name", context_name);
 }
 
 fn sandhi_ap_set_context(base_url, session_id, context_name): i64 {
@@ -79,7 +128,7 @@ fn sandhi_ap_set_context(base_url, session_id, context_name): i64 {
 # GET /session/{id}/context — current context name.
 fn sandhi_ap_current_context_a(a, base_url, session_id): i64 {
     var url = _sandhi_wd_session_url_a(a, base_url, session_id, "/context");
-    return sandhi_rpc_call_a(a, url, "GET", 0, SANDHI_RPC_DIALECT_WEBDRIVER);
+    return _sandhi_wd_call_a(a, url, "GET", 0);
 }
 
 fn sandhi_ap_current_context(base_url, session_id): i64 {
@@ -93,11 +142,7 @@ fn sandhi_ap_current_context(base_url, session_id): i64 {
 # POST /session/{id}/appium/device/install_app — install an APK / IPA.
 # `app_path` is a filesystem path the Appium server can read.
 fn sandhi_ap_install_app_a(a, base_url, session_id, app_path): i64 {
-    var url = _sandhi_wd_session_url_a(a, base_url, session_id, "/appium/device/install_app");
-    var body_obj = sandhi_json_obj_new_a(a);
-    if (body_obj == 0) { return _sandhi_rpc_resp_new_a(a, 0, 0, 0, SANDHI_ERR_INTERNAL, 0); }
-    sandhi_json_add_string_a(a, body_obj, "appPath", app_path);
-    return sandhi_rpc_call_a(a, url, "POST", sandhi_json_build_a(a, body_obj), SANDHI_RPC_DIALECT_WEBDRIVER);
+    return _sandhi_ap_post_one_a(a, base_url, session_id, "/appium/device/install_app", "appPath", app_path);
 }
 
 fn sandhi_ap_install_app(base_url, session_id, app_path): i64 {
@@ -106,11 +151,7 @@ fn sandhi_ap_install_app(base_url, session_id, app_path): i64 {
 
 # POST /session/{id}/appium/device/remove_app — uninstall a package/bundle.
 fn sandhi_ap_remove_app_a(a, base_url, session_id, bundle_id): i64 {
-    var url = _sandhi_wd_session_url_a(a, base_url, session_id, "/appium/device/remove_app");
-    var body_obj = sandhi_json_obj_new_a(a);
-    if (body_obj == 0) { return _sandhi_rpc_resp_new_a(a, 0, 0, 0, SANDHI_ERR_INTERNAL, 0); }
-    sandhi_json_add_string_a(a, body_obj, "bundleId", bundle_id);
-    return sandhi_rpc_call_a(a, url, "POST", sandhi_json_build_a(a, body_obj), SANDHI_RPC_DIALECT_WEBDRIVER);
+    return _sandhi_ap_post_one_a(a, base_url, session_id, "/appium/device/remove_app", "bundleId", bundle_id);
 }
 
 fn sandhi_ap_remove_app(base_url, session_id, bundle_id): i64 {
@@ -119,11 +160,7 @@ fn sandhi_ap_remove_app(base_url, session_id, bundle_id): i64 {
 
 # POST /session/{id}/appium/device/activate_app — foreground an installed app.
 fn sandhi_ap_activate_app_a(a, base_url, session_id, bundle_id): i64 {
-    var url = _sandhi_wd_session_url_a(a, base_url, session_id, "/appium/device/activate_app");
-    var body_obj = sandhi_json_obj_new_a(a);
-    if (body_obj == 0) { return _sandhi_rpc_resp_new_a(a, 0, 0, 0, SANDHI_ERR_INTERNAL, 0); }
-    sandhi_json_add_string_a(a, body_obj, "appId", bundle_id);
-    return sandhi_rpc_call_a(a, url, "POST", sandhi_json_build_a(a, body_obj), SANDHI_RPC_DIALECT_WEBDRIVER);
+    return _sandhi_ap_post_one_a(a, base_url, session_id, "/appium/device/activate_app", "appId", bundle_id);
 }
 
 fn sandhi_ap_activate_app(base_url, session_id, bundle_id): i64 {
@@ -132,11 +169,7 @@ fn sandhi_ap_activate_app(base_url, session_id, bundle_id): i64 {
 
 # POST /session/{id}/appium/device/terminate_app — stop an app.
 fn sandhi_ap_terminate_app_a(a, base_url, session_id, bundle_id): i64 {
-    var url = _sandhi_wd_session_url_a(a, base_url, session_id, "/appium/device/terminate_app");
-    var body_obj = sandhi_json_obj_new_a(a);
-    if (body_obj == 0) { return _sandhi_rpc_resp_new_a(a, 0, 0, 0, SANDHI_ERR_INTERNAL, 0); }
-    sandhi_json_add_string_a(a, body_obj, "bundleId", bundle_id);
-    return sandhi_rpc_call_a(a, url, "POST", sandhi_json_build_a(a, body_obj), SANDHI_RPC_DIALECT_WEBDRIVER);
+    return _sandhi_ap_post_one_a(a, base_url, session_id, "/appium/device/terminate_app", "bundleId", bundle_id);
 }
 
 fn sandhi_ap_terminate_app(base_url, session_id, bundle_id): i64 {
@@ -152,20 +185,19 @@ fn sandhi_ap_terminate_app(base_url, session_id, bundle_id): i64 {
 # for gestures. `args_json` is a JSON object (cstr with braces).
 fn sandhi_ap_mobile_exec_a(a, base_url, session_id, command, args_json): i64 {
     var url = _sandhi_wd_session_url_a(a, base_url, session_id, "/execute");
+    if (url == 0) { return _sandhi_rpc_fail_a(a, SANDHI_ERR_INTERNAL); }
     var body_obj = sandhi_json_obj_new_a(a);
-    if (body_obj == 0) { return _sandhi_rpc_resp_new_a(a, 0, 0, 0, SANDHI_ERR_INTERNAL, 0); }
-    sandhi_json_add_string_a(a, body_obj, "script", command);
+    if (body_obj == 0) { return _sandhi_rpc_fail_a(a, SANDHI_ERR_INTERNAL); }
+    var args = "[]";
     if (args_json != 0) {
-        var arr = str_builder_new_a(a);
-        if (arr == 0) { return _sandhi_rpc_resp_new_a(a, 0, 0, 0, SANDHI_ERR_INTERNAL, 0); }
-        str_builder_add_cstr_a(a, arr, "[");
-        str_builder_add_cstr_a(a, arr, args_json);
-        str_builder_add_cstr_a(a, arr, "]");
-        sandhi_json_add_raw_a(a, body_obj, "args", str_data(str_builder_build_a(a, arr)));
-    } else {
-        sandhi_json_add_raw_a(a, body_obj, "args", "[]");
+        args = _sandhi_wd_cat_a(a, "[", args_json, "]", 0);
+        if (args == 0) { return _sandhi_rpc_fail_a(a, SANDHI_ERR_INTERNAL); }
     }
-    return sandhi_rpc_call_a(a, url, "POST", sandhi_json_build_a(a, body_obj), SANDHI_RPC_DIALECT_WEBDRIVER);
+    if (sandhi_json_add_string_a(a, body_obj, "script", command) != 0
+      || sandhi_json_add_raw_a(a, body_obj, "args", args) != 0) {
+        return _sandhi_rpc_fail_a(a, SANDHI_ERR_INTERNAL);
+    }
+    return _sandhi_wd_post_obj_a(a, url, body_obj);
 }
 
 fn sandhi_ap_mobile_exec(base_url, session_id, command, args_json): i64 {
@@ -175,7 +207,7 @@ fn sandhi_ap_mobile_exec(base_url, session_id, command, args_json): i64 {
 # GET /session/{id}/source — page / view hierarchy XML.
 fn sandhi_ap_source_a(a, base_url, session_id): i64 {
     var url = _sandhi_wd_session_url_a(a, base_url, session_id, "/source");
-    return sandhi_rpc_call_a(a, url, "GET", 0, SANDHI_RPC_DIALECT_WEBDRIVER);
+    return _sandhi_wd_call_a(a, url, "GET", 0);
 }
 
 fn sandhi_ap_source(base_url, session_id): i64 {
@@ -185,10 +217,9 @@ fn sandhi_ap_source(base_url, session_id): i64 {
 # GET /session/{id}/screenshot — base64 PNG.
 fn sandhi_ap_screenshot_a(a, base_url, session_id): i64 {
     var url = _sandhi_wd_session_url_a(a, base_url, session_id, "/screenshot");
-    return sandhi_rpc_call_a(a, url, "GET", 0, SANDHI_RPC_DIALECT_WEBDRIVER);
+    return _sandhi_wd_call_a(a, url, "GET", 0);
 }
 
 fn sandhi_ap_screenshot(base_url, session_id): i64 {
     return sandhi_ap_screenshot_a(default_alloc(), base_url, session_id);
 }
-

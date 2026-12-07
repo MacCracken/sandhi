@@ -299,6 +299,852 @@ fn test_rpc_default_tls_policy_cap() {
 }
 
 # ================================================================
+# 1.14.1 — P(-1) sweep rows (area E: rpc, observability)
+# ================================================================
+
+# A cstr equality that answers a 0 string instead of crashing on it.
+fn _t_streq(a, b, name): i64 {
+    if (a == 0 || b == 0) {
+        assert_eq(a == b, 1, name);
+        return 0;
+    }
+    assert_streq(a, b, name);
+    return 0;
+}
+
+# 1 when cstr `hay` contains cstr `needle` (0 for a 0 hay).
+fn _t_has(hay, needle): i64 {
+    if (hay == 0) { return 0; }
+    if (strstr(hay, needle) >= 0) { return 1; }
+    return 0;
+}
+
+# ---- loopback HTTP stub -------------------------------------------------
+# One thread accepting on 127.0.0.1:<port> until stopped: it reads each
+# request (head and Content-Length body) into `_t_stub_req`, then answers
+# `_t_stub_resp` and closes, or with `_t_stub_silent` set says nothing until
+# stopped (4 s at most).
+var _t_stub_lfd = 0 - 1;
+var _t_stub_stop = 0;
+var _t_stub_silent = 0;
+var _t_stub_resp = 0;
+var _t_stub_req = 0;
+var _t_stub_accepts = 0;
+
+fn _t_stub_read(fd): i64 {
+    var buf = _t_stub_req;
+    var n = 0;
+    var want = 0 - 1;
+    while (n < 65535) {
+        var rt, got = sock_recv(fd, buf + n, 65535 - n);
+        if (is_err_result(rt) == 1 || got <= 0) { break; }
+        n = n + got;
+        store8(buf + n, 0);
+        if (want < 0) {
+            var he = strstr(buf, "\r\n\r\n");
+            if (he >= 0) {
+                var cl = 0;
+                var ci = strstr(buf, "Content-Length: ");
+                if (ci >= 0 && ci < he) { cl = atoi(buf + ci + 16); }
+                want = he + 4 + cl;
+            }
+        }
+        if (want >= 0 && n >= want) { break; }
+    }
+    store8(buf + n, 0);
+    return n;
+}
+
+fn _t_stub_loop(arg) {
+    while (_t_stub_stop == 0) {
+        var at, fd = sock_accept(_t_stub_lfd);
+        if (is_err_result(at) == 0) {
+            atomic_fetch_add(&_t_stub_accepts, 1);
+            _sandhi_conn_set_timeout_ms(fd, 2000, _SANDHI_SO_RCVTIMEO);
+            _t_stub_read(fd);
+            if (_t_stub_silent == 1) {
+                var t0 = clock_now_ms();
+                while (_t_stub_stop == 0 && clock_now_ms() - t0 < 4000) { sleep_ms(10); }
+            } else {
+                var r = _t_stub_resp;
+                sock_send_all(fd, r, strlen(r));
+            }
+            sock_close(fd);
+        }
+    }
+    return 0;
+}
+
+# Start the stub on `port`: its thread, or 0 when it cannot run (the row skips).
+fn _t_stub_start(port): i64 {
+    if (THREADS_CONCURRENT != 1) { return 0; }
+    if (_t_stub_req == 0) { _t_stub_req = alloc(65536); }
+    var lr_tag, lfd = tcp_socket();
+    if (is_err_result(lr_tag) == 1) { return 0; }
+    sock_reuse(lfd);
+    if (is_err_result(sock_bind(lfd, INADDR_LOOPBACK(), port)) == 1) { sock_close(lfd); return 0; }
+    if (is_err_result(sock_listen(lfd, 16)) == 1) { sock_close(lfd); return 0; }
+    sock_set_recv_timeout(lfd, 0, 50000);
+    _t_stub_lfd = lfd;
+    _t_stub_stop = 0;
+    _t_stub_silent = 0;
+    _t_stub_accepts = 0;
+    store8(_t_stub_req, 0);
+    return thread_create(&_t_stub_loop, 0);
+}
+
+fn _t_stub_end(t): i64 {
+    _t_stub_stop = 1;
+    if (t != 0) { thread_join(t); }
+    if (_t_stub_lfd >= 0) { sock_close(_t_stub_lfd); }
+    _t_stub_lfd = 0 - 1;
+    return 0;
+}
+
+# "http://127.0.0.1:<port><path>" (from the global heap).
+fn _t_url(port, path): i64 {
+    var u = alloc(128);
+    memcpy(u, "http://127.0.0.1:", 17);
+    var n = 17 + fmt_int_buf(port, u + 17);
+    var pl = strlen(path);
+    memcpy(u + n, path, pl);
+    store8(u + n + pl, 0);
+    return u;
+}
+
+# A 200 response carrying `body` as `ctype`, Connection: close.
+fn _t_resp(ctype, body): i64 {
+    var r = alloc(strlen(body) + 256);
+    var o = 0;
+    var head = "HTTP/1.1 200 OK\r\nContent-Type: ";
+    memcpy(r, head, strlen(head));
+    o = strlen(head);
+    memcpy(r + o, ctype, strlen(ctype));
+    o = o + strlen(ctype);
+    memcpy(r + o, "\r\nContent-Length: ", 18);
+    o = o + 18;
+    o = o + fmt_int_buf(strlen(body), r + o);
+    memcpy(r + o, "\r\nConnection: close\r\n\r\n", 23);
+    o = o + 23;
+    memcpy(r + o, body, strlen(body) + 1);
+    return r;
+}
+
+# ---- S7-01: tracing is safe under threads and across a toggle ----------
+
+var _t_tr_events = 0;
+
+fn _t_tr_hook(ts, level, cat, msg, msg_len, elapsed): i64 {
+    atomic_fetch_add(&_t_tr_events, 1);
+    return 0;
+}
+
+fn _t_tr_worker(arg) {
+    var i = 0;
+    while (i < 20000) {
+        sandhi_trace_begin("sandhi.rpc");
+        sandhi_trace_begin("sandhi.http");
+        sandhi_trace_begin("sandhi.dns.v4");
+        sandhi_trace_end();
+        sandhi_trace_end();
+        sandhi_trace_end();
+        i = i + 1;
+    }
+    return 0;
+}
+
+# 8 threads x 20,000 balanced begin/end triples with tracing on. Through 1.14.0
+# every thread drove sakshi's one span stack: the process crashed, or its depth
+# drifted for good. Mutation: begin/end pushing and popping on every thread
+# (no owner) leaves the depth off or crashes.
+fn test_trace_threads() {
+    if (THREADS_CONCURRENT != 1) { assert_eq(1, 1, "trace/threads: no concurrent threads — skipped"); return 0; }
+    _t_tr_events = 0;
+    sakshi_set_emit_hook(&_t_tr_hook);
+    var d0 = sandhi_trace_depth();
+    sandhi_trace_enable(1);
+    var th = alloc(64);
+    var t = 0;
+    while (t < 8) {
+        store64(th + t * 8, thread_create(&_t_tr_worker, t));
+        t = t + 1;
+    }
+    t = 0;
+    while (t < 8) {
+        if (load64(th + t * 8) != 0) { thread_join(load64(th + t * 8)); }
+        t = t + 1;
+    }
+    sandhi_trace_enable(0);
+    sakshi_clear_emit_hook();
+    assert_eq(sandhi_trace_depth(), d0, "trace/threads: sakshi's span depth is back where it started");
+    assert_eq(_sandhi_trace_owner, 0, "trace/threads: no thread still owns sandhi's tracing");
+    assert_gt(_t_tr_events, 0, "trace/threads: spans were emitted");
+    return 0;
+}
+
+# The application's own span under sandhi's: turning tracing off between a
+# begin and its end still pops what the begin pushed, and turning it on between
+# them pops nothing. Mutation: an end that reads the enable flag leaks the span
+# in the first case and pops the application's in the second.
+fn test_trace_toggle() {
+    sakshi_set_emit_hook(&_t_tr_hook);
+    var d0 = sandhi_trace_depth();
+    sakshi_span_enter("app", 3);
+    sandhi_trace_enable(1);
+    sandhi_trace_begin("sandhi.test");
+    assert_eq(sandhi_trace_depth(), d0 + 2, "trace/toggle: an enabled begin pushes");
+    sandhi_trace_enable(0);
+    sandhi_trace_end();
+    assert_eq(sandhi_trace_depth(), d0 + 1, "trace/toggle: an end after tracing went off pops its own span");
+    sandhi_trace_begin("sandhi.test");
+    sandhi_trace_enable(1);
+    sandhi_trace_end();
+    assert_eq(sandhi_trace_depth(), d0 + 1, "trace/toggle: an end after tracing went on pops nothing it did not push");
+    sandhi_trace_end();
+    assert_eq(sandhi_trace_depth(), d0 + 1, "trace/toggle: a stray end pops nothing");
+    sandhi_trace_enable(0);
+    sakshi_span_exit();
+    assert_eq(sandhi_trace_depth(), d0, "trace/toggle: the application's span was left for it to end");
+    assert_eq(_sandhi_trace_owner, 0, "trace/toggle: ownership released");
+    sakshi_clear_emit_hook();
+    return 0;
+}
+
+# ---- S7-02: the endpoint registry under threads -------------------------
+
+var _t_pr_lost = 0;
+var _t_pr_fail = 0;
+var _t_pr_bad = 0;
+
+fn _t_pr_worker(arg) {
+    var base[48];
+    var call[64];
+    memcpy(&base, "https://w", 9);
+    var n = 9 + fmt_int_buf(arg, &base + 9);
+    memcpy(&base + n, ".example", 9);
+    memcpy(&call, &base, n + 8);
+    memcpy(&call + n + 8, "/session/1", 11);
+    var pol = 4096 + arg * 8;
+    var i = 0;
+    while (i < 3000) {
+        if (sandhi_rpc_set_default_tls_policy(&base, pol) != SANDHI_OK) {
+            atomic_fetch_add(&_t_pr_fail, 1);
+        } elif (_sandhi_rpc_resolve_policy(&call) != pol) {
+            atomic_fetch_add(&_t_pr_lost, 1);
+        }
+        var c = _sandhi_rpc_policy_count;
+        if (c < 0 || c > 16) { atomic_fetch_add(&_t_pr_bad, 1); }
+        if (sandhi_rpc_clear_default_tls_policy(&base) != SANDHI_OK) { atomic_fetch_add(&_t_pr_fail, 1); }
+        c = _sandhi_rpc_policy_count;
+        if (c < 0 || c > 16) { atomic_fetch_add(&_t_pr_bad, 1); }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# 12 threads x 3,000 set / resolve / clear on their own endpoints. Through
+# 1.14.0 registrations that returned SANDHI_OK were lost, the count passed 16
+# (writes past the table) and the table stayed full. Mutation: dropping the
+# registry's lock loses registrations or overruns the table.
+fn test_rpc_registry_threads() {
+    if (THREADS_CONCURRENT != 1) { assert_eq(1, 1, "rpc/registry threads: no concurrent threads — skipped"); return 0; }
+    sandhi_rpc_clear_all_default_tls_policy();
+    _t_pr_lost = 0;
+    _t_pr_fail = 0;
+    _t_pr_bad = 0;
+    var th = alloc(96);
+    var t = 0;
+    while (t < 12) {
+        store64(th + t * 8, thread_create(&_t_pr_worker, t));
+        t = t + 1;
+    }
+    t = 0;
+    while (t < 12) {
+        if (load64(th + t * 8) != 0) { thread_join(load64(th + t * 8)); }
+        t = t + 1;
+    }
+    assert_eq(_t_pr_lost, 0, "rpc/registry threads: no registration that returned OK was lost");
+    assert_eq(_t_pr_fail, 0, "rpc/registry threads: every set and clear succeeded");
+    assert_eq(_t_pr_bad, 0, "rpc/registry threads: the count never left [0, 16]");
+    assert_eq(_sandhi_rpc_policy_count, 0, "rpc/registry threads: every endpoint cleared");
+    return 0;
+}
+
+# ---- S7-03: a caller's header block is only read -----------------------
+
+# Three MCP calls with one long-lived header block through an arena reset after
+# each, the arena scribbled between calls. Through 1.14.0 the call added
+# Content-Type and Accept to the caller's block from the arena, which then
+# dangled: the second call crashed. Mutation: setting the defaults into
+# `user_headers` grows it and crashes the next call.
+fn test_rpc_caller_headers_untouched() {
+    var t = _t_stub_start(46311);
+    if (t == 0) { assert_eq(1, 1, "rpc/caller headers: loopback unavailable — skipped"); return 0; }
+    _t_stub_resp = _t_resp("application/json", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}");
+    var hdrs = sandhi_headers_new();
+    sandhi_headers_add(hdrs, "Authorization", "Bearer x");
+    var ar = arena_allocator_growable(65536);
+    var url = _t_url(46311, "/mcp");
+    var ok = 0;
+    var i = 0;
+    while (i < 3) {
+        var r = sandhi_rpc_mcp_call_with_headers_a(ar, url, "tools/list", 0, hdrs);
+        if (sandhi_rpc_ok(r) == 1 && sandhi_headers_count(hdrs) == 1
+          && _t_has(_t_stub_req, "Authorization: Bearer x") == 1
+          && _t_has(_t_stub_req, "Content-Type: application/json") == 1
+          && _t_has(_t_stub_req, "Accept: application/json, text/event-stream") == 1) {
+            ok = ok + 1;
+        }
+        reset_via(ar);
+        var junk = alloc_via(ar, 60000);
+        if (junk != 0) { memset(junk, 0xAB, 60000); }
+        reset_via(ar);
+        i = i + 1;
+    }
+    var r2 = sandhi_rpc_call_with_headers_a(ar, url, "POST", "{}", hdrs, SANDHI_RPC_DIALECT_GENERIC);
+    _t_stub_end(t);
+    assert_eq(ok, 3, "rpc/caller headers: three calls succeed, each sending the caller's and the default headers");
+    assert_eq(sandhi_headers_count(hdrs), 1, "rpc/caller headers: the caller's block still holds just its own entry");
+    assert_eq(sandhi_rpc_http_status(r2), 200, "rpc/caller headers: the generic verb too");
+    return 0;
+}
+
+# ---- S7-08: a 0 result and allocator exhaustion ------------------------
+
+# The accessors and helpers read a 0 result as INTERNAL. Through 1.14.0 each
+# dereferenced it. Mutation: an unguarded accessor crashes here.
+fn test_rpc_null_result() {
+    assert_eq(sandhi_rpc_ok(0), 0, "rpc/null: ok(0) is 0");
+    assert_eq(sandhi_rpc_err_kind(0), SANDHI_ERR_INTERNAL, "rpc/null: err_kind(0) is INTERNAL");
+    assert_eq(sandhi_rpc_http_status(0), 0, "rpc/null: status(0) is 0");
+    assert_eq(sandhi_rpc_body(0), 0, "rpc/null: body(0) is 0");
+    assert_eq(sandhi_rpc_body_len(0), 0, "rpc/null: body_len(0) is 0");
+    assert_eq(sandhi_rpc_err_message(0), 0, "rpc/null: err_message(0) is 0");
+    assert_eq(sandhi_wd_extract_session_id(0), 0, "rpc/null: extract_session_id(0) is 0");
+    assert_eq(sandhi_wd_extract_element_id(0), 0, "rpc/null: extract_element_id(0) is 0");
+    assert_eq(sandhi_rpc_mcp_result_raw(0), 0, "rpc/null: mcp_result_raw(0) is 0");
+    assert_eq(sandhi_rpc_mcp_error_code(0), 0, "rpc/null: mcp_error_code(0) is 0");
+    assert_eq(sandhi_rpc_mcp_error_message(0), 0, "rpc/null: mcp_error_message(0) is 0");
+    return 0;
+}
+
+# The JSON builder under a failing allocator: every add either adds or answers
+# -1, and the build answers a whole document or 0. Through 1.14.0 a failed add
+# pushed a 0 entry that the build dereferenced. Mutation: an add that pushes an
+# entry built from a failed copy crashes the build.
+fn test_json_builder_oom() {
+    var n = 0;
+    var bad = 0;
+    while (n < 24) {
+        var f = fail_after_n_allocs(n);
+        var o = sandhi_json_obj_new_a(f);
+        var rc = 0;
+        if (o != 0) {
+            rc = sandhi_json_add_string_a(f, o, "jsonrpc", "2.0");
+            if (rc == 0) { rc = sandhi_json_add_int_a(f, o, "id", 7); }
+            if (rc == 0) { rc = sandhi_json_add_raw_a(f, o, "params", "{\"a\":1}"); }
+            if (rc == 0) { rc = sandhi_json_add_bool_a(f, o, "b", 1); }
+            var w = sandhi_json_build_a(f, o);
+            if (w != 0 && rc == 0 && streq(w, "{\"jsonrpc\":\"2.0\",\"id\":7,\"params\":{\"a\":1},\"b\":true}") == 0) { bad = bad + 1; }
+            if (rc != 0 && rc != 0 - 1) { bad = bad + 1; }
+        }
+        n = n + 1;
+    }
+    assert_eq(bad, 0, "json/oom: every add and build answered whole or refused");
+    var full = fail_after_n_allocs(0 - 1);
+    var o2 = sandhi_json_obj_new_a(full);
+    sandhi_json_add_string_a(full, o2, "k", "v");
+    assert_streq(sandhi_json_build_a(full, o2), "{\"k\":\"v\"}", "json/oom: a healthy allocator builds");
+    assert_eq(sandhi_json_add_string_a(full, 0, "k", "v"), 0 - 1, "json/oom: an add to a 0 object is refused");
+    return 0;
+}
+
+# MCP and WebDriver verbs through a failing allocator, failing after 0..40
+# allocations, against a loopback stub: no crash, and a refused call reads as
+# an error. Through 1.14.0 the verbs returned a 0 result that the first
+# accessor dereferenced, or crashed inside the builder. Mutation: either half
+# of the fix (accessor guard, builder refusal) crashes the sweep.
+fn test_rpc_oom_sweep() {
+    var t = _t_stub_start(46312);
+    if (t == 0) { assert_eq(1, 1, "rpc/oom sweep: loopback unavailable — skipped"); return 0; }
+    _t_stub_resp = _t_resp("application/json", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"x\":1}}");
+    var url = _t_url(46312, "/mcp");
+    var base = _t_url(46312, "");
+    var bad = 0;
+    var n = 0;
+    while (n <= 40) {
+        var f = fail_after_n_allocs(n);
+        var r = sandhi_rpc_mcp_call_a(f, url, "tools/call", "{\"name\":\"echo\"}");
+        if (sandhi_rpc_ok(r) == 0 && sandhi_rpc_err_kind(r) == SANDHI_OK && sandhi_rpc_http_status(r) == 200) { bad = bad + 1; }
+        var f2 = fail_after_n_allocs(n);
+        var r2 = sandhi_wd_status_a(f2, base);
+        if (r2 == 0 && sandhi_rpc_err_kind(r2) != SANDHI_ERR_INTERNAL) { bad = bad + 1; }
+        var f3 = fail_after_n_allocs(n);
+        var r3 = sandhi_wd_navigate_to_a(f3, base, "sid", "https://example.test/");
+        if (r3 == 0 && sandhi_rpc_ok(r3) != 0) { bad = bad + 1; }
+        n = n + 1;
+    }
+    _t_stub_end(t);
+    assert_eq(bad, 0, "rpc/oom sweep: no crash, and every refused call reads as an error");
+    return 0;
+}
+
+# ---- S7-06: a path names direct members only ---------------------------
+
+# Through 1.14.0 a segment matched the first `"key":` at any depth, so these
+# successful responses read as errors, nested values shadowed direct members,
+# and an array value came back cut at its first comma. Mutation: a key scan that
+# does not skip member values fails every row here.
+fn test_json_depth() {
+    var tl = "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"tools\":[{\"name\":\"t\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"error\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"}}}}}}]}}";
+    assert_eq(sandhi_json_has_path(tl, "error.code"), 0, "json/depth: an error.code inside a result is not the envelope");
+    assert_eq(_sandhi_rpc_err_extract(tl, SANDHI_RPC_DIALECT_JSONRPC), 0, "json/depth: no JSON-RPC envelope extracted");
+    var a = arena_allocator(65536);
+    var w = _sandhi_rpc_wrap_body_a(a, 200, tl, strlen(tl), SANDHI_RPC_DIALECT_JSONRPC);
+    assert_eq(sandhi_rpc_ok(w), 1, "json/depth: a healthy tools/list is ok");
+    var sc = "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"structuredContent\":{\"error\":{\"code\":17,\"message\":\"upstream said no\"}}}}";
+    assert_eq(sandhi_rpc_ok(_sandhi_rpc_wrap_body_a(a, 200, sc, strlen(sc), SANDHI_RPC_DIALECT_JSONRPC)), 1, "json/depth: structuredContent.error is the result's");
+    assert_eq(sandhi_rpc_mcp_error_code(_sandhi_rpc_resp_new(200, sc, strlen(sc), 0, 0)), 0, "json/depth: mcp_error_code ignores it");
+    var nested = "{\"value\":{\"capabilities\":{\"sessionId\":\"nested-one\"},\"sessionId\":\"the-real-id\"}}";
+    _t_streq(sandhi_json_get_string(nested, "value.sessionId"), "the-real-id", "json/depth: the direct member wins over a nested one");
+    _t_streq(sandhi_wd_extract_session_id(_sandhi_rpc_resp_new(200, nested, strlen(nested), 0, 0)), "the-real-id", "json/depth: extract_session_id too");
+    var er = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-1,\"message\":\"m\",\"data\":{\"result\":\"partial\"}}}";
+    assert_eq(sandhi_rpc_mcp_result_raw(_sandhi_rpc_resp_new(200, er, strlen(er), 0, 0)), 0, "json/depth: an error response has no result");
+    var arr = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[{\"a\":1},{\"b\":[2,3]}]}";
+    _t_streq(sandhi_rpc_mcp_result_raw(_sandhi_rpc_resp_new(200, arr, strlen(arr), 0, 0)), "[{\"a\":1},{\"b\":[2,3]}]", "json/depth: an array result comes back whole");
+    var str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"done\"}";
+    _t_streq(sandhi_rpc_mcp_result_raw(_sandhi_rpc_resp_new(200, str, strlen(str), 0, 0)), "\"done\"", "json/depth: a string result is raw JSON, quotes kept");
+    var wd = "{\"value\":{\"ok\":false,\"error\":\"validation failed\"}}";
+    assert_eq(sandhi_rpc_ok(_sandhi_rpc_wrap_body_a(a, 200, wd, strlen(wd), SANDHI_RPC_DIALECT_WEBDRIVER)), 1, "json/depth: a WebDriver 200 is the command's result");
+    var wde = "{\"value\":{\"error\":\"no such element\",\"message\":\"gone\"}}";
+    var w2 = _sandhi_rpc_wrap_body_a(a, 404, wde, strlen(wde), SANDHI_RPC_DIALECT_WEBDRIVER);
+    assert_eq(sandhi_rpc_err_kind(w2), SANDHI_ERR_REMOTE, "json/depth: a WebDriver 404 is REMOTE");
+    _t_streq(sandhi_rpc_err_message(w2), "gone", "json/depth: with its message");
+    var dk = "{\"x\":{\"k\":\"inner\"},\"k\":\"outer\"}";
+    _t_streq(sandhi_json_get_string(dk, "k"), "outer", "json/depth: a decoy key in an earlier nested object is skipped");
+    var da = "{\"x\":[{\"k\":\"inner\"}],\"k\":\"outer\"}";
+    _t_streq(sandhi_json_get_string(da, "k"), "outer", "json/depth: and one in an array");
+    var ds = "{\"x\":\"\\\"k\\\":\\\"fake\\\"\",\"k\":\"real\"}";
+    _t_streq(sandhi_json_get_string(ds, "k"), "real", "json/depth: and one spelled inside a string value");
+    var nl = "{\n  \"key\" :\n\t\"value\",\r\n  \"n\": 12\n}";
+    _t_streq(sandhi_json_get_string(nl, "key"), "value", "json/depth: newlines and tabs are whitespace");
+    assert_eq(sandhi_json_get_int(nl, "n"), 12, "json/depth: an int after a newline");
+    assert_eq(sandhi_json_get_int("{\"n\":123456789012345678901234567890}", "n"), 0, "json/depth: an overflowing int reads 0, not a wrapped value");
+    assert_eq(sandhi_json_get_int("{\"n\":-9223372036854775807}", "n"), 0 - 9223372036854775807, "json/depth: the widest int still parses");
+    assert_eq(sandhi_json_get_string("{\"a\":{\"b\":1", "a"), 0, "json/depth: an unterminated object has no value");
+    return 0;
+}
+
+# ---- S7-07: a registered policy that cannot be applied fails the call --
+
+var _t_r96_armed = 0;
+var _t_r96_refused = 0;
+
+fn _t_r96_alloc(state, size): i64 {
+    if (_t_r96_armed == 1 && size == SANDHI_HTTP_OPT_STRUCT_SIZE) {
+        _t_r96_armed = 0;
+        _t_r96_refused = 1;
+        return 0;
+    }
+    return arena_alloc(state, size);
+}
+
+fn _t_r96_realloc(state, old_ptr, old_size, new_size): i64 {
+    var np = _t_r96_alloc(state, new_size);
+    if (np == 0) { return 0; }
+    var n = old_size;
+    if (new_size < n) { n = new_size; }
+    if (old_ptr != 0) { memcpy(np, old_ptr, n); }
+    return np;
+}
+
+# An allocator refusing only its next options-struct-sized allocation.
+fn _t_r96_new(): i64 {
+    var ar = arena_new_growable(262144);
+    return allocator_new(&_t_r96_alloc, &_t_r96_realloc, &_alloc_free_noop, &arena_reset, ar);
+}
+
+# A registered policy whose options struct cannot be allocated: the call is
+# refused (INTERNAL) and nothing connects. Through 1.14.0 the call went out
+# without the policy (unpinned). Plain HTTP keeps the sentinel policy unread.
+# Mutation: dispatching with opts = 0 on that failure connects (accepts 1).
+fn test_rpc_policy_fail_closed() {
+    var t = _t_stub_start(46313);
+    if (t == 0) { assert_eq(1, 1, "rpc/policy fail-closed: loopback unavailable — skipped"); return 0; }
+    _t_stub_resp = _t_resp("application/json", "{\"value\":null}");
+    var base = _t_url(46313, "");
+    sandhi_rpc_clear_all_default_tls_policy();
+    sandhi_rpc_set_default_tls_policy(base, 4096);
+    var al = _t_r96_new();
+    _t_r96_refused = 0;
+    _t_r96_armed = 1;
+    var r = sandhi_rpc_call_a(al, _t_url(46313, "/status"), "GET", 0, SANDHI_RPC_DIALECT_WEBDRIVER);
+    var k1 = sandhi_rpc_err_kind(r);
+    _t_r96_armed = 1;
+    var sr = sandhi_rpc_mcp_stream_a(al, _t_url(46313, "/mcp"), "tools/list", 0, 0, 0);
+    var k2 = sandhi_stream_err(sr);
+    _t_r96_armed = 0;
+    var acc = _t_stub_accepts;
+    _t_stub_end(t);
+    sandhi_rpc_clear_all_default_tls_policy();
+    assert_eq(_t_r96_refused, 1, "rpc/policy fail-closed: the options allocation was the one refused");
+    assert_eq(k1, SANDHI_ERR_INTERNAL, "rpc/policy fail-closed: the call is refused, INTERNAL");
+    assert_eq(k2, SANDHI_ERR_INTERNAL, "rpc/policy fail-closed: the MCP stream too");
+    assert_eq(acc, 0, "rpc/policy fail-closed: nothing connected");
+    return 0;
+}
+
+# ---- S7-09: `_a` RPC verbs keep nothing on the global heap --------------
+
+# 200 MCP calls and 200 WebDriver navigations through one arena reset after
+# each: the global heap does not grow. Through 1.14.0 the JSON build and
+# escape and the session URL kept scratch there, ~0.7-1 KB a call. Mutation:
+# a global str_builder in the build grows it.
+fn test_rpc_global_heap() {
+    var t = _t_stub_start(46314);
+    if (t == 0) { assert_eq(1, 1, "rpc/global heap: loopback unavailable — skipped"); return 0; }
+    _t_stub_resp = _t_resp("application/json", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"value\":null}}");
+    var ar = arena_allocator_growable(262144);
+    var url = _t_url(46314, "/mcp");
+    var base = _t_url(46314, "");
+    sandhi_rpc_mcp_call_a(ar, url, "tools/call", "{\"name\":\"echo\",\"arguments\":{\"text\":\"warm\\nup\"}}");
+    sandhi_wd_navigate_to_a(ar, base, "sid-1", "https://example.test/a?b=\"c\"");
+    reset_via(ar);
+    var g0 = alloc_used();
+    var ok = 0;
+    var i = 0;
+    while (i < 200) {
+        if (sandhi_rpc_ok(sandhi_rpc_mcp_call_a(ar, url, "tools/call", "{\"name\":\"echo\",\"arguments\":{\"text\":\"hi\\tthere\"}}")) == 1) { ok = ok + 1; }
+        reset_via(ar);
+        sandhi_wd_navigate_to_a(ar, base, "sid-1", "https://example.test/a?b=\"c\"");
+        reset_via(ar);
+        sandhi_wd_element_send_keys_a(ar, base, "sid-1", "el-1", "typed \"text\"\n");
+        reset_via(ar);
+        i = i + 1;
+    }
+    var g1 = alloc_used();
+    _t_stub_end(t);
+    assert_eq(ok, 200, "rpc/global heap: every MCP call succeeded");
+    assert_eq(g1 - g0, 0, "rpc/global heap: 600 _a calls grew the global heap by 0 bytes");
+    return 0;
+}
+
+# ---- S7-11: registered options bound an RPC call ----------------------
+
+# The options registry: a copy is kept, the longest match wins, opts = 0
+# removes. 1.14.1 surface.
+fn test_rpc_default_options() {
+    sandhi_rpc_clear_all_default_tls_policy();
+    var o = sandhi_http_options_new();
+    sandhi_http_options_total_ms(o, 1234);
+    assert_eq(sandhi_rpc_set_default_options("https://grid.example", o), SANDHI_OK, "rpc/options: set ok");
+    sandhi_http_options_total_ms(o, 9999);
+    var ec[8];
+    var a = arena_allocator(65536);
+    var got = _sandhi_rpc_endpoint_opts_a(a, "https://grid.example/session/1/url", &ec);
+    assert_eq(load64(&ec), SANDHI_OK, "rpc/options: resolved");
+    assert_eq(sandhi_http_options_get_total_ms(got), 1234, "rpc/options: the registry's copy, taken at set time");
+    assert_eq(_sandhi_rpc_endpoint_opts_a(a, "https://other.example/x", &ec), 0, "rpc/options: another endpoint has none");
+    sandhi_rpc_set_default_tls_policy("https://grid.example", 8192);
+    var got2 = _sandhi_rpc_endpoint_opts_a(a, "https://grid.example/x", &ec);
+    assert_eq(sandhi_http_options_get_tls_policy(got2), 8192, "rpc/options: the endpoint's policy rides on its options");
+    assert_eq(sandhi_http_options_get_total_ms(got2), 1234, "rpc/options: beside its timeout");
+    assert_eq(sandhi_rpc_clear_default_tls_policy("https://grid.example"), SANDHI_OK, "rpc/options: clearing the policy");
+    assert_eq(sandhi_http_options_get_total_ms(_sandhi_rpc_endpoint_opts_a(a, "https://grid.example/x", &ec)), 1234, "rpc/options: keeps the options");
+    assert_eq(sandhi_rpc_set_default_options("https://grid.example", 0), SANDHI_OK, "rpc/options: opts 0 removes");
+    assert_eq(_sandhi_rpc_endpoint_opts_a(a, "https://grid.example/x", &ec), 0, "rpc/options: and nothing is left");
+    assert_eq(_sandhi_rpc_policy_count, 0, "rpc/options: nor any slot");
+    assert_eq(sandhi_rpc_set_default_options("https://grid.example", 0), SANDHI_ERR_INTERNAL, "rpc/options: removing nothing errs");
+    assert_eq(sandhi_rpc_set_default_options(0, o), SANDHI_ERR_INTERNAL, "rpc/options: a 0 base errs");
+    return 0;
+}
+
+# A silent peer (accepts, never answers): an MCP call whose endpoint has
+# registered options with a 300 ms total bound ends TIMEOUT in under 2 s.
+# Through 1.14.0 nothing could bound it and the call hung. Mutation: not
+# applying the registered options hangs until the stub gives up (4 s).
+fn test_rpc_options_timeout() {
+    var t = _t_stub_start(46315);
+    if (t == 0) { assert_eq(1, 1, "rpc/options timeout: loopback unavailable — skipped"); return 0; }
+    _t_stub_silent = 1;
+    var base = _t_url(46315, "");
+    var o = sandhi_http_options_new();
+    sandhi_http_options_read_ms(o, 300);
+    sandhi_http_options_total_ms(o, 300);
+    sandhi_rpc_set_default_options(base, o);
+    var t0 = clock_now_ms();
+    var r = sandhi_rpc_mcp_call(_t_url(46315, "/mcp"), "tools/list", 0);
+    var ms = clock_now_ms() - t0;
+    sandhi_rpc_set_default_options(base, 0);
+    _t_stub_end(t);
+    assert_eq(sandhi_rpc_err_kind(r), SANDHI_ERR_TIMEOUT, "rpc/options timeout: TIMEOUT");
+    assert_lt(ms, 2000, "rpc/options timeout: at the registered bound, not when the peer gave up");
+    return 0;
+}
+
+# ---- S7-12: Appium extras join alwaysMatch ------------------------------
+
+# Through 1.14.0 the extras were the value of a made-up "appium:extras"
+# capability. Mutation: adding the fragment under a key fails the exact body.
+fn test_ap_caps_body() {
+    var a = arena_allocator(65536);
+    var b = _sandhi_ap_caps_body_a(a, "Android", "UiAutomator2", "{\"appium:app\":\"/data/app.apk\",\"appium:deviceName\":\"emulator-5554\"}");
+    _t_streq(b, "{\"capabilities\":{\"alwaysMatch\":{\"platformName\":\"Android\",\"appium:automationName\":\"UiAutomator2\",\"appium:app\":\"/data/app.apk\",\"appium:deviceName\":\"emulator-5554\"}}}", "ap/caps: the extras' members join alwaysMatch");
+    _t_streq(_sandhi_ap_caps_body_a(a, "iOS", "XCUITest", 0), "{\"capabilities\":{\"alwaysMatch\":{\"platformName\":\"iOS\",\"appium:automationName\":\"XCUITest\"}}}", "ap/caps: no extras");
+    _t_streq(_sandhi_ap_caps_body_a(a, "iOS", "XCUITest", "  { }  "), "{\"capabilities\":{\"alwaysMatch\":{\"platformName\":\"iOS\",\"appium:automationName\":\"XCUITest\"}}}", "ap/caps: empty extras");
+    _t_streq(_sandhi_ap_caps_body_a(a, "Android", "UiAutomator2", "\n{ \"appium:noReset\" : true }\n"), "{\"capabilities\":{\"alwaysMatch\":{\"platformName\":\"Android\",\"appium:automationName\":\"UiAutomator2\",\"appium:noReset\" : true}}}", "ap/caps: whitespace around the extras");
+    assert_eq(_sandhi_ap_caps_body_a(a, "Android", "U", "[1]"), 0 - 1, "ap/caps: an array is refused");
+    assert_eq(_sandhi_ap_caps_body_a(a, "Android", "U", "{\"a\":1"), 0 - 1, "ap/caps: an unterminated object is refused");
+    assert_eq(_sandhi_ap_caps_body_a(a, "Android", "U", "{\"a\":1} x"), 0 - 1, "ap/caps: trailing bytes are refused");
+    assert_eq(sandhi_rpc_err_kind(sandhi_ap_new_session_a(a, "http://127.0.0.1:1", "Android", "U", "nope")), SANDHI_ERR_PARSE, "ap/caps: new_session answers PARSE for bad extras");
+    return 0;
+}
+
+# The body on the wire, captured at a loopback stub.
+fn test_ap_new_session_wire() {
+    var t = _t_stub_start(46316);
+    if (t == 0) { assert_eq(1, 1, "ap/wire: loopback unavailable — skipped"); return 0; }
+    _t_stub_resp = _t_resp("application/json", "{\"value\":{\"sessionId\":\"s1\",\"capabilities\":{}}}");
+    var r = sandhi_ap_new_session(_t_url(46316, ""), "Android", "UiAutomator2", "{\"appium:app\":\"/data/app.apk\"}");
+    _t_stub_end(t);
+    assert_eq(sandhi_rpc_ok(r), 1, "ap/wire: session created");
+    assert_eq(_t_has(_t_stub_req, "\"appium:automationName\":\"UiAutomator2\",\"appium:app\":\"/data/app.apk\"}}}"), 1, "ap/wire: appium:app is a direct member of alwaysMatch");
+    assert_eq(_t_has(_t_stub_req, "appium:extras"), 0, "ap/wire: no appium:extras");
+    return 0;
+}
+
+# ---- S7-13: MCP request ids under threads ------------------------------
+
+var _t_id_bufs = 0;
+
+fn _t_id_worker(arg) {
+    var b = load64(_t_id_bufs + arg * 8);
+    var i = 0;
+    while (i < 50000) {
+        store64(b + i * 8, _sandhi_mcp_alloc_id());
+        i = i + 1;
+    }
+    return 0;
+}
+
+# 8 threads x 50,000 ids: no two equal. Through 1.14.0 a plain increment
+# handed duplicates out. Mutation: read-increment-store duplicates ids.
+fn test_mcp_id_threads() {
+    if (THREADS_CONCURRENT != 1) { assert_eq(1, 1, "mcp/id threads: no concurrent threads — skipped"); return 0; }
+    var c0 = _sandhi_mcp_next_id;
+    _t_id_bufs = alloc(64);
+    var t = 0;
+    while (t < 8) { store64(_t_id_bufs + t * 8, alloc(400000)); t = t + 1; }
+    var th = alloc(64);
+    t = 0;
+    while (t < 8) { store64(th + t * 8, thread_create(&_t_id_worker, t)); t = t + 1; }
+    t = 0;
+    while (t < 8) { if (load64(th + t * 8) != 0) { thread_join(load64(th + t * 8)); } t = t + 1; }
+    var seen = alloc(400000);
+    memset(seen, 0, 400000);
+    var dup = 0;
+    var oob = 0;
+    t = 0;
+    while (t < 8) {
+        var b = load64(_t_id_bufs + t * 8);
+        var i = 0;
+        while (i < 50000) {
+            var k = load64(b + i * 8) - c0;
+            if (k < 0 || k >= 400000) { oob = oob + 1; }
+            else {
+                if (load8(seen + k) != 0) { dup = dup + 1; }
+                store8(seen + k, 1);
+            }
+            i = i + 1;
+        }
+        t = t + 1;
+    }
+    assert_eq(dup, 0, "mcp/id threads: no id handed out twice");
+    assert_eq(oob, 0, "mcp/id threads: every id in the block handed out");
+    assert_eq(_sandhi_mcp_next_id, c0 + 400000, "mcp/id threads: the counter advanced once per id");
+    return 0;
+}
+
+# ---- S7-14: 0 ids and values are refused, not dereferenced -------------
+
+# Through 1.14.0 each of these crashed. Mutation: dropping a guard crashes.
+fn test_rpc_null_inputs() {
+    var t = _t_stub_start(46317);
+    if (t == 0) { assert_eq(1, 1, "rpc/null inputs: loopback unavailable — skipped"); return 0; }
+    _t_stub_resp = _t_resp("application/json", "{\"value\":null}");
+    var base = _t_url(46317, "");
+    assert_eq(sandhi_rpc_err_kind(sandhi_wd_delete_session(base, 0)), SANDHI_ERR_INTERNAL, "rpc/null inputs: delete_session with a 0 id");
+    assert_eq(sandhi_rpc_err_kind(sandhi_wd_element_click(base, "sid", 0)), SANDHI_ERR_INTERNAL, "rpc/null inputs: click with a 0 element");
+    assert_eq(sandhi_rpc_err_kind(sandhi_wd_element_text(base, 0, "el")), SANDHI_ERR_INTERNAL, "rpc/null inputs: text with a 0 session");
+    assert_eq(sandhi_rpc_err_kind(sandhi_wd_element_attribute(base, "sid", "el", 0)), SANDHI_ERR_INTERNAL, "rpc/null inputs: attribute with a 0 name");
+    assert_eq(sandhi_rpc_err_kind(sandhi_wd_element_send_keys(base, "sid", 0, "x")), SANDHI_ERR_INTERNAL, "rpc/null inputs: send_keys with a 0 element");
+    assert_eq(sandhi_rpc_err_kind(sandhi_wd_navigate_to(0, "sid", "u")), SANDHI_ERR_INTERNAL, "rpc/null inputs: navigate with a 0 base");
+    assert_eq(sandhi_rpc_err_kind(sandhi_ap_source(base, 0)), SANDHI_ERR_INTERNAL, "rpc/null inputs: ap source with a 0 session");
+    assert_eq(sandhi_rpc_err_kind(sandhi_ap_set_context(base, 0, "NATIVE_APP")), SANDHI_ERR_INTERNAL, "rpc/null inputs: ap set_context with a 0 session");
+    assert_eq(sandhi_rpc_err_kind(sandhi_rpc_mcp_call(0, "m", 0)), SANDHI_ERR_INTERNAL, "rpc/null inputs: mcp with a 0 url");
+    var acc = _t_stub_accepts;
+    _t_stub_end(t);
+    assert_eq(acc, 0, "rpc/null inputs: none of them connected");
+    sandhi_rpc_clear_all_default_tls_policy();
+    sandhi_rpc_set_default_tls_policy("https://g.example", 4096);
+    assert_eq(sandhi_rpc_get_default_tls_policy(0), 0, "rpc/null inputs: get_default_tls_policy(0) is 0");
+    sandhi_rpc_clear_all_default_tls_policy();
+    var o = sandhi_json_obj_new();
+    assert_eq(sandhi_json_add_raw(o, "k", 0), 0, "rpc/null inputs: add_raw with a 0 fragment adds");
+    sandhi_json_add_bool(o, "b", 2);
+    sandhi_json_add_bool(o, "c", 0);
+    assert_streq(sandhi_json_build(o), "{\"k\":null,\"b\":true,\"c\":false}", "rpc/null inputs: a 0 fragment is null, any non-zero bool is true");
+    return 0;
+}
+
+# ---- S7-16: the profile phases complete in the documented order --------
+
+fn test_prof_phase_order() {
+    var t = _t_stub_start(46318);
+    if (t == 0) { assert_eq(1, 1, "prof/order: loopback unavailable — skipped"); return 0; }
+    _t_stub_resp = _t_resp("application/json", "{}");
+    sandhi_prof_enable(1);
+    var r = sandhi_http_get(_t_url(46318, "/p"), 0);
+    var u = sandhi_prof_get(SANDHI_PROF_PHASE_URL_PARSE_END);
+    var b = sandhi_prof_get(SANDHI_PROF_PHASE_REQ_BUILD_END);
+    var d = sandhi_prof_get(SANDHI_PROF_PHASE_DNS_END);
+    var c = sandhi_prof_get(SANDHI_PROF_PHASE_CONN_OPEN_END);
+    var x = sandhi_prof_get(SANDHI_PROF_PHASE_EXCHANGE_END);
+    sandhi_prof_enable(0);
+    _t_stub_end(t);
+    assert_eq(sandhi_http_status(r), 200, "prof/order: the request completed");
+    assert_eq(u <= b && b <= d && d <= c && c <= x, 1, "prof/order: URL_PARSE <= REQ_BUILD <= DNS <= CONN_OPEN <= EXCHANGE");
+    return 0;
+}
+
+# ---- S7-17: the MCP transport's Accept and event-stream answers --------
+
+var _t_sse_seen = 0;
+
+fn _t_sse_cb(ctx, ev): i64 {
+    _t_sse_seen = _t_sse_seen + 1;
+    return 1;
+}
+
+# Through 1.14.0 a unary call accepted only application/json and the stream
+# only text/event-stream: SDK servers answer both with 406. Mutation: the
+# old Accept values fail the captures.
+fn test_mcp_accept() {
+    var t = _t_stub_start(46319);
+    if (t == 0) { assert_eq(1, 1, "mcp/accept: loopback unavailable — skipped"); return 0; }
+    _t_stub_resp = _t_resp("application/json", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}");
+    sandhi_rpc_mcp_call(_t_url(46319, "/mcp"), "tools/list", 0);
+    var unary = _t_has(_t_stub_req, "\r\nAccept: application/json, text/event-stream\r\n");
+    _t_stub_resp = _t_resp("text/event-stream", "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"n\"}\n\n");
+    _t_sse_seen = 0;
+    var sr = sandhi_rpc_mcp_stream(_t_url(46319, "/mcp"), "tools/list", 0, &_t_sse_cb, 0);
+    var stream = _t_has(_t_stub_req, "\r\nAccept: application/json, text/event-stream\r\n");
+    _t_stub_end(t);
+    assert_eq(unary, 1, "mcp/accept: a unary call lists both media types");
+    assert_eq(stream, 1, "mcp/accept: so does the stream");
+    assert_eq(sandhi_stream_err(sr), SANDHI_OK, "mcp/accept: the stream ran");
+    assert_eq(_t_sse_seen, 1, "mcp/accept: and delivered its event");
+    return 0;
+}
+
+# A server answering the POST with an event stream: the unary call takes the
+# event carrying the response to its id, after a notification and a response
+# to another id. Through 1.14.0 the SSE text was "parsed" as JSON. Mutation:
+# wrapping the raw body fails the id and result reads.
+fn test_mcp_sse_response() {
+    var t = _t_stub_start(46320);
+    if (t == 0) { assert_eq(1, 1, "mcp/sse: loopback unavailable — skipped"); return 0; }
+    var next = _sandhi_mcp_next_id;
+    var body = alloc(512);
+    var o = 0;
+    var p1 = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"p\":1}}\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":999999,\"result\":{\"other\":1}}\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":";
+    memcpy(body, p1, strlen(p1));
+    o = strlen(p1);
+    o = o + fmt_int_buf(next, body + o);
+    var p2 = ",\"result\":{\"tools\":[]}}\n\n";
+    memcpy(body + o, p2, strlen(p2) + 1);
+    _t_stub_resp = _t_resp("text/event-stream; charset=utf-8", body);
+    var r = sandhi_rpc_mcp_call(_t_url(46320, "/mcp"), "tools/list", 0);
+    _t_stub_resp = _t_resp("text/event-stream", "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"n\"}\n\n");
+    var r2 = sandhi_rpc_mcp_call(_t_url(46320, "/mcp"), "tools/list", 0);
+    _t_stub_end(t);
+    assert_eq(sandhi_rpc_ok(r), 1, "mcp/sse: an event-stream answer is ok");
+    _t_streq(sandhi_rpc_mcp_result_raw(r), "{\"tools\":[]}", "mcp/sse: its result is the matching event's");
+    assert_eq(sandhi_json_get_int(sandhi_rpc_body(r), "id"), next, "mcp/sse: the body is the response to this request");
+    assert_eq(sandhi_rpc_err_kind(r2), SANDHI_ERR_PROTOCOL, "mcp/sse: a stream with no response is PROTOCOL");
+    return 0;
+}
+
+# ---- S7-18: the method is a token ---------------------------------------
+
+# Through 1.14.0 a CR LF in the method smuggled a request. Mutation: dropping
+# the check connects (and the stub sees the smuggled line).
+fn test_rpc_method_token() {
+    var t = _t_stub_start(46321);
+    if (t == 0) { assert_eq(1, 1, "rpc/method: loopback unavailable — skipped"); return 0; }
+    _t_stub_resp = _t_resp("application/json", "{}");
+    var url = _t_url(46321, "/session");
+    var bad = 0;
+    if (sandhi_rpc_err_kind(sandhi_rpc_call(url, "DELETE /session/other HTTP/1.1\r\nX-Smuggled: 1\r\n\r\nGET", 0, 0)) != SANDHI_ERR_PARSE) { bad = bad + 1; }
+    if (sandhi_rpc_err_kind(sandhi_rpc_call(url, "GET /x", 0, 0)) != SANDHI_ERR_PARSE) { bad = bad + 1; }
+    if (sandhi_rpc_err_kind(sandhi_rpc_call(url, "", 0, 0)) != SANDHI_ERR_PARSE) { bad = bad + 1; }
+    if (sandhi_rpc_err_kind(sandhi_rpc_call(url, "G\tET", 0, 0)) != SANDHI_ERR_PARSE) { bad = bad + 1; }
+    if (sandhi_rpc_err_kind(sandhi_rpc_call_with_headers(url, "GET\n", 0, 0, 0)) != SANDHI_ERR_PARSE) { bad = bad + 1; }
+    var acc = _t_stub_accepts;
+    var ok = sandhi_rpc_call(url, "M-SEARCH", 0, 0);
+    _t_stub_end(t);
+    assert_eq(bad, 0, "rpc/method: every non-token method is PARSE");
+    assert_eq(acc, 0, "rpc/method: and none of them connected");
+    assert_eq(sandhi_rpc_http_status(ok), 200, "rpc/method: a token with '-' goes out");
+    assert_eq(_sandhi_hdr_is_token("PATCH"), 1, "rpc/method: PATCH is a token");
+    assert_eq(_sandhi_hdr_is_token("GET "), 0, "rpc/method: a trailing space is not");
+    return 0;
+}
+
+# ---- S7-19: equivalent spellings of an endpoint match ------------------
+
+# Through 1.14.0 each of these resolved no policy: the call went out
+# unpinned. Mutation: the raw byte-prefix rule fails them.
+fn test_rpc_policy_normalized() {
+    sandhi_rpc_clear_all_default_tls_policy();
+    sandhi_rpc_set_default_tls_policy("https://Grid.Example.com", 4096);
+    assert_eq(_sandhi_rpc_resolve_policy("https://grid.example.com/session/1/url"), 4096, "rpc/normalize: host case");
+    sandhi_rpc_clear_all_default_tls_policy();
+    sandhi_rpc_set_default_tls_policy("HTTPS://grid.example.com", 4096);
+    assert_eq(_sandhi_rpc_resolve_policy("https://grid.example.com/session/1/url"), 4096, "rpc/normalize: scheme case");
+    sandhi_rpc_clear_all_default_tls_policy();
+    sandhi_rpc_set_default_tls_policy("https://grid.example.com:443", 4096);
+    assert_eq(_sandhi_rpc_resolve_policy("https://grid.example.com/session/1/url"), 4096, "rpc/normalize: explicit default port on the base");
+    sandhi_rpc_clear_all_default_tls_policy();
+    sandhi_rpc_set_default_tls_policy("https://grid.example.com", 4096);
+    assert_eq(_sandhi_rpc_resolve_policy("https://grid.example.com:443/session/1/url"), 4096, "rpc/normalize: explicit default port on the URL");
+    assert_eq(_sandhi_rpc_resolve_policy("https://grid.example.com:4443/"), 0, "rpc/normalize: another port does not match");
+    assert_eq(_sandhi_rpc_resolve_policy("http://grid.example.com/"), 0, "rpc/normalize: another scheme does not match");
+    assert_eq(_sandhi_rpc_resolve_policy("https://grid.example.com.evil/"), 0, "rpc/normalize: a longer host does not match");
+    assert_eq(_sandhi_rpc_resolve_policy("https://user@grid.example.com/x"), 4096, "rpc/normalize: userinfo is not the host");
+    sandhi_rpc_clear_all_default_tls_policy();
+    sandhi_rpc_set_default_tls_policy("https://mcp.example.com/messages", 4096);
+    assert_eq(_sandhi_rpc_resolve_policy("https://mcp.example.com/messages?sessionId=abc"), 4096, "rpc/normalize: a query string");
+    assert_eq(_sandhi_rpc_resolve_policy("https://mcp.example.com/messages#frag"), 4096, "rpc/normalize: a fragment");
+    assert_eq(_sandhi_rpc_resolve_policy("https://mcp.example.com/messagesX"), 0, "rpc/normalize: a longer path segment does not match");
+    assert_eq(_sandhi_rpc_resolve_policy("https://mcp.example.com/other?x=/messages"), 0, "rpc/normalize: the query is not the path");
+    sandhi_rpc_clear_all_default_tls_policy();
+    sandhi_rpc_set_default_tls_policy("https://mcp.example.com/", 4096);
+    assert_eq(_sandhi_rpc_resolve_policy("https://mcp.example.com"), 4096, "rpc/normalize: a trailing slash covers the bare origin");
+    assert_eq(sandhi_rpc_set_default_tls_policy("https://MCP.example.com", 8192), SANDHI_OK, "rpc/normalize: an equivalent spelling");
+    assert_eq(_sandhi_rpc_policy_count, 1, "rpc/normalize: replaces the entry");
+    assert_eq(sandhi_rpc_get_default_tls_policy("https://mcp.example.com:443/"), 8192, "rpc/normalize: get by any spelling");
+    sandhi_rpc_set_default_tls_policy("https://[::1]:4444/wd", 12288);
+    assert_eq(_sandhi_rpc_resolve_policy("https://[::1]:4444/wd/session"), 12288, "rpc/normalize: an IPv6 literal");
+    assert_eq(_sandhi_rpc_resolve_policy("https://[::1]/wd/session"), 0, "rpc/normalize: with its port");
+    sandhi_rpc_clear_all_default_tls_policy();
+    sandhi_rpc_set_default_tls_policy("grid", 4096);
+    assert_eq(_sandhi_rpc_resolve_policy("grid/x"), 4096, "rpc/normalize: a base that is not a URL keeps the byte rule");
+    sandhi_rpc_clear_all_default_tls_policy();
+    return 0;
+}
+
+# ================================================================
 # Runner
 # ================================================================
 
@@ -351,6 +1197,50 @@ fn main() {
     test_rpc_default_tls_policy();
     test_group("rpc/tls/default_policy_cap");
     test_rpc_default_tls_policy_cap();
+
+    # 1.14.1 — P(-1) sweep (area E)
+    test_group("obs/trace/threads");
+    test_trace_threads();
+    test_group("obs/trace/toggle");
+    test_trace_toggle();
+    test_group("rpc/registry/threads");
+    test_rpc_registry_threads();
+    test_group("rpc/caller_headers");
+    test_rpc_caller_headers_untouched();
+    test_group("rpc/null_result");
+    test_rpc_null_result();
+    test_group("rpc/json/builder_oom");
+    test_json_builder_oom();
+    test_group("rpc/oom_sweep");
+    test_rpc_oom_sweep();
+    test_group("rpc/json/depth");
+    test_json_depth();
+    test_group("rpc/policy_fail_closed");
+    test_rpc_policy_fail_closed();
+    test_group("rpc/global_heap");
+    test_rpc_global_heap();
+    test_group("rpc/default_options");
+    test_rpc_default_options();
+    test_group("rpc/options_timeout");
+    test_rpc_options_timeout();
+    test_group("rpc/appium/caps_body");
+    test_ap_caps_body();
+    test_group("rpc/appium/new_session_wire");
+    test_ap_new_session_wire();
+    test_group("rpc/mcp/id_threads");
+    test_mcp_id_threads();
+    test_group("rpc/null_inputs");
+    test_rpc_null_inputs();
+    test_group("obs/prof/phase_order");
+    test_prof_phase_order();
+    test_group("rpc/mcp/accept");
+    test_mcp_accept();
+    test_group("rpc/mcp/sse_response");
+    test_mcp_sse_response();
+    test_group("rpc/method_token");
+    test_rpc_method_token();
+    test_group("rpc/tls/normalized");
+    test_rpc_policy_normalized();
 
     return assert_summary();
 }

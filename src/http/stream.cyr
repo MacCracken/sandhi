@@ -2,13 +2,20 @@
 #
 # Sends an HTTP request, reads the response incrementally, feeds the
 # body bytes through the SSE parser, and calls a callback per event.
-# Supports both `Transfer-Encoding: chunked` and close-delimited
-# bodies — both are common for SSE streams (`text/event-stream`).
+# Supports `Transfer-Encoding: chunked`, Content-Length and close-delimited
+# bodies — all are seen for SSE streams (`text/event-stream`).
 #
 # Callback contract:
 #   fn callback(ctx, event) -> int
 #     return 1 to keep consuming the stream
 #     return 0 to stop the stream early (connection closed cleanly)
+#   The event and its strings are lent to the callback: they are valid until
+#   it returns, so copy anything kept. (1.14.1; through 1.14.0 every event
+#   and every read's parse stayed in `a` for the life of the stream, S6-04.)
+#
+# Only a 2xx response is parsed for events; any other status ends the
+# stream with that status and SANDHI_ERR_REMOTE, the body unread (1.14.1,
+# as download has always done). Interim 1xx heads are skipped.
 #
 # Result struct (32 bytes):
 #   +0   http_status        (int — 0 if no status line ever seen)
@@ -57,24 +64,40 @@ fn sandhi_stream_stopped(r): i64 { if (r == 0) { return 0; } return load64(r + S
 # Buffer helpers
 # ================================================================
 #
-# A stream-buffer is a cstr-shaped alloc with len + cap bookkeeping.
-# Bytes are appended from the network at the tail and consumed from
-# the head as SSE parses complete events.
+# A stream-buffer holds up to `cap` bytes (a NUL after them), appended at the
+# tail and consumed from the head. 1.14.1 — it starts small and grows toward
+# `cap` as bytes arrive (S6-10): through 1.14.0 the whole `cap` was reserved
+# up front, so a stream took 2-3 x max_response_bytes whatever it carried
+# (33.5 MB for a 12-byte stream at a 16 MiB cap, kept for good on the bare
+# verbs). It grows through the allocator it was made from, or, made by
+# `_sandhi_sb_new_fl`, is freelist blocks that `_sandhi_sb_free` gives back.
 
 enum SandhiStreamBufOff {
-    SANDHI_SB_OFF_PTR = 0;
-    SANDHI_SB_OFF_LEN = 8;
-    SANDHI_SB_OFF_CAP = 16;
+    SANDHI_SB_OFF_PTR   = 0;
+    SANDHI_SB_OFF_LEN   = 8;
+    SANDHI_SB_OFF_CAP   = 16;
+    SANDHI_SB_OFF_SIZE  = 24;
+    SANDHI_SB_OFF_ALLOC = 32;
 }
 
+const _SANDHI_SB_HDR = 40;
+
+# The most a buffer from `_sandhi_sb_new_a` takes before its first growth.
+const _SANDHI_SB_FIRST = 16384;
+
 fn _sandhi_sb_new_a(a, cap): i64 {
-    var sb = alloc_via(a, 24);
+    var sb = alloc_via(a, _SANDHI_SB_HDR);
     if (sb == 0) { return 0; }
-    var buf = alloc_via(a, cap + 1);
+    var first = cap;
+    if (first > _SANDHI_SB_FIRST) { first = _SANDHI_SB_FIRST; }
+    if (first < 0) { first = 0; }
+    var buf = alloc_via(a, first + 1);
     if (buf == 0) { return 0; }
     store64(sb + SANDHI_SB_OFF_PTR, buf);
     store64(sb + SANDHI_SB_OFF_LEN, 0);
     store64(sb + SANDHI_SB_OFF_CAP, cap);
+    store64(sb + SANDHI_SB_OFF_SIZE, first);
+    store64(sb + SANDHI_SB_OFF_ALLOC, a);
     return sb;
 }
 
@@ -82,16 +105,74 @@ fn _sandhi_sb_new(cap): i64 {
     return _sandhi_sb_new_a(default_alloc(), cap);
 }
 
+# A buffer of freelist blocks holding up to `cap` bytes, `first` of them
+# allocated now, or 0. Give it back with `_sandhi_sb_free`. 1.14.1
+fn _sandhi_sb_new_fl(cap, first): i64 {
+    var sb = fl_alloc(_SANDHI_SB_HDR);
+    if (sb == 0) { return 0; }
+    var f = first;
+    if (f > cap) { f = cap; }
+    if (f < 0) { f = 0; }
+    var buf = fl_alloc(f + 1);
+    if (buf == 0) { fl_free(sb); return 0; }
+    store64(sb + SANDHI_SB_OFF_PTR, buf);
+    store64(sb + SANDHI_SB_OFF_LEN, 0);
+    store64(sb + SANDHI_SB_OFF_CAP, cap);
+    store64(sb + SANDHI_SB_OFF_SIZE, f);
+    store64(sb + SANDHI_SB_OFF_ALLOC, 0);
+    return sb;
+}
+
+# Give back a `_sandhi_sb_new_fl` buffer; one from an allocator is left to it.
+fn _sandhi_sb_free(sb): i64 {
+    if (sb == 0) { return 0; }
+    if (load64(sb + SANDHI_SB_OFF_ALLOC) != 0) { return 0; }
+    fl_free(load64(sb + SANDHI_SB_OFF_PTR));
+    fl_free(sb);
+    return 0;
+}
+
 fn _sandhi_sb_ptr(sb): i64 { return load64(sb + SANDHI_SB_OFF_PTR); }
 fn _sandhi_sb_len(sb): i64 { return load64(sb + SANDHI_SB_OFF_LEN); }
 fn _sandhi_sb_cap(sb): i64 { return load64(sb + SANDHI_SB_OFF_CAP); }
 
+# Room for `need` bytes (and the NUL slot), growing by doubling up to the
+# cap. 0, -1 when `need` is over the cap, -2 when no memory.
+fn _sandhi_sb_reserve(sb, need): i64 {
+    var size = load64(sb + SANDHI_SB_OFF_SIZE);
+    if (need <= size) { return 0; }
+    var cap = load64(sb + SANDHI_SB_OFF_CAP);
+    if (need > cap) { return 0 - 1; }
+    var ns = size * 2;
+    if (ns < 256) { ns = 256; }
+    while (ns < need) { ns = ns * 2; }
+    if (ns > cap) { ns = cap; }
+    var old = load64(sb + SANDHI_SB_OFF_PTR);
+    var al = load64(sb + SANDHI_SB_OFF_ALLOC);
+    var nb = 0;
+    if (al == 0) {
+        nb = fl_alloc(ns + 1);
+        if (nb == 0) { return 0 - 2; }
+        var len = load64(sb + SANDHI_SB_OFF_LEN);
+        if (len > 0) { memcpy(nb, old, len); }
+        fl_free(old);
+    } else {
+        nb = realloc_via(al, old, size + 1, ns + 1);
+        if (nb == 0) { return 0 - 2; }
+    }
+    store64(sb + SANDHI_SB_OFF_PTR, nb);
+    store64(sb + SANDHI_SB_OFF_SIZE, ns);
+    return 0;
+}
+
 # Append `n` bytes from `src` onto the buffer. Returns 0 on success,
-# -1 on overflow (caller decides whether to grow or drop).
+# -1 when they would take it past its cap, -2 when it cannot grow (no memory).
 fn _sandhi_sb_append(sb, src, n): i64 {
     var len = _sandhi_sb_len(sb);
-    var cap = _sandhi_sb_cap(sb);
-    if (len + n > cap) { return 0 - 1; }
+    if (n <= 0) { return 0; }
+    if (len + n > _sandhi_sb_cap(sb)) { return 0 - 1; }
+    var r = _sandhi_sb_reserve(sb, len + n);
+    if (r != 0) { return r; }
     var p = _sandhi_sb_ptr(sb);
     memcpy(p + len, src, n);
     store64(sb + SANDHI_SB_OFF_LEN, len + n);
@@ -116,14 +197,25 @@ fn _sandhi_sb_consume(sb, n): i64 {
 # HTTP header drain (incremental)
 # ================================================================
 
-# Find `\r\n\r\n` in sb. Returns byte offset just past the marker, or
-# -1 when the marker is absent from the buffer so far.
+# Find the end of the header block in sb. Returns byte offset just past the
+# marker, or -1 when the marker is absent from the buffer so far.
 fn _sandhi_stream_headers_end(sb): i64 {
+    return _sandhi_stream_headers_end_from(sb, 0);
+}
+
+# The same, scanning from `from`. 1.14.1 — `\n\n` ends a block too, as the
+# buffered client has always accepted (S6-13: an LF-only server streamed to
+# PROTOCOL), and a caller resumes from 3 bytes before what it scanned last
+# (S6-15: every read rescanned the block from byte 0).
+fn _sandhi_stream_headers_end_from(sb, from): i64 {
     var p = _sandhi_sb_ptr(sb);
     var n = _sandhi_sb_len(sb);
-    var i = 0;
-    while (i + 3 < n) {
-        if (load8(p + i) == 13 && load8(p + i + 1) == 10
+    var i = from;
+    if (i < 0) { i = 0; }
+    while (i + 1 < n) {
+        var c = load8(p + i);
+        if (c == 10 && load8(p + i + 1) == 10) { return i + 2; }
+        if (c == 13 && i + 3 < n && load8(p + i + 1) == 10
           && load8(p + i + 2) == 13 && load8(p + i + 3) == 10) {
             return i + 4;
         }
@@ -132,18 +224,90 @@ fn _sandhi_stream_headers_end(sb): i64 {
     return 0 - 1;
 }
 
+# Read a response head into `buf`, which may already hold bytes, skipping
+# interim 1xx heads (101 is final): the final head's length, its bytes at
+# the front of `buf`, or `0 - SANDHI_ERR_*`. A head longer than `cap` is
+# PROTOCOL; each read is bounded as the stream's are. `buf` must have room
+# for `cap` bytes and one read. Shared by the stream and download. 1.14.1
+fn _sandhi_stream_read_head(conn, buf, scratch, cap, read_ms, deadline_ms): i64 {
+    var scan = 0;
+    loop {
+        var he = _sandhi_stream_headers_end_from(buf, scan);
+        if (he >= 0) {
+            if (he > cap) { return 0 - SANDHI_ERR_PROTOCOL; }
+            var s = _sandhi_resp_status(_sandhi_sb_ptr(buf), he);
+            if (s >= 100 && s < 200 && s != 101) {
+                _sandhi_sb_consume(buf, he);
+                scan = 0;
+                continue;
+            }
+            return he;
+        }
+        var len = _sandhi_sb_len(buf);
+        if (len > cap) { return 0 - SANDHI_ERR_PROTOCOL; }
+        scan = len - 3;
+        if (scan < 0) { scan = 0; }
+        var n = _sandhi_conn_recv_dl(conn, scratch, _SANDHI_STREAM_READ_CHUNK, read_ms, deadline_ms);
+        if (n == 0 - _SANDHI_EAGAIN) { return 0 - SANDHI_ERR_TIMEOUT; }
+        if (n < 0) { return 0 - SANDHI_ERR_CONNECT; }
+        if (n == 0) { return 0 - SANDHI_ERR_PROTOCOL; }
+        var ap = _sandhi_sb_append(buf, scratch, n);
+        if (ap == 0 - 2) { return 0 - SANDHI_ERR_INTERNAL; }
+        if (ap < 0) { return 0 - SANDHI_ERR_PROTOCOL; }
+    }
+    return 0 - SANDHI_ERR_PROTOCOL;
+}
+
+# Parse the head `hp[0, he)`: its status, or `0 - SANDHI_ERR_*`. Writes the
+# headers (parsed into `a`), 1 when the body is chunked, and the declared
+# Content-Length (-1 when absent) to the three words at `out`. A malformed
+# Content-Length is PROTOCOL. 1.14.1
+fn _sandhi_stream_parse_head_a(a, hp, he, out): i64 {
+    var status = _sandhi_resp_status(hp, he);
+    if (status == 0) { return 0 - SANDHI_ERR_PROTOCOL; }
+    var hstart = _sandhi_resp_eol(hp, 0, he);
+    if (hstart < he && load8(hp + hstart) == 13) { hstart = hstart + 1; }
+    if (hstart < he && load8(hp + hstart) == 10) { hstart = hstart + 1; }
+    var hend = _sandhi_resp_headers_end(hp, he);
+    if (hend < 0) { hend = he; }
+    if (hend < hstart) { hend = hstart; }
+    # 1.9.12 P1 — OOM here answers 0, and `_sandhi_resp_is_chunked(0)` is
+    # `vec_len(0)` → SIGSEGV. `src/http/h2/response.cyr` has carried this
+    # guard since 1.2.8.
+    var headers = sandhi_headers_parse_a(a, hp + hstart, hend - hstart);
+    if (headers == 0) { return 0 - SANDHI_ERR_INTERNAL; }
+    var chunked = 0;
+    if (_sandhi_resp_is_chunked(headers) == 1) { chunked = 1; }
+    var clen = 0 - 1;
+    if (chunked == 0) {
+        var v = sandhi_headers_get(headers, "Content-Length");
+        if (v != 0) {
+            clen = _sandhi_resp_parse_clen(v);
+            if (clen < 0) { return 0 - SANDHI_ERR_PROTOCOL; }
+        }
+    }
+    store64(out, headers);
+    store64(out + 8, chunked);
+    store64(out + 16, clen);
+    return status;
+}
+
 # ================================================================
 # Chunked decoder state machine
 # ================================================================
 #
-# Chunked = {size-hex "\r\n" data-bytes "\r\n"}... "0\r\n\r\n"
+# Chunked = {size-hex [ext] "\r\n" data-bytes "\r\n"}... "0\r\n" [trailers] "\r\n"
 # State struct (16 bytes):
-#   +0   remaining_in_chunk (int — bytes left in current chunk, -1 if reading size)
+#   +0   remaining_in_chunk (int — bytes left in current chunk; -1 reading a
+#                            size line; -3 owed the CRLF after a chunk's data)
 #   +8   done               (int — 1 when terminal 0-length chunk seen)
 enum SandhiChunkOff {
     SANDHI_CHUNK_OFF_REM  = 0;
     SANDHI_CHUNK_OFF_DONE = 8;
 }
+
+# The `remaining_in_chunk` state between a chunk's data and its CRLF.
+const _SANDHI_CHUNK_CRLF = 0 - 3;
 
 fn _sandhi_chunk_state_new_a(a): i64 {
     var c = alloc_via(a, 16);
@@ -164,23 +328,31 @@ fn _sandhi_chunk_set_rem(c, v): i64 { store64(c + SANDHI_CHUNK_OFF_REM, v); retu
 fn _sandhi_chunk_set_done(c, v): i64 { store64(c + SANDHI_CHUNK_OFF_DONE, v); return 0; }
 
 # Parse one hex chunk-size line out of sb starting at offset 0.
-# Returns (size | (consumed_offset << 32)), or -1 if no complete line yet.
+# Returns (size | (consumed_offset << 32)), -1 if no complete line yet, or
+# -2 when the line can never be a size line.
 fn _sandhi_chunk_parse_size(sb): i64 {
-    var p = _sandhi_sb_ptr(sb);
-    var n = _sandhi_sb_len(sb);
+    return _sandhi_chunk_parse_size_at(_sandhi_sb_ptr(sb), _sandhi_sb_len(sb));
+}
+
+# The longest chunk-size line accepted, extensions and line end included.
+const _SANDHI_CHUNK_LINE_MAX = 4096;
+
+# The same over the `n` bytes at `p`. 1.14.1 — a size line longer than
+# _SANDHI_CHUNK_LINE_MAX is refused (-2): a peer dribbling an endless
+# extension made every read rescan it from its first byte.
+fn _sandhi_chunk_parse_size_at(p, n): i64 {
+    var over = 0;
+    if (n > _SANDHI_CHUNK_LINE_MAX) {
+        n = _SANDHI_CHUNK_LINE_MAX;
+        over = 1;
+    }
     var size = 0;
     var seen_digit = 0;
     var i = 0;
     # Skip a leading CRLF/LF left over from the previous chunk's trailing
-    # terminator when it arrives split across a buffer refill. The inline
-    # eat in _sandhi_stream_decode_chunked_into only fires when BOTH
-    # terminator bytes are already buffered; if the recv boundary lands
-    # mid-CRLF, the bytes linger at the head of the next size line. Without
-    # this skip the scan finds no hex digit, returns -1 ("need more")
-    # forever, and the buffer grows until it overflows (surfaced as a
-    # spurious PROTOCOL error on large chunked bodies). The skipped bytes
-    # are folded into the returned consumed-offset, so the caller drains
-    # them too.
+    # terminator (1.6.5; since 1.14.1 the decoder consumes that CRLF itself,
+    # so this only tolerates a stray blank line). The skipped bytes are
+    # folded into the returned consumed-offset, so the caller drains them too.
     while (i < n && (load8(p + i) == 13 || load8(p + i) == 10)) { i = i + 1; }
     while (i < n) {
         var c = load8(p + i);
@@ -202,17 +374,99 @@ fn _sandhi_chunk_parse_size(sb): i64 {
         # "need more bytes" and would make the decoder buffer forever.
         if (size > _SANDHI_RESP_CHUNK_MAX) { return 0 - 2; }
     }
-    # Skip chunk extensions (";name=value" etc.) up to CRLF/LF.
-    while (i < n && load8(p + i) != 13 && load8(p + i) != 10) { i = i + 1; }
-    if (i >= n) { return 0 - 1; }
-    if (load8(p + i) == 13) {
-        i = i + 1;
-        if (i >= n) { return 0 - 1; }
+    # 1.14.1 — after the digits only whitespace, a `;` extension or the line
+    # end may follow, and a size line must hold a digit and end in CRLF or LF.
+    # Through 1.14.0 a complete line with no digit (`zz`) or a CR not followed
+    # by LF answered "need more", so the decoder waited for bytes that could
+    # never help and a malformed body ended as SANDHI_OK at EOF (S6-12).
+    while (i < n && (load8(p + i) == 32 || load8(p + i) == 9)) { i = i + 1; }
+    if (i < n && load8(p + i) == 59) {
+        while (i < n && load8(p + i) != 13 && load8(p + i) != 10) { i = i + 1; }
     }
-    if (load8(p + i) != 10) { return 0 - 1; }
-    i = i + 1;
-    if (seen_digit == 0) { return 0 - 1; }
+    if (i >= n) { return 0 - 1 - over; }
+    var e = load8(p + i);
+    if (e == 13) {
+        if (i + 1 >= n) { return 0 - 1 - over; }
+        if (load8(p + i + 1) != 10) { return 0 - 2; }
+        i = i + 2;
+    } elif (e == 10) {
+        i = i + 1;
+    } else {
+        return 0 - 2;
+    }
+    if (seen_digit == 0) { return 0 - 2; }
     return size | (i << 32);
+}
+
+# Decode as many chunked frames as possible out of `in_sb` into
+# `out_sb`. Advances chunk_state. Stops when a complete frame can't
+# be parsed, `out_sb` is full, or the terminal 0-chunk is seen.
+# Returns 0, -1 on malformed framing (a size line that can never parse, or
+# chunk data not followed by CRLF), -2 when `out_sb` cannot grow.
+#
+# 1.14.1 — the input is walked with an offset and consumed once at the end:
+# consuming each size line, data run and CRLF shifted the whole buffer, so a
+# body of 1-byte chunks cost O(n^2) per read (S6-15: 251 ms per 16 KiB read).
+# The CRLF owed after a chunk's data is checked, not skipped if present.
+fn _sandhi_stream_decode_chunked_into(in_sb, chunk_state, out_sb): i64 {
+    var p = _sandhi_sb_ptr(in_sb);
+    var len = _sandhi_sb_len(in_sb);
+    var off = 0;
+    var rc = 0;
+    loop {
+        if (_sandhi_chunk_done(chunk_state) == 1) { break; }
+        var rem = _sandhi_chunk_rem(chunk_state);
+        if (rem == 0 - 1) {
+            # Reading a chunk-size line.
+            var sz = _sandhi_chunk_parse_size_at(p + off, len - off);
+            if (sz == 0 - 1) { break; }  # need more bytes
+            # 1.9.12 P1 — an oversize/unrepresentable chunk size is a protocol
+            # error, not "need more"; refused, never decoded on.
+            if (sz == 0 - 2) { rc = 0 - 1; break; }
+            var size = sz & 0xFFFFFFFF;
+            off = off + ((sz >> 32) & 0xFFFFFFFF);
+            if (size == 0) {
+                _sandhi_chunk_set_done(chunk_state, 1);
+                break;
+            }
+            _sandhi_chunk_set_rem(chunk_state, size);
+        } elif (rem == _SANDHI_CHUNK_CRLF) {
+            if (off >= len) { break; }
+            var c = load8(p + off);
+            if (c == 10) {
+                off = off + 1;
+            } elif (c == 13) {
+                if (off + 1 >= len) { break; }
+                if (load8(p + off + 1) != 10) { rc = 0 - 1; break; }
+                off = off + 2;
+            } else {
+                rc = 0 - 1;
+                break;
+            }
+            _sandhi_chunk_set_rem(chunk_state, 0 - 1);
+        } else {
+            # Reading chunk body.
+            var avail = len - off;
+            if (avail <= 0) { break; }
+            var take = rem;
+            if (take > avail) { take = avail; }
+            # 1.10.5 — never past `out_sb`'s room: the stream loop keeps an
+            # event's unparsed tail in it across reads. The rest stays in
+            # `in_sb` for the next pass.
+            var room = _sandhi_sb_cap(out_sb) - _sandhi_sb_len(out_sb);
+            if (take > room) { take = room; }
+            if (take <= 0) { break; }
+            if (_sandhi_sb_append(out_sb, p + off, take) != 0) { rc = 0 - 2; break; }
+            off = off + take;
+            if (rem - take > 0) {
+                _sandhi_chunk_set_rem(chunk_state, rem - take);
+            } else {
+                _sandhi_chunk_set_rem(chunk_state, _SANDHI_CHUNK_CRLF);
+            }
+        }
+    }
+    _sandhi_sb_consume(in_sb, off);
+    return rc;
 }
 
 # ================================================================
@@ -221,36 +475,44 @@ fn _sandhi_chunk_parse_size(sb): i64 {
 
 # Dispatch a vec of events. Returns the number dispatched successfully.
 # If the callback returns 0, stops and writes 1 into *stop_out.
+# 1.14.1 — a null vec dispatches nothing, and a null entry is skipped, so the
+# callback never sees a null event (S6-04).
 fn _sandhi_stream_dispatch(events, cb, ctx, stop_out): i64 {
+    store64(stop_out, 0);
+    if (events == 0) { return 0; }
     var n = vec_len(events);
     var i = 0;
     var dispatched = 0;
     while (i < n) {
         var ev = vec_get(events, i);
-        var r = fncall2(cb, ctx, ev);
-        dispatched = dispatched + 1;
-        if (r == 0) {
-            store64(stop_out, 1);
-            return dispatched;
+        if (ev != 0) {
+            var r = fncall2(cb, ctx, ev);
+            dispatched = dispatched + 1;
+            if (r == 0) {
+                store64(stop_out, 1);
+                return dispatched;
+            }
         }
         i = i + 1;
     }
-    store64(stop_out, 0);
     return dispatched;
 }
 
 # Parse any complete SSE events currently in the body-buffer, dispatch
-# them, consume the parsed bytes. Updates total_events in-place.
+# them, consume the parsed bytes. Updates total_events in-place. Returns 0,
+# or -1 when the parse could not allocate (nothing consumed or dispatched).
+# The stream itself drives the incremental parser (1.14.1); this one-shot
+# form remains for its callers.
 fn _sandhi_stream_feed_sse_a(a, body_buf, cb, ctx, total_events_ptr, stop_out): i64 {
+    store64(stop_out, 0);
     var p = _sandhi_sb_ptr(body_buf);
     var n = _sandhi_sb_len(body_buf);
     if (n == 0) { return 0; }
-    var rem_cell = alloc_via(a, 8);
-    if (rem_cell == 0) { return 0; }
-    store64(rem_cell, 0);
-    var events = sandhi_sse_parse_a(a, p, n, rem_cell);
-    var consumed = load64(rem_cell);
-    _sandhi_sb_consume(body_buf, consumed);
+    var rem_cell[8];
+    store64(&rem_cell, 0);
+    var events = sandhi_sse_parse_a(a, p, n, &rem_cell);
+    if (events == 0) { return 0 - 1; }
+    _sandhi_sb_consume(body_buf, load64(&rem_cell));
     var dispatched = _sandhi_stream_dispatch(events, cb, ctx, stop_out);
     store64(total_events_ptr, load64(total_events_ptr) + dispatched);
     return 0;
@@ -277,74 +539,108 @@ fn sandhi_http_stream(url, method, user_headers, body, body_len, cb, ctx): i64 {
     return sandhi_http_stream_a(default_alloc(), url, method, user_headers, body, body_len, cb, ctx);
 }
 
+# The deadline `opts.total_ms` sets from now (clock_now_ms scale), or 0.
+fn _sandhi_stream_deadline(opts): i64 {
+    var total_ms = sandhi_http_options_get_total_ms(opts);
+    if (total_ms > 0) { return clock_now_ms() + total_ms; }
+    return 0;
+}
+
+# The header block a stream sends: `user_headers` itself when it already has
+# an Accept, else a new block in `a` holding its entries (shared, never
+# modified) and `Accept: text/event-stream`. 0 when no memory.
+#
+# 1.14.1 — the caller's block is read, never written. Through 1.14.0 the
+# Accept entry was added to it from `a`: after the documented reset of an
+# arena the caller's long-lived block pointed into freed memory (the next
+# stream SIGSEGVed), and a block shared between threads was written without
+# a lock (S6-02).
+fn _sandhi_stream_req_headers_a(a, user_headers): i64 {
+    if (user_headers != 0 && sandhi_headers_has(user_headers, "Accept") == 1) { return user_headers; }
+    var hs = sandhi_headers_new_a(a);
+    if (hs == 0) { return 0; }
+    if (user_headers != 0) {
+        var n = sandhi_headers_count(user_headers);
+        var i = 0;
+        while (i < n) {
+            if (vec_push_a(a, hs, vec_get(user_headers, i)) < 0) { return 0; }
+            i = i + 1;
+        }
+    }
+    if (sandhi_headers_add_a(a, hs, "Accept", "text/event-stream") != 0) { return 0; }
+    return hs;
+}
+
+# The request bytes for `u`, or 0 when they cannot be built (no memory).
+# The builder drops what an exhausted allocator cannot take, so a request
+# whose head does not end in its blank line is refused here too: sent, it
+# left the peer waiting for the rest of the head and the stream waiting for
+# its answer.
+fn _sandhi_stream_build_req_a(a, u, method, headers, body_len): i64 {
+    var full_path = _sandhi_client_full_path_a(a, u);
+    var host_hdr = _sandhi_client_host_header_a(a, u);
+    if (full_path == 0 || host_hdr == 0) { return 0; }
+    var req = _sandhi_client_build_request_a(a, method, full_path, host_hdr, headers, body_len);
+    if (req == 0) { return 0; }
+    var rd = str_data(req);
+    if (rd == 0) { return 0; }
+    var rl = strlen(rd);
+    if (rl < 4 || memeq(rd + rl - 4, "\r\n\r\n", 4) == 0) { return 0; }
+    return req;
+}
+
+# Open the connection for a stream or a download through the client's own
+# open (`_sandhi_http_open_a`): the conn, or 0 with the SANDHI_ERR_* kind
+# at `err_cell`. `headers` key the TLS session by their credentials;
+# `opts` give the timeouts and the TLS policy, bracketed around the open
+# there. Shared by stream.cyr and download.cyr. 1.14.1
+#
+# 1.14.1 — through 1.14.0 the stream and download resolved the host with no
+# deadline and IPv4 only, and passed the caller's raw read_ms / write_ms to
+# the open: with them unset no socket timeout was set and the TLS handshake
+# had no bound, so a peer that never answered the ClientHello held the call
+# until it closed, and the failure then read TLS, not TIMEOUT (S6-01, S3-02).
+fn _sandhi_stream_open_a(a, u, method, req, headers, opts, deadline_ms, err_cell): i64 {
+    store64(err_cell, SANDHI_ERR_INTERNAL);
+    var rc = _sandhi_reqctx_new_a(a);
+    if (rc == 0) { return 0; }
+    store64(rc + SANDHI_REQCTX_OFF_CRED_DIGEST, _sandhi_compute_cred_digest(headers));
+    var has_policy = 0;
+    var policy = sandhi_http_options_get_tls_policy(opts);
+    if (policy != 0 && sandhi_url_scheme(u) == SANDHI_URL_HTTPS) {
+        has_policy = 1;
+        store64(rc + SANDHI_REQCTX_OFF_TLS_POLICY, policy);
+    }
+    return _sandhi_http_open_a(a, u, method, req,
+      sandhi_http_options_get_connect_ms(opts), sandhi_http_options_get_read_ms(opts),
+      sandhi_http_options_get_write_ms(opts), deadline_ms, has_policy, rc, err_cell);
+}
+
 # Opts-aware variant — honors `max_response_bytes` for the stream
-# buffers (header drain, body accumulator, chunked-decode output).
+# buffers (header block, the longest SSE line, an event's data).
+#
+# 1.14.1 — the request is built before the connection is opened, and an
+# allocator that cannot fit it is INTERNAL with nothing opened. Through
+# 1.14.0 it was built after the open with no checks: a tight `_a` arena
+# SIGSEGVed on a null header block or request, and the open conn leaked
+# (S3-03, S6-11). `total_ms` now bounds the DNS lookup and the TLS
+# handshake too, and an IPv6-only host is reached (S6-19). A method that is
+# not a token is PARSE before anything is opened (S7-18).
 fn sandhi_http_stream_opts_a(a, url, method, user_headers, body, body_len, cb, ctx, opts): i64 {
     var u = sandhi_url_parse_a(a, url);
     if (u == 0) { return _sandhi_stream_result_a(a, 0, 0, SANDHI_ERR_PARSE, 0); }
-
-    var addr = _sandhi_client_resolve_a(a, sandhi_url_host(u));
-    if (addr == 0 - 1) { return _sandhi_stream_result_a(a, 0, 0, SANDHI_ERR_DISCOVERY, 0); }
-
-    var use_tls = 0;
-    if (sandhi_url_scheme(u) == SANDHI_URL_HTTPS) { use_tls = 1; }
-    var read_ms = sandhi_http_options_get_read_ms(opts);
-    var write_ms = sandhi_http_options_get_write_ms(opts);
-    var connect_ms = sandhi_http_options_get_connect_ms(opts);
-    var total_ms = sandhi_http_options_get_total_ms(opts);
-    # Compute deadline once at entry — shared with the body loop's
-    # event-by-event timing. Streams are typically long-lived, so a
-    # total_ms here means "the consumer wants to bail out after this
-    # many ms of overall stream time", not "individual event timing".
-    var deadline_ms = 0;
-    if (total_ms > 0) { deadline_ms = clock_now_ms() + total_ms; }
-    var eff_connect = _sandhi_http_clamp_ms(connect_ms, deadline_ms);
-    if (eff_connect == 0 - 1) {
-        return _sandhi_stream_result_a(a, 0, 0, SANDHI_ERR_TIMEOUT, 0);
-    }
-    # 1.4.6 — TLS-policy threading for the streaming path. Read the
-    # policy straight off `opts` (stream doesn't route through
-    # `_sandhi_http_dispatch_a`). _pre installs the hook override
-    # (fail-closed if enforcement is unavailable); _post clears it and
-    # runs the SPKI pin check. Same fn-ptrs registered by apply.cyr as
-    # the non-stream path. Mirrors do_impl_a; SSE machinery downstream
-    # is untouched, so a pinned policy no longer forces a consumer to
-    # hand-roll the stream (the hoosh v2.2.0 deferral).
-    var policy = sandhi_http_options_get_tls_policy(opts);
-    var has_policy = 0;
-    if (policy != 0 && use_tls == 1) { has_policy = 1; }
-    # 1.10.7 — this open's own request context: the policy hook and the
-    # open-error classification no longer pass through module globals that a
-    # concurrent open on another thread reads.
-    var rc = _sandhi_reqctx_new_a(a);
-    if (rc == 0) { return _sandhi_stream_result_a(a, 0, 0, SANDHI_ERR_INTERNAL, 0); }
-    store64(rc + SANDHI_REQCTX_OFF_CRED_DIGEST, _sandhi_compute_cred_digest(user_headers));
-    if (has_policy == 1) {
-        if (_sandhi_policy_pre_open_a(a, policy, rc) != 0) {
-            return _sandhi_stream_result_a(a, 0, 0, SANDHI_ERR_TLS, 0);
-        }
-    }
-    var conn = _sandhi_conn_open_fully_timed_ctx_a(a, addr, sandhi_url_port(u), use_tls, sandhi_url_host(u),
-      eff_connect, read_ms, write_ms, rc);
-    if (has_policy == 1) {
-        conn = _sandhi_policy_post_open_a(a, conn, policy, rc);
-    }
-    if (conn == 0) {
-        var oe = _sandhi_reqctx_err(rc);
-        if (oe == SANDHI_CONN_OPEN_TIMEOUT) { return _sandhi_stream_result_a(a, 0, 0, SANDHI_ERR_TIMEOUT, 0); }
-        if (oe == SANDHI_CONN_OPEN_TLS)     { return _sandhi_stream_result_a(a, 0, 0, SANDHI_ERR_TLS, 0); }
-        return _sandhi_stream_result_a(a, 0, 0, SANDHI_ERR_CONNECT, 0);
-    }
-
-    var full_path = _sandhi_client_full_path_a(a, u);
-    var host_hdr = _sandhi_client_host_header_a(a, u);
-    var hs = user_headers;
-    if (hs == 0) { hs = sandhi_headers_new_a(a); }
-    if (sandhi_headers_has(hs, "Accept") == 0) {
-        sandhi_headers_set_a(a, hs, "Accept", "text/event-stream");
-    }
-    var req = _sandhi_client_build_request_a(a, method, full_path, host_hdr, hs, body_len);
-
+    if (_sandhi_hdr_is_token(method) == 0) { return _sandhi_stream_result_a(a, 0, 0, SANDHI_ERR_PARSE, 0); }
+    # Streams are typically long-lived, so a total_ms here means "the consumer
+    # wants to bail out after this many ms of overall stream time", not
+    # "individual event timing": one deadline for the open and every read.
+    var deadline_ms = _sandhi_stream_deadline(opts);
+    var hs = _sandhi_stream_req_headers_a(a, user_headers);
+    if (hs == 0) { return _sandhi_stream_result_a(a, 0, 0, SANDHI_ERR_INTERNAL, 0); }
+    var req = _sandhi_stream_build_req_a(a, u, method, hs, body_len);
+    if (req == 0) { return _sandhi_stream_result_a(a, 0, 0, SANDHI_ERR_INTERNAL, 0); }
+    var oe[8];
+    var conn = _sandhi_stream_open_a(a, u, method, req, user_headers, opts, deadline_ms, &oe);
+    if (conn == 0) { return _sandhi_stream_result_a(a, 0, 0, load64(&oe), 0); }
     var cap = sandhi_http_options_bytes(opts);
     return _sandhi_stream_run_a(a, conn, req, body, body_len, cb, ctx, cap, deadline_ms, opts);
 }
@@ -357,10 +653,15 @@ fn sandhi_http_stream_opts(url, method, user_headers, body, body_len, cb, ctx, o
 # stays under the Cyrius local-count threshold. Maps timeout errno
 # (SO_RCVTIMEO / SO_SNDTIMEO) to SANDHI_ERR_TIMEOUT; any other I/O
 # fail maps to SANDHI_ERR_CONNECT. deadline_ms (0 = none) bounds the
-# overall stream lifetime — body-loop checks it between event reads.
-# `opts` (0 = none) carries the idle-turn options to the body loop.
+# overall stream lifetime. `opts` (0 = none) carries the idle-turn
+# options to the body loop. Closes `conn`.
 fn _sandhi_stream_run_a(a, conn, req, body, body_len, cb, ctx, cap, deadline_ms, opts): i64 {
-    var req_data = str_data(req);
+    var req_data = 0;
+    if (req != 0) { req_data = str_data(req); }
+    if (req_data == 0) {
+        sandhi_conn_close(conn);
+        return _sandhi_stream_result_a(a, 0, 0, SANDHI_ERR_INTERNAL, 0);
+    }
     var req_len = strlen(req_data);
     # 1.14.0 — the writes are bounded by the deadline too.
     var write_ms = sandhi_http_options_get_write_ms(opts);
@@ -393,69 +694,6 @@ fn _sandhi_stream_run_a(a, conn, req, body, body_len, cb, ctx, cap, deadline_ms,
 
 fn _sandhi_stream_run(conn, req, body, body_len, cb, ctx, cap, deadline_ms, opts): i64 {
     return _sandhi_stream_run_a(default_alloc(), conn, req, body, body_len, cb, ctx, cap, deadline_ms, opts);
-}
-
-# Read loop: drain headers, then feed body bytes through SSE parser.
-# Returns stream-result. Handles chunked or close-delimited bodies.
-fn _sandhi_stream_read_loop_a(a, conn, cb, ctx, cap, deadline_ms, opts): i64 {
-    var header_sb = _sandhi_sb_new_a(a, cap);
-    var scratch = alloc_via(a, _SANDHI_STREAM_READ_CHUNK);
-    if (header_sb == 0 || scratch == 0) {
-        return _sandhi_stream_result_a(a, 0, 0, SANDHI_ERR_INTERNAL, 0);
-    }
-
-    # Drain header block.
-    # 1.14.0 — each read here and in the body loop is bounded by the deadline
-    # (`_sandhi_conn_recv_dl`); through 1.13.7 the header drain never looked at
-    # it, and the body loop only between reads.
-    var header_end = 0 - 1;
-    var read_ms = sandhi_http_options_get_read_ms(opts);
-    while (header_end < 0) {
-        var n = _sandhi_conn_recv_dl(conn, scratch, _SANDHI_STREAM_READ_CHUNK, read_ms, deadline_ms);
-        if (n == 0 - _SANDHI_EAGAIN) { return _sandhi_stream_result_a(a, 0, 0, SANDHI_ERR_TIMEOUT, 0); }
-        if (n < 0) { return _sandhi_stream_result_a(a, 0, 0, SANDHI_ERR_CONNECT, 0); }
-        if (n == 0) { return _sandhi_stream_result_a(a, 0, 0, SANDHI_ERR_PROTOCOL, 0); }
-        if (_sandhi_sb_append(header_sb, scratch, n) < 0) {
-            return _sandhi_stream_result_a(a, 0, 0, SANDHI_ERR_PROTOCOL, 0);
-        }
-        header_end = _sandhi_stream_headers_end(header_sb);
-    }
-
-    # Parse status + headers. Re-use response.cyr helpers.
-    var hp = _sandhi_sb_ptr(header_sb);
-    var status = _sandhi_resp_status(hp, header_end);
-    if (status == 0) { return _sandhi_stream_result_a(a, 0, 0, SANDHI_ERR_PROTOCOL, 0); }
-
-    var sline_end = _sandhi_resp_eol(hp, 0, header_end);
-    var hstart = sline_end;
-    if (hstart < header_end && load8(hp + hstart) == 13) { hstart = hstart + 1; }
-    if (hstart < header_end && load8(hp + hstart) == 10) { hstart = hstart + 1; }
-    var hend = _sandhi_resp_headers_end(hp, header_end);
-    if (hend < 0) { hend = header_end; }
-    var headers = sandhi_headers_parse_a(a, hp + hstart, hend - hstart);
-
-    # 1.9.12 P1 — OOM here answers 0, and `_sandhi_resp_is_chunked(0)` is
-    # `vec_len(0)` → SIGSEGV on the very next line. Sibling of the same fix in
-    # `src/http/response.cyr` and `src/http/download.cyr`; `src/http/h2/response.cyr`
-    # has carried this guard since 1.2.8.
-    if (headers == 0) {
-        return _sandhi_stream_result_a(a, status, 0, SANDHI_ERR_INTERNAL, 0);
-    }
-    var chunked = _sandhi_resp_is_chunked(headers);
-
-    # Body-buffer starts with whatever's past the header marker.
-    var body_sb = _sandhi_sb_new_a(a, cap);
-    if (body_sb == 0) { return _sandhi_stream_result_a(a, status, 0, SANDHI_ERR_INTERNAL, 0); }
-    var total = _sandhi_sb_len(header_sb);
-    if (total > header_end) {
-        _sandhi_sb_append(body_sb, hp + header_end, total - header_end);
-    }
-
-    return _sandhi_stream_body_loop_a(a, conn, body_sb, scratch, chunked, status, cb, ctx, cap, deadline_ms, opts);
-}
-
-fn _sandhi_stream_read_loop(conn, cb, ctx, cap, deadline_ms, opts): i64 {
-    return _sandhi_stream_read_loop_a(default_alloc(), conn, cb, ctx, cap, deadline_ms, opts);
 }
 
 # Idle-wait outcomes.
@@ -507,81 +745,291 @@ fn _sandhi_stream_idle_wait(conn, opts, ctx, last_ms, deadline_ms): i64 {
     return _SANDHI_STREAM_WAIT_READ;
 }
 
-# Body-loop: alternate "read more" + "decode + dispatch". Kept
-# compact — per-iteration work lives in helpers.
+# ================================================================
+# The stream's working state (1.14.1)
+# ================================================================
+#
+# One freelist block per stream, with everything it reads and parses into:
+# the raw body buffer and, for a chunked body, the decoded one (each holds at
+# most `cap` + one read, grown as needed), the read buffer, the SSE parser
+# state and the chunk state. `_sandhi_strm_free` gives all of it back, so a
+# stream keeps nothing once it returns, and `a` holds only the request, the
+# response head and the result (S6-04, S6-10).
+
+# Stream working-state offsets (layout at `_sandhi_strm_new`).
+enum _SandhiStrmOff {
+    _SANDHI_STRM_CONN    = 0;
+    _SANDHI_STRM_BODY    = 8;
+    _SANDHI_STRM_DEC     = 16;
+    _SANDHI_STRM_SSE     = 24;
+    _SANDHI_STRM_SCRATCH = 32;
+    _SANDHI_STRM_CB      = 40;
+    _SANDHI_STRM_CTX     = 48;
+    _SANDHI_STRM_EVENTS  = 56;
+    _SANDHI_STRM_STOP    = 64;
+    _SANDHI_STRM_LEFT    = 72;
+    _SANDHI_STRM_CAP     = 80;
+    _SANDHI_STRM_OWN     = 88;
+    _SANDHI_STRM_CHUNK   = 96;
+}
+
+const _SANDHI_STRM_SIZE = 112;
+
+fn _sandhi_strm_free(st): i64 {
+    if (st == 0) { return 0; }
+    if (load64(st + _SANDHI_STRM_OWN) == 1) { _sandhi_sb_free(load64(st + _SANDHI_STRM_BODY)); }
+    _sandhi_sb_free(load64(st + _SANDHI_STRM_DEC));
+    _sandhi_sse_st_free(load64(st + _SANDHI_STRM_SSE));
+    var sc = load64(st + _SANDHI_STRM_SCRATCH);
+    if (sc != 0) { fl_free(sc); }
+    fl_free(st);
+    return 0;
+}
+
+# A stream's state for `conn` (cap > 0), or 0 when no memory. Its
+# _SANDHI_STRM_SIZE bytes: conn, raw body buffer, decoded buffer (0 unless
+# chunked), SSE state, read buffer, cb, cb ctx, events dispatched, 1 once cb
+# answered 0, Content-Length bytes still due (-1 when not length-framed),
+# cap, 1 when the raw buffer is the state's own, the 16-byte chunk state.
+fn _sandhi_strm_new(conn, cb, ctx, cap): i64 {
+    var st = fl_alloc(_SANDHI_STRM_SIZE);
+    if (st == 0) { return 0; }
+    var i = 0;
+    while (i < _SANDHI_STRM_SIZE) { store64(st + i, 0); i = i + 8; }
+    store64(st + _SANDHI_STRM_CONN, conn);
+    store64(st + _SANDHI_STRM_CB, cb);
+    store64(st + _SANDHI_STRM_CTX, ctx);
+    store64(st + _SANDHI_STRM_CAP, cap);
+    store64(st + _SANDHI_STRM_LEFT, 0 - 1);
+    store64(st + _SANDHI_STRM_CHUNK + SANDHI_CHUNK_OFF_REM, 0 - 1);
+    store64(st + _SANDHI_STRM_OWN, 1);
+    store64(st + _SANDHI_STRM_SCRATCH, fl_alloc(_SANDHI_STREAM_READ_CHUNK));
+    store64(st + _SANDHI_STRM_BODY,
+      _sandhi_sb_new_fl(cap + _SANDHI_STREAM_READ_CHUNK, _SANDHI_STREAM_READ_CHUNK));
+    store64(st + _SANDHI_STRM_SSE, _sandhi_sse_st_new(cap));
+    if (load64(st + _SANDHI_STRM_SCRATCH) == 0 || load64(st + _SANDHI_STRM_BODY) == 0
+      || load64(st + _SANDHI_STRM_SSE) == 0) {
+        _sandhi_strm_free(st);
+        return 0;
+    }
+    return st;
+}
+
+# The body is chunked: make the decoded buffer. SANDHI_OK or INTERNAL.
+fn _sandhi_strm_chunked(st): i64 {
+    var cap = load64(st + _SANDHI_STRM_CAP);
+    var dec = _sandhi_sb_new_fl(cap + _SANDHI_STREAM_READ_CHUNK, _SANDHI_STREAM_READ_CHUNK);
+    if (dec == 0) { return SANDHI_ERR_INTERNAL; }
+    store64(st + _SANDHI_STRM_DEC, dec);
+    return SANDHI_OK;
+}
+
+# The SSE parser's emit fn: the event to the stream's callback. 0 once the
+# callback answers 0 (the parser stops there), else 1.
+fn _sandhi_strm_emit(st, ev): i64 {
+    var r = fncall2(load64(st + _SANDHI_STRM_CB), load64(st + _SANDHI_STRM_CTX), ev);
+    store64(st + _SANDHI_STRM_EVENTS, load64(st + _SANDHI_STRM_EVENTS) + 1);
+    if (r == 0) {
+        store64(st + _SANDHI_STRM_STOP, 1);
+        return 0;
+    }
+    return 1;
+}
+
+# Parse every complete line in `sb`, dispatching events, and drop them.
+# The bytes consumed, or `0 - SANDHI_ERR_*`: PROTOCOL when an event outgrows
+# the cap, INTERNAL when no memory.
+fn _sandhi_strm_parse(st, sb): i64 {
+    var n = _sandhi_sb_len(sb);
+    if (n == 0) { return 0; }
+    var used = _sandhi_sse_st_feed(load64(st + _SANDHI_STRM_SSE), _sandhi_sb_ptr(sb), n,
+      &_sandhi_strm_emit, st);
+    if (used == 0 - 1) { return 0 - SANDHI_ERR_PROTOCOL; }
+    if (used < 0) { return 0 - SANDHI_ERR_INTERNAL; }
+    _sandhi_sb_consume(sb, used);
+    return used;
+}
+
+# Decode and parse what is buffered until neither makes progress.
+# SANDHI_OK, or the error ending the stream: PROTOCOL for malformed chunked
+# framing or a line (or chunk-size line) longer than the cap.
+#
+# 1.14.1 — through 1.14.0 a pass decoded once, parsed once and went to read:
+# when the decoded buffer filled, the raw bytes behind it (complete events,
+# the terminal chunk) waited for more network bytes and were dropped at EOF
+# with SANDHI_OK (S6-06).
+fn _sandhi_strm_pump(st): i64 {
+    var cap = load64(st + _SANDHI_STRM_CAP);
+    var body = load64(st + _SANDHI_STRM_BODY);
+    var dec = load64(st + _SANDHI_STRM_DEC);
+    if (dec == 0) {
+        var u0 = _sandhi_strm_parse(st, body);
+        if (u0 < 0) { return 0 - u0; }
+        if (load64(st + _SANDHI_STRM_STOP) == 0 && _sandhi_sb_len(body) > cap) { return SANDHI_ERR_PROTOCOL; }
+        return SANDHI_OK;
+    }
+    var chunk = st + _SANDHI_STRM_CHUNK;
+    loop {
+        var b0 = _sandhi_sb_len(body);
+        var d = _sandhi_stream_decode_chunked_into(body, chunk, dec);
+        if (d == 0 - 1) { return SANDHI_ERR_PROTOCOL; }
+        if (d < 0) { return SANDHI_ERR_INTERNAL; }
+        var used = _sandhi_strm_parse(st, dec);
+        if (used < 0) { return 0 - used; }
+        if (load64(st + _SANDHI_STRM_STOP) == 1) { return SANDHI_OK; }
+        if (_sandhi_sb_len(body) == b0 && used == 0) { break; }
+    }
+    if (_sandhi_sb_len(dec) > cap) { return SANDHI_ERR_PROTOCOL; }
+    if (_sandhi_chunk_done(chunk) == 0 && _sandhi_sb_len(body) > cap) { return SANDHI_ERR_PROTOCOL; }
+    return SANDHI_OK;
+}
+
+# 1 when the body has ended: the terminal chunk, or all of a Content-Length.
+fn _sandhi_strm_complete(st): bool {
+    if (load64(st + _SANDHI_STRM_DEC) != 0) {
+        if (_sandhi_chunk_done(st + _SANDHI_STRM_CHUNK) == 1) { return true; }
+        return false;
+    }
+    if (load64(st + _SANDHI_STRM_LEFT) == 0) { return true; }
+    return false;
+}
+
+# The outcome of EOF: a chunked body before its terminal chunk, or a
+# Content-Length body before its length, is PROTOCOL (1.14.1, as download
+# reports it; through 1.14.0 both were SANDHI_OK, S6-12). A close-delimited
+# body ends; an unterminated event is not dispatched, as the spec says.
+fn _sandhi_strm_eof(st): i64 {
+    if (load64(st + _SANDHI_STRM_DEC) != 0) { return SANDHI_ERR_PROTOCOL; }
+    if (load64(st + _SANDHI_STRM_LEFT) > 0) { return SANDHI_ERR_PROTOCOL; }
+    return SANDHI_OK;
+}
+
+# Append `n` body bytes and pump them. The raw buffer always has room for
+# one read after a pump, so an append over its cap is PROTOCOL.
+fn _sandhi_strm_push(st, src, n): i64 {
+    if (n <= 0) { return SANDHI_OK; }
+    var ap = _sandhi_sb_append(load64(st + _SANDHI_STRM_BODY), src, n);
+    if (ap == 0 - 2) { return SANDHI_ERR_INTERNAL; }
+    if (ap < 0) { return SANDHI_ERR_PROTOCOL; }
+    return _sandhi_strm_pump(st);
+}
+
+# Read the head, set up the body framing: the status, or `0 - SANDHI_ERR_*`.
+# A 204 or 304 has no body.
+fn _sandhi_strm_head_a(a, st, deadline_ms, opts): i64 {
+    var body = load64(st + _SANDHI_STRM_BODY);
+    var he = _sandhi_stream_read_head(load64(st + _SANDHI_STRM_CONN), body,
+      load64(st + _SANDHI_STRM_SCRATCH), load64(st + _SANDHI_STRM_CAP),
+      sandhi_http_options_get_read_ms(opts), deadline_ms);
+    if (he < 0) { return he; }
+    var hd[24];
+    var status = _sandhi_stream_parse_head_a(a, _sandhi_sb_ptr(body), he, &hd);
+    if (status < 0) { return status; }
+    _sandhi_sb_consume(body, he);
+    if (load64(&hd + 8) == 1) {
+        var e = _sandhi_strm_chunked(st);
+        if (e != SANDHI_OK) { return 0 - e; }
+    } else {
+        store64(st + _SANDHI_STRM_LEFT, load64(&hd + 16));
+    }
+    if (status == 204 || status == 304) {
+        _sandhi_sb_free(load64(st + _SANDHI_STRM_DEC));
+        store64(st + _SANDHI_STRM_DEC, 0);
+        store64(st + _SANDHI_STRM_LEFT, 0);
+    }
+    # The bytes past the head that a Content-Length does not cover are not body.
+    var left = load64(st + _SANDHI_STRM_LEFT);
+    if (left >= 0 && _sandhi_sb_len(body) > left) { store64(body + SANDHI_SB_OFF_LEN, left); }
+    if (left > 0) { store64(st + _SANDHI_STRM_LEFT, left - _sandhi_sb_len(body)); }
+    return status;
+}
+
+# The body loop: SANDHI_OK when the body ended or the callback stopped it, or
+# the error that ended it.
+fn _sandhi_strm_loop(st, deadline_ms, opts): i64 {
+    var conn = load64(st + _SANDHI_STRM_CONN);
+    var scratch = load64(st + _SANDHI_STRM_SCRATCH);
+    var read_ms = sandhi_http_options_get_read_ms(opts);
+    var last_ms = clock_now_ms();
+    var err = _sandhi_strm_pump(st);
+    while (err == SANDHI_OK) {
+        if (load64(st + _SANDHI_STRM_STOP) == 1) { break; }
+        if (_sandhi_strm_complete(st) == 1) { break; }
+        if (deadline_ms > 0 && clock_now_ms() >= deadline_ms) { err = SANDHI_ERR_TIMEOUT; break; }
+        var w = _sandhi_stream_idle_wait(conn, opts, load64(st + _SANDHI_STRM_CTX), last_ms, deadline_ms);
+        if (w == _SANDHI_STREAM_WAIT_TIMEOUT) { err = SANDHI_ERR_TIMEOUT; break; }
+        if (w == _SANDHI_STREAM_WAIT_STOP) { store64(st + _SANDHI_STRM_STOP, 1); break; }
+        var n = _sandhi_conn_recv_dl(conn, scratch, _SANDHI_STREAM_READ_CHUNK, read_ms, deadline_ms);
+        if (n == 0 - _SANDHI_EAGAIN) { err = SANDHI_ERR_TIMEOUT; break; }
+        if (n < 0) { err = SANDHI_ERR_CONNECT; break; }
+        if (n == 0) { err = _sandhi_strm_eof(st); break; }
+        last_ms = clock_now_ms();
+        var left = load64(st + _SANDHI_STRM_LEFT);
+        if (left >= 0) {
+            if (n > left) { n = left; }
+            store64(st + _SANDHI_STRM_LEFT, left - n);
+        }
+        err = _sandhi_strm_push(st, scratch, n);
+    }
+    return err;
+}
+
+# Read loop: drain headers, then feed body bytes through SSE parser.
+# Returns stream-result. Handles chunked, Content-Length and close-delimited
+# bodies. `cap` <= 0 is the buffered client's default, 256 KiB (1.14.1; it
+# failed on the first byte, S6-13).
+fn _sandhi_stream_read_loop_a(a, conn, cb, ctx, cap, deadline_ms, opts): i64 {
+    var c = cap;
+    if (c <= 0) { c = _SANDHI_HTTP_RESP_BUF_SIZE; }
+    var st = _sandhi_strm_new(conn, cb, ctx, c);
+    if (st == 0) { return _sandhi_stream_result_a(a, 0, 0, SANDHI_ERR_INTERNAL, 0); }
+    var status = _sandhi_strm_head_a(a, st, deadline_ms, opts);
+    var err = SANDHI_OK;
+    if (status < 0) {
+        err = 0 - status;
+        status = 0;
+    } elif (status < 200 || status >= 300) {
+        err = SANDHI_ERR_REMOTE;
+    } else {
+        err = _sandhi_strm_loop(st, deadline_ms, opts);
+    }
+    var events = load64(st + _SANDHI_STRM_EVENTS);
+    var stopped = 0;
+    if (err == SANDHI_OK) { stopped = load64(st + _SANDHI_STRM_STOP); }
+    _sandhi_strm_free(st);
+    return _sandhi_stream_result_a(a, status, events, err, stopped);
+}
+
+fn _sandhi_stream_read_loop(conn, cb, ctx, cap, deadline_ms, opts): i64 {
+    return _sandhi_stream_read_loop_a(default_alloc(), conn, cb, ctx, cap, deadline_ms, opts);
+}
+
+# Body-loop over a head already read: `body_sb` holds the bytes past it,
+# `chunked` its framing, `status` its status. Kept for its callers; the
+# stream itself runs `_sandhi_stream_read_loop_a`. A close-delimited body
+# here, as through 1.14.0 (no Content-Length is known).
 #
 # 1.10.5 — the chunked path decodes into ONE buffer for the life of the
-# stream. Through 1.10.4 it took a fresh `cap`-sized buffer on every pass, so
-# the unterminated tail of an event that `sandhi_sse_parse` leaves unconsumed
-# was dropped at the next read: an event whose bytes arrived in two reads was
-# lost (the 1.9.15 parser fix could not help, because the bytes it kept were
-# thrown away by this loop), and each pass reserved another `cap` bytes from an
-# allocator that never frees. An event that fills the whole buffer can never
-# complete, which is PROTOCOL, as a full body buffer is on the plain path.
+# stream, so the unterminated tail of an event left unparsed is kept across
+# reads (an event whose bytes arrived in two reads was lost before).
 fn _sandhi_stream_body_loop_a(a, conn, body_sb, scratch, chunked, status, cb, ctx, cap, deadline_ms, opts): i64 {
-    var total_events_cell = alloc_via(a, 8);
-    var stop_cell = alloc_via(a, 8);
-    if (total_events_cell == 0 || stop_cell == 0) {
-        return _sandhi_stream_result_a(a, status, 0, SANDHI_ERR_INTERNAL, 0);
+    var c = cap;
+    if (c <= 0) { c = _SANDHI_HTTP_RESP_BUF_SIZE; }
+    var st = _sandhi_strm_new(conn, cb, ctx, c);
+    if (st == 0) { return _sandhi_stream_result_a(a, status, 0, SANDHI_ERR_INTERNAL, 0); }
+    var err = SANDHI_OK;
+    if (chunked == 1) { err = _sandhi_strm_chunked(st); }
+    if (err == SANDHI_OK && body_sb != 0) {
+        var ap = _sandhi_sb_append(load64(st + _SANDHI_STRM_BODY), _sandhi_sb_ptr(body_sb), _sandhi_sb_len(body_sb));
+        if (ap != 0) { err = SANDHI_ERR_PROTOCOL; }
+        if (ap == 0 - 2) { err = SANDHI_ERR_INTERNAL; }
     }
-    store64(total_events_cell, 0);
-    store64(stop_cell, 0);
-    var chunk_state = _sandhi_chunk_state_new_a(a);
-    if (chunk_state == 0) { return _sandhi_stream_result_a(a, status, 0, SANDHI_ERR_INTERNAL, 0); }
-    var decoded = 0;
-    if (chunked == 1) {
-        decoded = _sandhi_sb_new_a(a, cap);
-        if (decoded == 0) { return _sandhi_stream_result_a(a, status, 0, SANDHI_ERR_INTERNAL, 0); }
-    }
-    var last_ms = clock_now_ms();
-
-    loop {
-        # Process whatever's already in body_sb.
-        if (chunked == 1) {
-            # 1.9.12 P1 — refuse a malformed chunk header instead of decoding on.
-            if (_sandhi_stream_decode_chunked_into(body_sb, chunk_state, decoded) != 0) {
-                return _sandhi_stream_result_a(a, status, load64(total_events_cell), SANDHI_ERR_PROTOCOL, 0);
-            }
-            if (_sandhi_sb_len(decoded) > 0) {
-                _sandhi_stream_feed_sse_a(a, decoded, cb, ctx, total_events_cell, stop_cell);
-                if (load64(stop_cell) == 1) { break; }
-            }
-            if (_sandhi_chunk_done(chunk_state) == 1) { break; }
-            if (_sandhi_sb_len(decoded) >= cap) {
-                return _sandhi_stream_result_a(a, status, load64(total_events_cell), SANDHI_ERR_PROTOCOL, 0);
-            }
-        } else {
-            _sandhi_stream_feed_sse_a(a, body_sb, cb, ctx, total_events_cell, stop_cell);
-            if (load64(stop_cell) == 1) { break; }
-        }
-
-        if (deadline_ms > 0 && clock_now_ms() >= deadline_ms) {
-            return _sandhi_stream_result_a(a, status, load64(total_events_cell), SANDHI_ERR_TIMEOUT, 0);
-        }
-        var w = _sandhi_stream_idle_wait(conn, opts, ctx, last_ms, deadline_ms);
-        if (w == _SANDHI_STREAM_WAIT_TIMEOUT) {
-            return _sandhi_stream_result_a(a, status, load64(total_events_cell), SANDHI_ERR_TIMEOUT, 0);
-        }
-        if (w == _SANDHI_STREAM_WAIT_STOP) {
-            store64(stop_cell, 1);
-            break;
-        }
-        var n = _sandhi_conn_recv_dl(conn, scratch, _SANDHI_STREAM_READ_CHUNK,
-          sandhi_http_options_get_read_ms(opts), deadline_ms);
-        if (n == 0 - _SANDHI_EAGAIN) {
-            return _sandhi_stream_result_a(a, status, load64(total_events_cell), SANDHI_ERR_TIMEOUT, 0);
-        }
-        if (n < 0) {
-            return _sandhi_stream_result_a(a, status, load64(total_events_cell), SANDHI_ERR_CONNECT, 0);
-        }
-        if (n == 0) { break; }
-        last_ms = clock_now_ms();
-        if (_sandhi_sb_append(body_sb, scratch, n) < 0) {
-            return _sandhi_stream_result_a(a, status, load64(total_events_cell), SANDHI_ERR_PROTOCOL, 0);
-        }
-    }
-
-    return _sandhi_stream_result_a(a, status, load64(total_events_cell), SANDHI_OK, load64(stop_cell));
+    if (err == SANDHI_OK) { err = _sandhi_strm_loop(st, deadline_ms, opts); }
+    var events = load64(st + _SANDHI_STRM_EVENTS);
+    var stopped = 0;
+    if (err == SANDHI_OK) { stopped = load64(st + _SANDHI_STRM_STOP); }
+    _sandhi_strm_free(st);
+    return _sandhi_stream_result_a(a, status, events, err, stopped);
 }
 
 fn _sandhi_stream_body_loop(conn, body_sb, scratch, chunked, status, cb, ctx, cap, deadline_ms, opts): i64 {
@@ -589,58 +1037,3 @@ fn _sandhi_stream_body_loop(conn, body_sb, scratch, chunked, status, cb, ctx, ca
       default_alloc(), conn, body_sb, scratch, chunked, status,
       cb, ctx, cap, deadline_ms, opts);
 }
-
-# Decode as many chunked frames as possible out of `in_sb` into
-# `out_sb`. Advances chunk_state. Stops when a complete frame can't
-# be parsed, `out_sb` is full, or the terminal 0-chunk is seen.
-fn _sandhi_stream_decode_chunked_into(in_sb, chunk_state, out_sb): i64 {
-    loop {
-        var rem = _sandhi_chunk_rem(chunk_state);
-        if (_sandhi_chunk_done(chunk_state) == 1) { return 0; }
-        if (rem == 0 - 1) {
-            # Reading a chunk-size line.
-            var sz = _sandhi_chunk_parse_size(in_sb);
-            if (sz == 0 - 1) { return 0; }  # need more bytes
-            # 1.9.12 P1 — an oversize/unrepresentable chunk size is a protocol
-            # error, not "need more". Propagated to the caller as `0 - 1` so the
-            # exchange is refused rather than silently ending the body.
-            if (sz == 0 - 2) { return 0 - 1; }
-            var size = sz & 0xFFFFFFFF;
-            var consumed = (sz >> 32) & 0xFFFFFFFF;
-            _sandhi_sb_consume(in_sb, consumed);
-            if (size == 0) {
-                _sandhi_chunk_set_done(chunk_state, 1);
-                return 0;
-            }
-            _sandhi_chunk_set_rem(chunk_state, size);
-        } else {
-            # Reading chunk body + trailing CRLF.
-            var avail = _sandhi_sb_len(in_sb);
-            if (avail == 0) { return 0; }
-            var take = rem;
-            if (take > avail) { take = avail; }
-            # 1.10.5 — never past `out_sb`'s room: the stream loop keeps an
-            # event's unparsed tail in it across reads. The rest stays in
-            # `in_sb` for the next pass.
-            var room = _sandhi_sb_cap(out_sb) - _sandhi_sb_len(out_sb);
-            if (take > room) { take = room; }
-            if (take <= 0) { return 0; }
-            _sandhi_sb_append(out_sb, _sandhi_sb_ptr(in_sb), take);
-            _sandhi_sb_consume(in_sb, take);
-            var new_rem = rem - take;
-            if (new_rem > 0) {
-                _sandhi_chunk_set_rem(chunk_state, new_rem);
-                return 0;
-            }
-            # Chunk done — eat trailing CRLF if present, then loop.
-            _sandhi_chunk_set_rem(chunk_state, 0 - 1);
-            var after = _sandhi_sb_len(in_sb);
-            if (after < 2) { return 0; }
-            var pp = _sandhi_sb_ptr(in_sb);
-            if (load8(pp) == 13 && load8(pp + 1) == 10) { _sandhi_sb_consume(in_sb, 2); }
-            elif (load8(pp) == 10) { _sandhi_sb_consume(in_sb, 1); }
-        }
-    }
-    return 0;
-}
-

@@ -97,7 +97,11 @@ if (body_off >= 0) {
 
 `sandhi_server_recv_request` (used internally) reads until `Content-Length` is
 satisfied or the peer closes, so by the time your handler runs, the body is
-already buffered in `req_buf`.
+already buffered in `req_buf`. Since 1.14.1 it returns a `Content-Length` request at
+exactly its length (bytes past the body, a pipelined request, are not part of it),
+answers `Expect: 100-continue` with `HTTP/1.1 100 Continue` before the body arrives
+(or with 413 at once when the declared length is over `max_request`), and needs a
+buffer of `max + 1` bytes. If you call it yourself, size the buffer that way.
 
 ## URL helpers
 
@@ -109,13 +113,17 @@ var seg0      = sandhi_server_path_segment(path, 0);   # "/a/b/c" → "a"
 ```
 
 `sandhi_server_get_param` does percent-decode for you; don't call `url_decode` on
-its result.
+its result. Since 1.14.1 both keep a `%` that is not followed by two hex digits, and
+`%00`, as written: neither ever produces a NUL.
 
 ## Responses
 
 Every response verb returns `0` once all of its bytes are written, and a negative
 value otherwise: `-errno` from the write (`-EPIPE` when the client has gone), or
-`-1` if building the response ran out of memory. Writes go through `sock_send_all`,
+`-1` if building the response ran out of memory (since 1.14.1 nothing is written then:
+a head that cannot be built whole is not sent without its extra headers or its blank
+line), and the `_c` verbs return `-errno` on plaintext or a `TLS_ERR_*` on TLS. Writes
+go through `sock_send_all`,
 so a short write is completed rather than leaving a response shorter than its own
 `Content-Length`. For a one-shot response there is usually nothing left to do on
 failure but return; for a stream, see [Chunked / streaming](#chunked--streaming).
@@ -129,7 +137,8 @@ sandhi_server_send_status(cfd, 500, "Internal Server Error");
 ```
 
 Minimal response with `Content-Length: 0` and `Connection: close`. Use for 4xx /
-5xx that don't carry a body.
+5xx that don't carry a body. A 1xx, 204 or 304 goes out without `Content-Length`
+(RFC 9110 §8.6; since 1.14.1, as does `sandhi_server_send_204`).
 
 ### Full response with body
 
@@ -213,6 +222,23 @@ server that raises `max_request` for large uploads over slow links should raise
 `request_ms` with it. On agnos, which has no poll, only the TLS half of the budget
 applies.
 
+Since 1.14.1:
+
+- **Over TLS, with a request budget set, `idle_ms` bounds a silent peer:** the handshake as
+  a whole and each record read must finish within it. Before, a silent HTTPS peer held a
+  pooled worker for all of `request_ms`.
+- **A refusal's drain is bounded.** After a 413, 400 or 501 the server reads and discards
+  what the client is still sending, so the client can read the answer. That drain now
+  ends after 1 s in total (and 1 MiB); a peer dribbling a byte every 90 ms held it for
+  hours. HTTPS refusals are drained too.
+- **`run_async` starts each connection's budget at accept,** so a batch of slow clients
+  costs about one `request_ms` rather than one each. Its reads still block inside the
+  batch, and each refused client's drain takes up to its own 1 s of it (roadmap 1.14.5).
+- **Each server keeps its own settings.** One process may run several servers (an HTTP
+  redirect port beside `run_tls`, say): `max_request`, `request_ms`, the request-arena
+  size and the request buffers are each server's own. Through 1.14.0 they were process
+  globals, so a server started later could make another read past its buffer.
+
 ## Built-in smuggling defenses
 
 Before calling your handler, the accept loop refuses requests that carry any of:
@@ -221,8 +247,13 @@ Before calling your handler, the accept loop refuses requests that carry any of:
   7230 §3.3.3).
 - Duplicate `Host` / `Content-Length` / `Transfer-Encoding` headers (CL.CL /
   Host.Host / TE.TE smuggling, RFC 7230 §3.3.2 / §5.4).
+- Since 1.14.1, a head RFC 9112 refuses: a malformed request line (blank lines before it
+  included), a bare-LF line ending, an obs-fold line, whitespace before a header's colon,
+  a CR or NUL in a header value, HTTP/1.1 without `Host`, `Transfer-Encoding` on
+  HTTP/1.0, and a `Content-Length` that is not one run of digits (a sign, an empty value,
+  or a list such as `5, 5`).
 
-On either, the server replies `400 Bad Request` directly and your handler
+On any of these, the server replies `400 Bad Request` directly and your handler
 never runs. No consumer code needed.
 
 ## Options
@@ -252,7 +283,8 @@ never runs. No consumer code needed.
   none could allocate its buffers (since 1.11.1). The WARN goes wherever your
   program points sakshi (stderr by default, at the default INFO level).
 - `sandhi_server_options_backlog(opts, n)` — listen backlog and pooled handoff depth
-  (default 128).
+  (default 128). `_run_opts` and `_run_async` honour it since 1.14.1 (they listened
+  with 16).
 - `sandhi_server_options_req_arena(opts, n)` — a per-request arena of `n` bytes for
   each pooled worker, plaintext and (since 1.10.7) TLS, rewound before every
   request. The router handlers use it automatically; your own handler reaches it

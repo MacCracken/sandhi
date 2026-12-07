@@ -9,25 +9,28 @@
 #   each protocol = 1-byte length-prefix + bytes (no NUL-term).
 #   list = concatenation of those entries.
 # Example for "h2, http/1.1":
-#   02 'h' '2' 08 'h' 't' 't' 'p' '/' '1' '.' '1'   (13 bytes)
+#   02 'h' '2' 08 'h' 't' 't' 'p' '/' '1' '.' '1'   (12 bytes)
 #
 # STATUS: wired end-to-end since cyrius v5.6.41 (the v5.6.40 stdlib
 # hook + the v5.6.41 calling-convention fix together). HTTPS
-# connections opened via `sandhi_conn_open*` advertise
-# `h2,http/1.1` and store whatever the server picks at
-# `SANDHI_CONN_OFF_ALPN_DATA`. The runtime lives in
-# `src/http/conn.cyr` (cached fn pointers, hook callback,
-# post-handshake read); this file's accessors just load the slot.
+# connections opened via `sandhi_conn_open*` and the HTTP/1.1 client
+# advertise `http/1.1` only, so a server cannot pick a protocol the
+# caller does not speak (1.13.1); the h2 promotion's open alone, which
+# sets its request context's ALPN_H2 slot, advertises `h2,http/1.1`.
+# Whatever the server picks is stored at `SANDHI_CONN_OFF_ALPN_DATA`.
+# The runtime lives in `src/http/conn.cyr` (the wire lists, hook
+# callback, post-handshake read); this file's accessors just load the
+# slot. (1.14.1: this block said every open advertised `h2,http/1.1`
+# and gave that list as 13 bytes; S3-18.)
 
-# Default ALPN proto list — h2 preferred, http/1.1 fallback. Most
-# h2-capable servers honor this preference.
+# A proto list naming h2 ahead of http/1.1, for `sandhi_alpn_encode_protos`.
 var SANDHI_ALPN_DEFAULT = "h2,http/1.1";
 
 # Encode a comma-separated proto list into the RFC 7301 wire format.
 # Writes into `out` (caller-owned, must hold ≥ list_len + N protos).
 # Returns the number of bytes written, or `0 - 1` on overflow.
 #
-# Example: "h2,http/1.1" → 13 bytes.
+# Example: "h2,http/1.1" → 12 bytes.
 fn sandhi_alpn_encode_protos(protos_csv, out, out_cap): i64 {
     if (protos_csv == 0) { return 0; }
     var p = 0;        # input cursor

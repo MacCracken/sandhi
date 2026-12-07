@@ -136,9 +136,41 @@ fn sandhi_headers_new(): i64 {
     return sandhi_headers_new_a(default_alloc());
 }
 
-# Total entry count (includes duplicate-name entries).
+# Total entry count (includes duplicate-name entries). 0 for `h == 0`.
+#
+# 1.14.1 — every reader answers for `h == 0` (count 0, lookups 0), as the
+# response accessors do for `r == 0` since 1.9.12: an error response built
+# on an exhausted allocator could carry no header block, and reading it was
+# `vec_len(0)`, a crash.
 fn sandhi_headers_count(h): i64 {
+    if (h == 0) { return 0; }
     return vec_len(h);
+}
+
+# 1 when byte `c` is an RFC 9110 §5.6.2 tchar.
+fn _sandhi_hdr_tchar(c): bool {
+    if (c >= 48 && c <= 57) { return true; }
+    if (c >= 65 && c <= 90) { return true; }
+    if (c >= 97 && c <= 122) { return true; }
+    if (c == 33 || c == 35 || c == 36 || c == 37 || c == 38 || c == 39 || c == 42
+      || c == 43 || c == 45 || c == 46 || c == 94 || c == 95 || c == 96 || c == 124
+      || c == 126) {
+        return true;
+    }
+    return false;
+}
+
+# 1 when `s` is a non-empty RFC 9110 token (tchar only): the shape of a field
+# name and of a request method. 1.14.1
+fn _sandhi_hdr_is_token(s): bool {
+    if (s == 0) { return false; }
+    if (load8(s) == 0) { return false; }
+    var i = 0;
+    while (load8(s + i) != 0) {
+        if (_sandhi_hdr_tchar(load8(s + i)) == 0) { return false; }
+        i = i + 1;
+    }
+    return true;
 }
 
 # 0.9.1 P1 — 1 if `s` contains any of CR (0x0D), LF (0x0A), or NUL
@@ -197,7 +229,15 @@ fn _sandhi_hdr_add_owned_a(a, h, name, value): i64 {
     return _sandhi_hdr_push_entry_a(a, h, name, value);
 }
 
+# 1.14.1 — `name` must be an RFC 9110 token as well (`0 - 1` otherwise). Only
+# CR and LF were refused, so `Transfer-Encoding ` (trailing space), a name
+# ending in TAB or VT, an empty name and one holding ':' were accepted, got
+# past the client's reserved-name filter (Host / Content-Length /
+# Transfer-Encoding / Connection) and went on the wire next to the ones it
+# writes itself, which a parser that strips whitespace before the colon reads
+# as a second copy. The wire parser (`_sandhi_hdr_add_owned_a`) is unchanged.
 fn sandhi_headers_add_a(a, h, name, value): i64 {
+    if (_sandhi_hdr_is_token(name) == 0)         { return 0 - 1; }
     if (_sandhi_hdr_has_unsafe_byte(name) == 1)  { return 0 - 1; }
     if (_sandhi_hdr_has_unsafe_byte(value) == 1) { return 0 - 1; }
     var name_dup = _sandhi_hdr_cstr_dup_a(a, name);
@@ -212,8 +252,10 @@ fn sandhi_headers_add(h, name, value): i64 {
 }
 
 # Replace all entries with the given name, then append one new entry,
-# allocating any new storage in `a`. Use for single-value headers.
+# allocating any new storage in `a`. Use for single-value headers. A name
+# that is not a token is refused (`0 - 1`) before anything is removed.
 fn sandhi_headers_set_a(a, h, name, value): i64 {
+    if (_sandhi_hdr_is_token(name) == 0)         { return 0 - 1; }
     if (_sandhi_hdr_has_unsafe_byte(name) == 1)  { return 0 - 1; }
     if (_sandhi_hdr_has_unsafe_byte(value) == 1) { return 0 - 1; }
     sandhi_headers_remove(h, name);
@@ -227,6 +269,7 @@ fn sandhi_headers_set(h, name, value): i64 {
 # Remove all entries with the given name. Returns number removed.
 # Order-preserving for surviving entries.
 fn sandhi_headers_remove(h, name): i64 {
+    if (h == 0) { return 0; }
     var i = 0;
     var w = 0;
     var removed = 0;
@@ -251,6 +294,7 @@ fn sandhi_headers_remove(h, name): i64 {
 # First value for the given name, case-insensitive. Returns 0 if absent.
 # For multi-value headers (Set-Cookie), iterate via the _at() verbs.
 fn sandhi_headers_get(h, name): i64 {
+    if (h == 0) { return 0; }
     var i = 0;
     var n = vec_len(h);
     while (i < n) {
@@ -265,6 +309,7 @@ fn sandhi_headers_get(h, name): i64 {
 
 # Indexed name access (iteration). Returns 0 if out of range.
 fn sandhi_headers_name_at(h, idx): i64 {
+    if (h == 0) { return 0; }
     if (idx < 0) { return 0; }
     if (idx >= vec_len(h)) { return 0; }
     return _sandhi_hdr_entry_name(vec_get(h, idx));
@@ -272,6 +317,7 @@ fn sandhi_headers_name_at(h, idx): i64 {
 
 # Indexed value access (iteration). Returns 0 if out of range.
 fn sandhi_headers_value_at(h, idx): i64 {
+    if (h == 0) { return 0; }
     if (idx < 0) { return 0; }
     if (idx >= vec_len(h)) { return 0; }
     return _sandhi_hdr_entry_value(vec_get(h, idx));
@@ -292,6 +338,7 @@ fn sandhi_headers_has(h, name): i64 {
 # after any request-line / status-line framing so the builder can
 # be shared with method-specific prefixes.
 fn sandhi_headers_serialize(h, sb): i64 {
+    if (h == 0) { return 0; }
     var i = 0;
     var n = vec_len(h);
     while (i < n) {

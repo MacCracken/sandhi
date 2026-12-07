@@ -29,11 +29,19 @@ enum SandhiRpcRespOff {
 
 var SANDHI_RPC_RESP_SIZE = 40;
 
-fn sandhi_rpc_http_status(r): i64 { return load64(r + SANDHI_RPC_OFF_STATUS); }
-fn sandhi_rpc_body(r): i64 { return load64(r + SANDHI_RPC_OFF_BODY); }
-fn sandhi_rpc_body_len(r): i64 { return load64(r + SANDHI_RPC_OFF_BLEN); }
-fn sandhi_rpc_err_kind(r): i64 { return load64(r + SANDHI_RPC_OFF_ERR); }
-fn sandhi_rpc_err_message(r): i64 { return load64(r + SANDHI_RPC_OFF_ERR_MSG); }
+# 1.14.1 — null-safe, as the sandhi_http_* accessors have been since 1.9.12.
+# Every RPC verb can return 0 (its result struct, the INTERNAL one included,
+# could not be allocated), and the first check a consumer makes,
+# `sandhi_rpc_ok(r)`, was itself the crash. A 0 result reads as status 0, no
+# body, err SANDHI_ERR_INTERNAL, no message, not ok.
+fn sandhi_rpc_http_status(r): i64 { if (r == 0) { return 0; } return load64(r + SANDHI_RPC_OFF_STATUS); }
+fn sandhi_rpc_body(r): i64 { if (r == 0) { return 0; } return load64(r + SANDHI_RPC_OFF_BODY); }
+fn sandhi_rpc_body_len(r): i64 { if (r == 0) { return 0; } return load64(r + SANDHI_RPC_OFF_BLEN); }
+fn sandhi_rpc_err_kind(r): i64 {
+    if (r == 0) { return SANDHI_ERR_INTERNAL; }
+    return load64(r + SANDHI_RPC_OFF_ERR);
+}
+fn sandhi_rpc_err_message(r): i64 { if (r == 0) { return 0; } return load64(r + SANDHI_RPC_OFF_ERR_MSG); }
 
 # 1 if the rpc call succeeded at the dialect level (no error envelope
 # extracted and HTTP 2xx). Handy for early returns.
@@ -59,11 +67,17 @@ fn _sandhi_rpc_resp_new(status, body, blen, err_kind, err_msg): i64 {
     return _sandhi_rpc_resp_new_a(default_alloc(), status, body, blen, err_kind, err_msg);
 }
 
-# Extract the dialect-specific error envelope. Returns the message
-# cstr if an error envelope was present, or 0 otherwise. Leaves the
-# caller to set err_kind based on context.
-# Extract the dialect-specific error envelope into `a`. JSON path
-# scratch + the returned message both flow through `a`.
+# An rpc-response carrying only `err_kind`, allocated from `a` (0 on OOM,
+# which the accessors read as INTERNAL).
+fn _sandhi_rpc_fail_a(a, err_kind): i64 {
+    return _sandhi_rpc_resp_new_a(a, 0, 0, 0, err_kind, 0);
+}
+
+# Extract the dialect-specific error envelope into `a`. Returns the
+# message cstr if an error envelope was present, or 0 otherwise; the
+# caller sets err_kind from context. The envelope is the response's
+# top-level `error` (JSON-RPC) or `value.error` (WebDriver) member: a
+# member of that name deeper in a result is the result's (1.14.1).
 fn _sandhi_rpc_err_extract_a(a, body, dialect): i64 {
     if (body == 0) { return 0; }
     if (dialect == SANDHI_RPC_DIALECT_WEBDRIVER) {
@@ -104,7 +118,7 @@ fn _sandhi_rpc_dup(s): i64 {
 }
 
 # ================================================================
-# Endpoint-keyed default TLS policy (1.6.3)
+# Endpoint-keyed defaults: TLS policy (1.6.3) and options (1.14.1)
 # ================================================================
 #
 # The RPC dialects (WebDriver / Appium / MCP) drive a remote endpoint
@@ -114,34 +128,68 @@ fn _sandhi_rpc_dup(s): i64 {
 # the session-create POST. A half-pinned session is not a pinned
 # session. See docs/issues/2026-06-15-yantra-sandhi-wd-rpc-no-tls-policy.md.
 #
-# Resolution: a process-wide base-URL-keyed default policy registry.
+# Resolution: a process-wide base-URL-keyed registry.
 # `sandhi_rpc_set_default_tls_policy(base_url, policy)` registers a
 # policy for an endpoint; every RPC call whose URL falls under that
-# base_url (longest-prefix match) opens through `policy` — pin / mTLS /
+# base_url (longest match) opens through `policy` — pin / mTLS /
 # trust-store enforced, conn NOT pooled — the same semantics as
 # `sandhi_http_options_tls_policy`. Plain-HTTP URLs ignore it (no TLS
 # to enforce), so the localhost-127.0.0.1 backends stay unaffected.
-# This is option (2) from the issue: one place to set policy per
-# endpoint, so consumers can't accidentally leave one verb unpinned.
+# `sandhi_rpc_set_default_options(base_url, opts)` (1.14.1) registers
+# a copy of an HTTP options struct the same way, so those calls can
+# carry timeouts, a response-size cap, a pool or a stream's idle turn.
 #
-# Storage: a lazily-allocated fixed-capacity table in default_alloc()
-# (policies + the dup'd base_url keys outlive any per-request arena,
-# mirroring the session-cache's allocator choice). 16 endpoints is far
-# beyond any realistic consumer's distinct-grid count; `set` returns
-# SANDHI_ERR_INTERNAL when full rather than silently dropping.
+# Matching (1.14.1): a URL falls under a base when their schemes and
+# hosts match (case-insensitively), their effective ports match (an
+# absent port is the scheme's default), and the base's path is a whole-
+# segment prefix of the URL's (a query or fragment is not part of the
+# path; a trailing '/' is ignored). Registering an equivalent spelling
+# of a registered base replaces its entry. A base that is not a URL
+# keeps the pre-1.14.1 byte-prefix rule. Through 1.14.0 matching was
+# that raw byte prefix with '/' as the only boundary, so a host or
+# scheme in other case, an explicit :443, a query string or a trailing
+# slash made the call resolve no policy and go out unpinned.
 #
-# Slot layout (16 bytes):
-#   +0  base_url  (cstr, dup'd into default_alloc)
-#   +8  policy    (sandhi_tls_policy*)
+# Storage: a lazily-allocated fixed-capacity table. 16 endpoints is far
+# beyond any realistic consumer's distinct-grid count; a `set` returns
+# SANDHI_ERR_INTERNAL when full rather than silently dropping. Keys and
+# option copies are `fl_alloc` blocks, freed when their entry goes.
+# A mutex guards the table (1.14.1): through 1.14.0 nothing did, and
+# concurrent set and clear calls lost registrations that had returned
+# SANDHI_OK and wrote past the end of the table.
+#
+# Slot layout (24 bytes):
+#   +0   base_url  (cstr, the spelling given to set; an fl_alloc block)
+#   +8   policy    (sandhi_tls_policy*, caller-owned, or 0)
+#   +16  options   (the registry's copy of an options struct, or 0)
+
+# Registry capacity, in endpoints.
 const _SANDHI_RPC_POLICY_CAP = 16;
-const _SANDHI_RPC_POLICY_SLOT = 16;
+# Bytes per slot (the layout above).
+const _SANDHI_RPC_POLICY_SLOT = 24;
 var _sandhi_rpc_policy_tbl = 0;
 var _sandhi_rpc_policy_count = 0;
+# The registry's mutex, published once by `_sandhi_rpc_reg_mutex`.
+var _sandhi_rpc_policy_mtx = 0;
 
+# The registry's mutex, made on first use, or 0 on OOM. Two threads
+# making it at once each allocate one; the CAS keeps the first.
+fn _sandhi_rpc_reg_mutex(): i64 {
+    var m = _sandhi_rpc_policy_mtx;
+    if (m != 0) { return m; }
+    m = mutex_new();
+    if (m == 0) { return 0; }
+    if (atomic_cas(&_sandhi_rpc_policy_mtx, 0, m) == 1) { return m; }
+    return _sandhi_rpc_policy_mtx;
+}
+
+# The table, allocated (zeroed) on first use, or 0 on OOM. The caller
+# holds the registry's lock.
 fn _sandhi_rpc_policy_tbl_ensure(): i64 {
     if (_sandhi_rpc_policy_tbl != 0) { return _sandhi_rpc_policy_tbl; }
     var t = alloc_via(default_alloc(), _SANDHI_RPC_POLICY_CAP * _SANDHI_RPC_POLICY_SLOT);
     if (t == 0) { return 0; }
+    memset(t, 0, _SANDHI_RPC_POLICY_CAP * _SANDHI_RPC_POLICY_SLOT);
     _sandhi_rpc_policy_tbl = t;
     return t;
 }
@@ -158,50 +206,176 @@ fn _sandhi_rpc_bytes_eq(p, q, n): bool {
     return true;
 }
 
-# Slot index for an exact base_url match, or (0 - 1) if absent.
+# ASCII-case-insensitive byte-equality over n bytes.
+fn _sandhi_rpc_bytes_ieq(p, q, n): bool {
+    var i = 0;
+    while (i < n) {
+        var x = load8(p + i);
+        var y = load8(q + i);
+        if (x >= 65 && x <= 90) { x = x + 32; }
+        if (y >= 65 && y <= 90) { y = y + 32; }
+        if (x != y) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+# Split the URL `u` into the seven words at `out`: scheme offset and
+# length, host offset and length (an IPv6 literal keeps its brackets),
+# effective port (an absent one is the scheme's default: 80 for http,
+# 443 for https, 0 for any other), path offset and length (the path
+# stops at '?', '#' or the end; trailing '/'s are dropped, so "/" is the
+# empty path). 1 when `u` is `scheme://host...` with a valid port, else 0.
+fn _sandhi_rpc_url_split(u, out): i64 {
+    var n = strlen(u);
+    var i = 0;
+    while (i < n) {
+        var c = load8(u + i);
+        var sc = 0;
+        if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122)) { sc = 1; }
+        if (i > 0 && ((c >= 48 && c <= 57) || c == 43 || c == 45 || c == 46)) { sc = 1; }
+        if (sc == 0) { break; }
+        i = i + 1;
+    }
+    if (i == 0 || i + 3 > n) { return 0; }
+    if (load8(u + i) != 58 || load8(u + i + 1) != 47 || load8(u + i + 2) != 47) { return 0; }
+    var port = 0;
+    if (i == 4 && _sandhi_rpc_bytes_ieq(u, "http", 4) == 1) { port = 80; }
+    if (i == 5 && _sandhi_rpc_bytes_ieq(u, "https", 5) == 1) { port = 443; }
+    var a0 = i + 3;
+    var a1 = a0;
+    while (a1 < n && load8(u + a1) != 47 && load8(u + a1) != 63 && load8(u + a1) != 35) { a1 = a1 + 1; }
+    var h0 = a0;
+    var k = a0;
+    while (k < a1) {
+        if (load8(u + k) == 64) { h0 = k + 1; }
+        k = k + 1;
+    }
+    var h1 = h0;
+    if (h0 < a1 && load8(u + h0) == 91) {
+        while (h1 < a1 && load8(u + h1) != 93) { h1 = h1 + 1; }
+        if (h1 >= a1) { return 0; }
+        h1 = h1 + 1;
+    } else {
+        while (h1 < a1 && load8(u + h1) != 58) { h1 = h1 + 1; }
+    }
+    if (h1 == h0) { return 0; }
+    if (h1 < a1) {
+        if (load8(u + h1) != 58) { return 0; }
+        if (h1 + 1 < a1) {
+            var pv = 0;
+            var pp = h1 + 1;
+            while (pp < a1) {
+                var d = load8(u + pp) - 48;
+                if (d < 0 || d > 9) { return 0; }
+                pv = pv * 10 + d;
+                if (pv > 65535) { return 0; }
+                pp = pp + 1;
+            }
+            port = pv;
+        }
+    }
+    var p1 = a1;
+    while (p1 < n && load8(u + p1) != 63 && load8(u + p1) != 35) { p1 = p1 + 1; }
+    while (p1 > a1 && load8(u + p1 - 1) == 47) { p1 = p1 - 1; }
+    store64(out + 0, 0);
+    store64(out + 8, i);
+    store64(out + 16, h0);
+    store64(out + 24, h1 - h0);
+    store64(out + 32, port);
+    store64(out + 40, a1);
+    store64(out + 48, p1 - a1);
+    return 1;
+}
+
+# 1 when the split URLs `x` (in `xs`) and `y` (in `ys`) name the same
+# scheme, host and effective port.
+fn _sandhi_rpc_same_origin(x, xs, y, ys): bool {
+    var sl = load64(xs + 8);
+    if (sl != load64(ys + 8)) { return false; }
+    if (_sandhi_rpc_bytes_ieq(x + load64(xs), y + load64(ys), sl) == 0) { return false; }
+    var hl = load64(xs + 24);
+    if (hl != load64(ys + 24)) { return false; }
+    if (_sandhi_rpc_bytes_ieq(x + load64(xs + 16), y + load64(ys + 16), hl) == 0) { return false; }
+    if (load64(xs + 32) != load64(ys + 32)) { return false; }
+    return true;
+}
+
+# How strongly `url` falls under endpoint `base`: -1 when it does not, else
+# the length of the base's path (or, for a base that is not a URL, of the
+# base), so the longest match wins. See the registry's header for the rule.
+fn _sandhi_rpc_base_match(url, base): i64 {
+    var su[56];
+    var sb[56];
+    if (_sandhi_rpc_url_split(url, &su) == 0 || _sandhi_rpc_url_split(base, &sb) == 0) {
+        var blen = strlen(base);
+        var ulen = strlen(url);
+        if (blen == 0 || ulen < blen) { return 0 - 1; }
+        if (_sandhi_rpc_bytes_eq(url, base, blen) == 0) { return 0 - 1; }
+        if (ulen == blen || load8(url + blen) == 47 || load8(base + blen - 1) == 47) { return blen; }
+        return 0 - 1;
+    }
+    if (_sandhi_rpc_same_origin(url, &su, base, &sb) == 0) { return 0 - 1; }
+    var bl = load64(&sb + 48);
+    var ul = load64(&su + 48);
+    if (ul < bl) { return 0 - 1; }
+    var up = url + load64(&su + 40);
+    if (_sandhi_rpc_bytes_eq(up, base + load64(&sb + 40), bl) == 0) { return 0 - 1; }
+    if (ul > bl && load8(up + bl) != 47) { return 0 - 1; }
+    return bl;
+}
+
+# 1 if `url` falls under endpoint `base` (`_sandhi_rpc_base_match`).
+fn _sandhi_rpc_url_under_base(url, base): bool {
+    if (_sandhi_rpc_base_match(url, base) < 0) { return false; }
+    return true;
+}
+
+# 1 when two bases name the same endpoint: the same origin and path once
+# split, or the same bytes when either is not a URL.
+fn _sandhi_rpc_key_eq(k, base): bool {
+    var sk[56];
+    var sb[56];
+    if (_sandhi_rpc_url_split(k, &sk) == 0 || _sandhi_rpc_url_split(base, &sb) == 0) {
+        if (streq(k, base) == 1) { return true; }
+        return false;
+    }
+    if (_sandhi_rpc_same_origin(k, &sk, base, &sb) == 0) { return false; }
+    var kl = load64(&sk + 48);
+    if (kl != load64(&sb + 48)) { return false; }
+    return _sandhi_rpc_bytes_eq(k + load64(&sk + 40), base + load64(&sb + 40), kl);
+}
+
+# Slot index for the base naming the same endpoint as `base_url`, or
+# (0 - 1) if absent. The caller holds the registry's lock.
 fn _sandhi_rpc_policy_slot_exact(base_url): i64 {
-    if (_sandhi_rpc_policy_tbl == 0) { return (0 - 1); }
+    if (_sandhi_rpc_policy_tbl == 0 || base_url == 0) { return (0 - 1); }
     var i = 0;
     while (i < _sandhi_rpc_policy_count) {
         var key = load64(_sandhi_rpc_policy_tbl + i * _SANDHI_RPC_POLICY_SLOT + 0);
-        if (key != 0 && streq(key, base_url) == 1) { return i; }
+        if (key != 0 && _sandhi_rpc_key_eq(key, base_url) == 1) { return i; }
         i = i + 1;
     }
     return (0 - 1);
 }
 
-# 1 if `url` falls under endpoint `base` — a prefix match with a path
-# boundary so "host:444" does not falsely match "host:4444/...". The
-# boundary is satisfied by an exact-length match, a '/' following the
-# prefix in `url`, or a base that already ends with '/'.
-fn _sandhi_rpc_url_under_base(url, base): bool {
-    var blen = strlen(base);
-    var ulen = strlen(url);
-    if (blen == 0) { return false; }
-    if (ulen < blen) { return false; }
-    if (_sandhi_rpc_bytes_eq(url, base, blen) == 0) { return false; }
-    if (ulen == blen) { return true; }
-    if (load8(url + blen) == 47) { return true; }
-    if (load8(base + blen - 1) == 47) { return true; }
-    return false;
-}
-
-# Resolve the policy for `url` by longest-prefix match over registered
-# endpoints. Returns the policy ptr or 0 if no endpoint covers `url`.
-fn _sandhi_rpc_resolve_policy(url): i64 {
+# The word at `field` (8 = policy, 16 = options) of the slot whose base
+# `url` falls under most strongly among those where it is set, or 0. The
+# caller holds the registry's lock.
+fn _sandhi_rpc_best(url, field): i64 {
     if (_sandhi_rpc_policy_tbl == 0) { return 0; }
-    if (url == 0) { return 0; }
     var best = 0;
-    var best_len = 0;
+    var best_len = 0 - 1;
     var i = 0;
     while (i < _sandhi_rpc_policy_count) {
         var slot = _sandhi_rpc_policy_tbl + i * _SANDHI_RPC_POLICY_SLOT;
         var key = load64(slot + 0);
-        if (key != 0 && _sandhi_rpc_url_under_base(url, key) == 1) {
-            var klen = strlen(key);
-            if (klen >= best_len) {
-                best_len = klen;
-                best = load64(slot + 8);
+        var v = load64(slot + field);
+        if (key != 0 && v != 0) {
+            var ml = _sandhi_rpc_base_match(url, key);
+            if (ml >= 0 && ml >= best_len) {
+                best_len = ml;
+                best = v;
             }
         }
         i = i + 1;
@@ -209,106 +383,282 @@ fn _sandhi_rpc_resolve_policy(url): i64 {
     return best;
 }
 
-# Remove the default TLS policy registered for `base_url` (exact key
-# match; frees the dup'd key, NOT the policy struct — caller owns it).
-# Returns SANDHI_OK if an entry was removed, SANDHI_ERR_INTERNAL if none.
-fn sandhi_rpc_clear_default_tls_policy(base_url): i64 {
-    if (base_url == 0) { return SANDHI_ERR_INTERNAL; }
-    var idx = _sandhi_rpc_policy_slot_exact(base_url);
-    if (idx == (0 - 1)) { return SANDHI_ERR_INTERNAL; }
+# Resolve the policy for `url` by longest match over registered
+# endpoints. Returns the policy ptr or 0 if no endpoint covers `url`.
+fn _sandhi_rpc_resolve_policy(url): i64 {
+    if (url == 0) { return 0; }
+    var m = _sandhi_rpc_policy_mtx;
+    if (m == 0) { return 0; }
+    mutex_lock(m);
+    var p = _sandhi_rpc_best(url, 8);
+    mutex_unlock(m);
+    return p;
+}
+
+# Remove slot `idx`, freeing its key and options copy (not the policy —
+# the caller owns it), and move the last live slot into the hole. The
+# caller holds the registry's lock.
+fn _sandhi_rpc_slot_drop(idx): i64 {
     var slot = _sandhi_rpc_policy_tbl + idx * _SANDHI_RPC_POLICY_SLOT;
     var key = load64(slot + 0);
-    if (key != 0) { free_via(default_alloc(), key); }
-    # Compact: move the last live slot into the hole.
+    if (key != 0) { fl_free(key); }
+    var oc = load64(slot + 16);
+    if (oc != 0) { fl_free(oc); }
     var last = _sandhi_rpc_policy_count - 1;
     if (idx != last) {
         var lslot = _sandhi_rpc_policy_tbl + last * _SANDHI_RPC_POLICY_SLOT;
         store64(slot + 0, load64(lslot + 0));
         store64(slot + 8, load64(lslot + 8));
-        store64(lslot + 0, 0);
-        store64(lslot + 8, 0);
-    } else {
-        store64(slot + 0, 0);
-        store64(slot + 8, 0);
+        store64(slot + 16, load64(lslot + 16));
+        slot = lslot;
     }
+    store64(slot + 0, 0);
+    store64(slot + 8, 0);
+    store64(slot + 16, 0);
     _sandhi_rpc_policy_count = last;
-    return SANDHI_OK;
+    return 0;
+}
+
+# The slot for `base_url`, made (with an fl_alloc copy of the base) when it
+# is not registered yet, or (0 - 1) when the table is full or on OOM. The
+# caller holds the registry's lock.
+fn _sandhi_rpc_slot_take(base_url): i64 {
+    if (_sandhi_rpc_policy_tbl_ensure() == 0) { return (0 - 1); }
+    var idx = _sandhi_rpc_policy_slot_exact(base_url);
+    if (idx != (0 - 1)) { return idx; }
+    if (_sandhi_rpc_policy_count >= _SANDHI_RPC_POLICY_CAP) { return (0 - 1); }
+    var n = strlen(base_url);
+    var key = fl_alloc(n + 1);
+    if (key == 0) { return (0 - 1); }
+    memcpy(key, base_url, n + 1);
+    idx = _sandhi_rpc_policy_count;
+    var slot = _sandhi_rpc_policy_tbl + idx * _SANDHI_RPC_POLICY_SLOT;
+    store64(slot + 0, key);
+    store64(slot + 8, 0);
+    store64(slot + 16, 0);
+    _sandhi_rpc_policy_count = idx + 1;
+    return idx;
+}
+
+# Remove the default TLS policy registered for `base_url` (the same
+# endpoint, however spelled; frees its key once nothing else is
+# registered there, NOT the policy struct — caller owns it).
+# Returns SANDHI_OK if a policy was removed, SANDHI_ERR_INTERNAL if none.
+fn sandhi_rpc_clear_default_tls_policy(base_url): i64 {
+    if (base_url == 0) { return SANDHI_ERR_INTERNAL; }
+    var m = _sandhi_rpc_policy_mtx;
+    if (m == 0) { return SANDHI_ERR_INTERNAL; }
+    mutex_lock(m);
+    var rc = SANDHI_ERR_INTERNAL;
+    var idx = _sandhi_rpc_policy_slot_exact(base_url);
+    if (idx != (0 - 1)) {
+        var slot = _sandhi_rpc_policy_tbl + idx * _SANDHI_RPC_POLICY_SLOT;
+        if (load64(slot + 8) != 0) {
+            store64(slot + 8, 0);
+            if (load64(slot + 16) == 0) { _sandhi_rpc_slot_drop(idx); }
+            rc = SANDHI_OK;
+        }
+    }
+    mutex_unlock(m);
+    return rc;
 }
 
 # Register (or replace) the default TLS policy for an endpoint base
 # URL. Every subsequent sandhi_wd_* / sandhi_ap_* / sandhi_rpc_* call
-# whose URL falls under `base_url` (longest-prefix) opens through
+# whose URL falls under `base_url` (longest match) opens through
 # `policy`. Pass policy = 0 to clear (delegates to clear above).
 # Returns SANDHI_OK on success, SANDHI_ERR_INTERNAL on OOM / table-full.
 fn sandhi_rpc_set_default_tls_policy(base_url, policy): i64 {
     if (base_url == 0) { return SANDHI_ERR_INTERNAL; }
     if (policy == 0) { return sandhi_rpc_clear_default_tls_policy(base_url); }
-    if (_sandhi_rpc_policy_tbl_ensure() == 0) { return SANDHI_ERR_INTERNAL; }
-    var idx = _sandhi_rpc_policy_slot_exact(base_url);
+    var m = _sandhi_rpc_reg_mutex();
+    if (m == 0) { return SANDHI_ERR_INTERNAL; }
+    mutex_lock(m);
+    var rc = SANDHI_ERR_INTERNAL;
+    var idx = _sandhi_rpc_slot_take(base_url);
     if (idx != (0 - 1)) {
         store64(_sandhi_rpc_policy_tbl + idx * _SANDHI_RPC_POLICY_SLOT + 8, policy);
-        return SANDHI_OK;
+        rc = SANDHI_OK;
     }
-    if (_sandhi_rpc_policy_count >= _SANDHI_RPC_POLICY_CAP) { return SANDHI_ERR_INTERNAL; }
-    var key = _sandhi_rpc_dup_a(default_alloc(), base_url);
-    if (key == 0) { return SANDHI_ERR_INTERNAL; }
-    var slot = _sandhi_rpc_policy_tbl + _sandhi_rpc_policy_count * _SANDHI_RPC_POLICY_SLOT;
-    store64(slot + 0, key);
-    store64(slot + 8, policy);
-    _sandhi_rpc_policy_count = _sandhi_rpc_policy_count + 1;
-    return SANDHI_OK;
+    mutex_unlock(m);
+    return rc;
 }
 
-# Look up the exact registered policy for `base_url` (no prefix match).
-# Returns the policy ptr or 0 if none. (Per-call resolution uses
-# longest-prefix; this exact getter is for inspection / tests.)
+# Look up the policy registered for `base_url` (the same endpoint,
+# however spelled; no prefix match). Returns the policy ptr or 0 if
+# none, or for a 0 `base_url`. (Per-call resolution uses the longest
+# match; this exact getter is for inspection / tests.)
 fn sandhi_rpc_get_default_tls_policy(base_url): i64 {
+    if (base_url == 0) { return 0; }
+    var m = _sandhi_rpc_policy_mtx;
+    if (m == 0) { return 0; }
+    mutex_lock(m);
+    var p = 0;
     var idx = _sandhi_rpc_policy_slot_exact(base_url);
-    if (idx == (0 - 1)) { return 0; }
-    return load64(_sandhi_rpc_policy_tbl + idx * _SANDHI_RPC_POLICY_SLOT + 8);
+    if (idx != (0 - 1)) { p = load64(_sandhi_rpc_policy_tbl + idx * _SANDHI_RPC_POLICY_SLOT + 8); }
+    mutex_unlock(m);
+    return p;
 }
 
-# Drop every registered endpoint policy (frees the dup'd base-URL keys;
-# does NOT free the policy structs — caller owns those). Handy for
-# test isolation and consumer teardown.
+# Drop every registered endpoint policy (frees the keys of entries left
+# with nothing registered; does NOT free the policy structs — caller
+# owns those). Registered options stay. Handy for test isolation and
+# consumer teardown.
 fn sandhi_rpc_clear_all_default_tls_policy(): i64 {
-    if (_sandhi_rpc_policy_tbl == 0) { return SANDHI_OK; }
-    var i = 0;
-    while (i < _sandhi_rpc_policy_count) {
+    var m = _sandhi_rpc_policy_mtx;
+    if (m == 0) { return SANDHI_OK; }
+    mutex_lock(m);
+    var i = _sandhi_rpc_policy_count - 1;
+    while (i >= 0) {
         var slot = _sandhi_rpc_policy_tbl + i * _SANDHI_RPC_POLICY_SLOT;
-        var key = load64(slot + 0);
-        if (key != 0) { free_via(default_alloc(), key); }
-        store64(slot + 0, 0);
         store64(slot + 8, 0);
-        i = i + 1;
+        if (load64(slot + 16) == 0) { _sandhi_rpc_slot_drop(i); }
+        i = i - 1;
     }
-    _sandhi_rpc_policy_count = 0;
+    mutex_unlock(m);
     return SANDHI_OK;
+}
+
+# Register (or replace) default HTTP options for an endpoint base URL:
+# every subsequent sandhi_wd_* / sandhi_ap_* / sandhi_rpc_* call (the
+# MCP stream included) whose URL falls under `base_url` (longest match)
+# is made with a copy of `opts` — its timeouts, response-size cap,
+# redirect following, pool and stream idle turn. The registry keeps its
+# own copy, taken now, so the caller may free or reuse `opts`; register
+# again to change it. A TLS policy registered for the endpoint with
+# sandhi_rpc_set_default_tls_policy wins over one set on `opts`. Pass
+# opts = 0 to remove the endpoint's options. Returns SANDHI_OK, or
+# SANDHI_ERR_INTERNAL on OOM / table-full / nothing to remove.
+#
+# Nothing bounds an RPC call by default (a WebDriver script or an MCP
+# tool call may legitimately run for minutes), so this is how a
+# consumer bounds one: register options with read_ms / total_ms for
+# the endpoint. 1.14.1; through 1.14.0 no RPC verb could be bounded at
+# all, and a peer that accepted and never answered hung the call.
+fn sandhi_rpc_set_default_options(base_url, opts): i64 {
+    if (base_url == 0) { return SANDHI_ERR_INTERNAL; }
+    var m = _sandhi_rpc_reg_mutex();
+    if (m == 0) { return SANDHI_ERR_INTERNAL; }
+    var copy = 0;
+    if (opts != 0) {
+        copy = fl_alloc(SANDHI_HTTP_OPT_STRUCT_SIZE);
+        if (copy == 0) { return SANDHI_ERR_INTERNAL; }
+        memcpy(copy, opts, SANDHI_HTTP_OPT_STRUCT_SIZE);
+    }
+    mutex_lock(m);
+    var rc = SANDHI_ERR_INTERNAL;
+    var idx = 0 - 1;
+    if (copy != 0) {
+        idx = _sandhi_rpc_slot_take(base_url);
+    } else {
+        idx = _sandhi_rpc_policy_slot_exact(base_url);
+    }
+    if (idx != (0 - 1)) {
+        var slot = _sandhi_rpc_policy_tbl + idx * _SANDHI_RPC_POLICY_SLOT;
+        var old = load64(slot + 16);
+        if (old != 0) { fl_free(old); }
+        store64(slot + 16, copy);
+        if (copy != 0 || old != 0) { rc = SANDHI_OK; }
+        if (copy == 0 && load64(slot + 8) == 0) { _sandhi_rpc_slot_drop(idx); }
+        copy = 0;
+    }
+    mutex_unlock(m);
+    if (copy != 0) { fl_free(copy); }
+    return rc;
+}
+
+# The options an RPC call to `url` is made with, allocated from `a`: a copy
+# of the endpoint's registered options (or the defaults) carrying its
+# registered TLS policy, or 0 when nothing is registered for it. When it
+# cannot be allocated, stores SANDHI_ERR_INTERNAL at `err_cell` (else
+# SANDHI_OK) and returns 0: the call must fail closed rather than go out
+# without what was registered (1.14.1: a policy whose options struct
+# could not be allocated was dropped and the call went out unpinned).
+fn _sandhi_rpc_endpoint_opts_a(a, url, err_cell): i64 {
+    store64(err_cell, SANDHI_OK);
+    if (url == 0) { return 0; }
+    var m = _sandhi_rpc_policy_mtx;
+    if (m == 0) { return 0; }
+    mutex_lock(m);
+    var policy = _sandhi_rpc_best(url, 8);
+    var reg = _sandhi_rpc_best(url, 16);
+    var opts = 0;
+    if (policy != 0 || reg != 0) {
+        opts = sandhi_http_options_new_a(a);
+        if (opts == 0) {
+            store64(err_cell, SANDHI_ERR_INTERNAL);
+        } else {
+            if (reg != 0) { memcpy(opts, reg, SANDHI_HTTP_OPT_STRUCT_SIZE); }
+            if (policy != 0) { sandhi_http_options_tls_policy(opts, policy); }
+        }
+    }
+    mutex_unlock(m);
+    return opts;
 }
 
 # Send the RPC request. `http_method` is a cstr: "GET" / "POST" /
-# "DELETE" / "PUT" / "PATCH". 1.6.3: resolves the endpoint-keyed
-# default TLS policy (if any) for `url` and threads it through via an
-# options struct, so the policy-less convenience verbs carry pinning /
-# mTLS / trust-store on every per-action call. Routes through
+# "DELETE" / "PUT" / "PATCH". Makes the call with the endpoint's
+# registered TLS policy and options (`_sandhi_rpc_endpoint_opts_a`), so
+# the option-less convenience verbs carry pinning / mTLS / trust-store
+# and any registered timeouts on every per-action call, or fails it
+# (an INTERNAL response) when those cannot be applied. Routes through
 # `_sandhi_http_dispatch_a` directly (the per-method sandhi_http_*
 # verbs are thin wrappers over it) so every method gets the opts path
-# uniformly; opts == 0 (no policy resolved) is byte-identical to the
-# pre-1.6.3 bare sandhi_http_* calls.
+# uniformly; nothing registered (opts == 0) is byte-identical to the
+# bare sandhi_http_* calls.
 fn _sandhi_rpc_http_send_a(a, url, http_method, body_json, headers): i64 {
     var body_len = 0;
     if (body_json != 0) { body_len = strlen(body_json); }
-    var opts = 0;
-    var policy = _sandhi_rpc_resolve_policy(url);
-    if (policy != 0) {
-        opts = sandhi_http_options_new_a(a);
-        if (opts != 0) { sandhi_http_options_tls_policy(opts, policy); }
-    }
+    var ec[8];
+    var opts = _sandhi_rpc_endpoint_opts_a(a, url, &ec);
+    if (load64(&ec) != SANDHI_OK) { return _sandhi_resp_err_a(a, load64(&ec)); }
     return _sandhi_http_dispatch_a(a, http_method, url, headers, body_json, body_len, opts);
 }
 
 fn _sandhi_rpc_http_send(url, http_method, body_json, headers): i64 {
     return _sandhi_rpc_http_send_a(default_alloc(), url, http_method, body_json, headers);
+}
+
+# The header block an RPC request goes out with: a fresh block from `a`
+# holding the caller's `user_headers` entries (the entries themselves,
+# not copies: they stay the caller's), plus Content-Type:
+# application/json when there is a body and Accept: `accept` when the
+# caller set neither. 0 on OOM. The caller's block is never changed
+# (1.14.1: the two headers were added to it, from `a`, so after the
+# documented arena reset the caller's long-lived block held dangling
+# entries and the next call crashed walking them).
+fn _sandhi_rpc_headers_a(a, user_headers, has_body, accept): i64 {
+    var h = sandhi_headers_new_a(a);
+    if (h == 0) { return 0; }
+    if (user_headers != 0) {
+        var n = sandhi_headers_count(user_headers);
+        var i = 0;
+        while (i < n) {
+            if (vec_push_a(a, h, vec_get(user_headers, i)) < 0) { return 0; }
+            i = i + 1;
+        }
+    }
+    if (has_body == 1 && sandhi_headers_has(h, "Content-Type") == 0) {
+        if (sandhi_headers_add_a(a, h, "Content-Type", "application/json") != 0) { return 0; }
+    }
+    if (sandhi_headers_has(h, "Accept") == 0) {
+        if (sandhi_headers_add_a(a, h, "Accept", accept) != 0) { return 0; }
+    }
+    return h;
+}
+
+# Send one RPC request — `body_json` (0 for none) with the caller's
+# headers plus the defaults above — and return the HTTP response (or an
+# error response: PARSE for a method that is not a token, INTERNAL for
+# a missing URL or method, or on OOM).
+fn _sandhi_rpc_send_hdrs_a(a, url, http_method, body_json, user_headers, accept): i64 {
+    if (url == 0 || http_method == 0) { return _sandhi_resp_err_a(a, SANDHI_ERR_INTERNAL); }
+    if (_sandhi_hdr_is_token(http_method) == 0) { return _sandhi_resp_err_a(a, SANDHI_ERR_PARSE); }
+    var has_body = 0;
+    if (body_json != 0) { has_body = 1; }
+    var headers = _sandhi_rpc_headers_a(a, user_headers, has_body, accept);
+    if (headers == 0) { return _sandhi_resp_err_a(a, SANDHI_ERR_INTERNAL); }
+    return _sandhi_rpc_http_send_a(a, url, http_method, body_json, headers);
 }
 
 # Core RPC call backed by `a`. Header block, error envelope, and
@@ -327,13 +677,7 @@ fn sandhi_rpc_call(url, http_method, body_json, dialect): i64 {
 }
 
 fn _sandhi_rpc_call_impl_a(a, url, http_method, body_json, dialect): i64 {
-    var headers = sandhi_headers_new_a(a);
-    if (headers == 0) { return _sandhi_rpc_resp_new_a(a, 0, 0, 0, SANDHI_ERR_INTERNAL, 0); }
-    if (body_json != 0) {
-        sandhi_headers_set_a(a, headers, "Content-Type", "application/json");
-    }
-    sandhi_headers_set_a(a, headers, "Accept", "application/json");
-    var hr = _sandhi_rpc_http_send_a(a, url, http_method, body_json, headers);
+    var hr = _sandhi_rpc_send_hdrs_a(a, url, http_method, body_json, 0, "application/json");
     return _sandhi_rpc_wrap_a(a, hr, dialect);
 }
 
@@ -342,9 +686,9 @@ fn _sandhi_rpc_call_impl(url, http_method, body_json, dialect): i64 {
 }
 
 # Variant that accepts caller-supplied headers (for auth, session
-# cookies, etc.). Content-Type / Accept still auto-injected when absent.
-# Header mutations land in `a`; the user_headers block itself is the
-# caller's responsibility.
+# cookies, etc.). Content-Type / Accept still auto-injected when absent,
+# into a block of the call's own: `user_headers` is only read, so a
+# long-lived auth block can be reused across calls and arena resets.
 fn sandhi_rpc_call_with_headers_a(a, url, http_method, body_json, user_headers, dialect): i64 {
     sandhi_trace_begin("sandhi.rpc");
     var r = _sandhi_rpc_call_with_headers_impl_a(a, url, http_method, body_json, user_headers, dialect);
@@ -357,18 +701,7 @@ fn sandhi_rpc_call_with_headers(url, http_method, body_json, user_headers, diale
 }
 
 fn _sandhi_rpc_call_with_headers_impl_a(a, url, http_method, body_json, user_headers, dialect): i64 {
-    var headers = user_headers;
-    if (headers == 0) {
-        headers = sandhi_headers_new_a(a);
-        if (headers == 0) { return _sandhi_rpc_resp_new_a(a, 0, 0, 0, SANDHI_ERR_INTERNAL, 0); }
-    }
-    if (body_json != 0 && sandhi_headers_has(headers, "Content-Type") == 0) {
-        sandhi_headers_set_a(a, headers, "Content-Type", "application/json");
-    }
-    if (sandhi_headers_has(headers, "Accept") == 0) {
-        sandhi_headers_set_a(a, headers, "Accept", "application/json");
-    }
-    var hr = _sandhi_rpc_http_send_a(a, url, http_method, body_json, headers);
+    var hr = _sandhi_rpc_send_hdrs_a(a, url, http_method, body_json, user_headers, "application/json");
     return _sandhi_rpc_wrap_a(a, hr, dialect);
 }
 
@@ -382,13 +715,26 @@ fn _sandhi_rpc_call_with_headers_impl(url, http_method, body_json, user_headers,
 fn _sandhi_rpc_wrap_a(a, hr, dialect): i64 {
     var ek = sandhi_http_err_kind(hr);
     if (ek != SANDHI_OK) {
-        return _sandhi_rpc_resp_new_a(a, 0, 0, 0, ek, 0);
+        return _sandhi_rpc_fail_a(a, ek);
     }
-    var status = sandhi_http_status(hr);
-    var body = sandhi_http_body(hr);
-    var blen = sandhi_http_body_len(hr);
+    return _sandhi_rpc_wrap_body_a(a, sandhi_http_status(hr), sandhi_http_body(hr),
+      sandhi_http_body_len(hr), dialect);
+}
 
-    var env_msg = _sandhi_rpc_err_extract_a(a, body, dialect);
+fn _sandhi_rpc_wrap(hr, dialect): i64 {
+    return _sandhi_rpc_wrap_a(default_alloc(), hr, dialect);
+}
+
+# Wrap a response status and body (shared, not copied) into an
+# rpc-response from `a`. A WebDriver error envelope is read only off a
+# non-2xx response: W3C WebDriver signals an error by its status, and a
+# 2xx `value` is the command's result whatever it holds (1.14.1: a
+# script returning an object with an `error` member was a REMOTE error).
+fn _sandhi_rpc_wrap_body_a(a, status, body, blen, dialect): i64 {
+    var env_msg = 0;
+    if (dialect != SANDHI_RPC_DIALECT_WEBDRIVER || status < 200 || status >= 300) {
+        env_msg = _sandhi_rpc_err_extract_a(a, body, dialect);
+    }
     if (env_msg != 0) {
         return _sandhi_rpc_resp_new_a(a, status, body, blen, SANDHI_ERR_REMOTE, env_msg);
     }
@@ -397,8 +743,3 @@ fn _sandhi_rpc_wrap_a(a, hr, dialect): i64 {
     }
     return _sandhi_rpc_resp_new_a(a, status, body, blen, SANDHI_OK, 0);
 }
-
-fn _sandhi_rpc_wrap(hr, dialect): i64 {
-    return _sandhi_rpc_wrap_a(default_alloc(), hr, dialect);
-}
-

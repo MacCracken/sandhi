@@ -14,7 +14,7 @@
 #
 #   POST {base}/services/{name}  body: {"host":"...","port":N}
 #       2xx → registered
-#       non-2xx → caller should surface as SANDHI_ERR_DISCOVERY
+#       non-2xx → sandhi_discovery_register answers SANDHI_ERR_REMOTE
 #
 #   DELETE {base}/services/{name}
 #       2xx → deregistered
@@ -23,10 +23,26 @@
 # Base URL is whatever daimon is listening on — typically
 # "http://127.0.0.1:9000" for a local daimon. Chain-resolver users
 # can make daimon one backend among many; daimon outages fall through.
+#
+# A lookup is bounded: the connect and the whole exchange together get
+# _sandhi_daimon_timeout_ms, after which the lookup misses and a chain
+# falls through to its next resolver (1.14.1: a daimon that accepted
+# and never answered held the lookup, and so the whole chain, forever).
+# A registry answer takes milliseconds; the bound only ends a wedged one.
+#
+# Allocator (`_a` constructor): the resolver, its context and every
+# lookup's allocations — the request, the response and the returned
+# service — come from the allocator given to it. It must outlive the
+# resolver and must not be reset while the resolver is in use: a reset
+# frees the resolver the chain still calls through. A lookup's memory
+# stays in it until then (a per-lookup allocator is a roadmap item).
+
+# One lookup's bound, ms.
+var _sandhi_daimon_timeout_ms = 5000;
 
 # Context struct (24 bytes):
-#   +0   base_url  (cstr)
-#   +8   reserved  (held 0 — future: auth token, timeouts; roadmap
+#   +0   base_url  (cstr, the context's own copy since 1.14.1)
+#   +8   reserved  (held 0 — future: auth token; roadmap
 #                   wait-for-consumer-ask "Daimon resolver context:
 #                   auth token + timeouts")
 #   +16  alloc     (Allocator handed to the resolver-fn-pointer
@@ -40,11 +56,18 @@ enum SandhiDaimonCtxOff {
 
 var SANDHI_DAIMON_CTX_SIZE = 24;
 
-# Build a daimon resolver context backed by `a`. Returns 0 on OOM.
+# Build a daimon resolver context backed by `a`, holding its own copy
+# of `base_url` (1.14.1: it kept the caller's pointer). Returns 0 on
+# OOM or a 0 `base_url`.
 fn _sandhi_discovery_daimon_ctx_new_a(a, base_url): i64 {
+    if (base_url == 0) { return 0; }
+    var bl = strlen(base_url);
+    var bcopy = alloc_via(a, bl + 1);
+    if (bcopy == 0) { return 0; }
+    memcpy(bcopy, base_url, bl + 1);
     var c = alloc_via(a, SANDHI_DAIMON_CTX_SIZE);
     if (c == 0) { return 0; }
-    store64(c + SANDHI_DAIMON_CTX_OFF_BASE, base_url);
+    store64(c + SANDHI_DAIMON_CTX_OFF_BASE, bcopy);
     store64(c + SANDHI_DAIMON_CTX_OFF_RES, 0);
     store64(c + SANDHI_DAIMON_CTX_OFF_ALLOC, a);
     return c;
@@ -55,26 +78,20 @@ fn _sandhi_discovery_daimon_ctx_new(base_url): i64 {
 }
 
 # Build "{base}/services/{name}" with trailing-slash normalization,
-# allocating the trimmed copy from `a`. The str_builder used to
-# concatenate the final URL still goes through the global bump
-# (str_builder lacks `_a` variants in the pinned stdlib); only the
-# trim-copy and the final cstr land in `a`.
+# in one allocation from `a` (1.14.1: its scratch went to the global
+# heap whatever `a` was). Returns 0 on OOM or a 0 `base` / `name`.
 fn _sandhi_daimon_url_a(a, base, name): i64 {
-    var sb = str_builder_new();
+    if (base == 0 || name == 0) { return 0; }
     var blen = strlen(base);
-    if (blen > 0 && load8(base + blen - 1) == 47) {
-        # Trim trailing slash.
-        var trimmed = alloc_via(a, blen);
-        if (trimmed == 0) { return 0; }
-        memcpy(trimmed, base, blen - 1);
-        store8(trimmed + blen - 1, 0);
-        str_builder_add_cstr(sb, trimmed);
-    } else {
-        str_builder_add_cstr(sb, base);
-    }
-    str_builder_add_cstr(sb, "/services/");
-    str_builder_add_cstr(sb, name);
-    return str_data(str_builder_build(sb));
+    if (blen > 0 && load8(base + blen - 1) == 47) { blen = blen - 1; }
+    var nl = strlen(name);
+    var out = alloc_via(a, blen + 10 + nl + 1);
+    if (out == 0) { return 0; }
+    memcpy(out, base, blen);
+    memcpy(out + blen, "/services/", 10);
+    memcpy(out + blen + 10, name, nl);
+    store8(out + blen + 10 + nl, 0);
+    return out;
 }
 
 fn _sandhi_daimon_url(base, name): i64 {
@@ -83,7 +100,10 @@ fn _sandhi_daimon_url(base, name): i64 {
 
 # The resolver callback. Matches fn(ctx, name) → *service. The
 # allocator stored on ctx (slot +16, 0 = process default) drives
-# every alloc on the resolved-service path.
+# every alloc on the resolved-service path: the URL, the HTTP exchange
+# and the parse (1.14.1: the exchange and the parse ran on the global
+# heap, about 18 KB per lookup, whatever the allocator). The exchange
+# is bounded by _sandhi_daimon_timeout_ms; a timeout is a miss.
 fn _sandhi_daimon_lookup(ctx, name): i64 {
     if (ctx == 0 || name == 0) { return 0; }
     var base = load64(ctx + SANDHI_DAIMON_CTX_OFF_BASE);
@@ -92,7 +112,11 @@ fn _sandhi_daimon_lookup(ctx, name): i64 {
     if (a == 0) { a = default_alloc(); }
     var url = _sandhi_daimon_url_a(a, base, name);
     if (url == 0) { return 0; }
-    var resp = sandhi_http_get(url, 0);
+    var opts = sandhi_http_options_new_a(a);
+    if (opts == 0) { return 0; }
+    sandhi_http_options_connect_ms(opts, _sandhi_daimon_timeout_ms);
+    sandhi_http_options_total_ms(opts, _sandhi_daimon_timeout_ms);
+    var resp = sandhi_http_get_opts_a(a, url, 0, opts);
     # Any non-2xx or transport error → miss (fall-through for chain).
     if (sandhi_http_err_kind(resp) != SANDHI_OK) { return 0; }
     var status = sandhi_http_status(resp);
@@ -103,17 +127,17 @@ fn _sandhi_daimon_lookup(ctx, name): i64 {
 }
 
 # Parse daimon's {"host":"...","port":N} response into a service
-# allocated from `a`. Returns 0 on missing fields, malformed input,
-# or OOM.
+# allocated from `a` (its scratch too). Returns 0 on missing fields,
+# malformed input, or OOM.
 fn _sandhi_daimon_parse_service_a(a, body, name): i64 {
-    var host = sandhi_json_get_string(body, "host");
+    var host = sandhi_json_get_string_a(a, body, "host");
     if (host == 0) { return 0; }
-    var port = sandhi_json_get_int(body, "port");
+    var port = sandhi_json_get_int_a(a, body, "port");
     if (port <= 0) { return 0; }
     if (port > 65535) { return 0; }
     # Daimon might also include a pre-resolved "address" field.
     var ipv4 = 0;
-    var addr_str = sandhi_json_get_string(body, "address");
+    var addr_str = sandhi_json_get_string_a(a, body, "address");
     if (addr_str != 0) {
         var av4 = sandhi_net_parse_ipv4(addr_str);
         if (av4 != 0 - 1) { ipv4 = av4; }
@@ -134,8 +158,9 @@ fn _sandhi_daimon_parse_service(body, name): i64 {
     return _sandhi_daimon_parse_service_a(default_alloc(), body, name);
 }
 
-# Build a resolver for the given daimon base URL, owned by `a`.
-# Returns 0 on OOM.
+# Build a resolver for the given daimon base URL, owned by `a` (see
+# the module header: `a` also takes every lookup's allocations, so it
+# must outlive the resolver and not be reset under it). Returns 0 on OOM.
 fn sandhi_discovery_daimon_resolver_a(a, base_url): i64 {
     if (base_url == 0) { return 0; }
     var ctx = _sandhi_discovery_daimon_ctx_new_a(a, base_url);

@@ -103,6 +103,7 @@ as `YYYY-MM-DD-kebab-case.md` and move to `archive/` when fully closed.
 
 | Doc | Reporter | State |
 |-----|----------|-------|
+| [`2026-12-07-stdlib-asks-from-the-1-14-1-audit.md`](2026-12-07-stdlib-asks-from-the-1-14-1-audit.md) | sandhi 1.14.1 audit | **Open, routed to cyrius.** Six stdlib gaps the audit and its review could not close here: a DNS lookup with a deadline on Windows; `net_conf_scan` / `net_is_localhost` public plus an IPv6 text parser; a timed lock or trylock; an allocation-failure hook for `fl_alloc` and `vec`; an atomic `thread_local_alloc`; and an inactivity timeout for native TLS I/O beside its deadline. Each has a sandhi-side mitigation in 1.14.1. |
 | [`2026-11-17-static-data-fills-the-compilers-advisory.md`](2026-11-17-static-data-fills-the-compilers-advisory.md) | pramana 2.0.1 | **Open, routed to cyrius.** A consumer with a few KB of tables crosses cyrius's 128 KiB static-data advisory beside one sandhi call. Measured at 1.14.0: the `.bss` is the stdlib's (`lib/tls.cyr` 114,176 B, sigil 108,416 B of it; sakshi 11,408 B), kept under DCE; sandhi adds 3,120 B and owns no large static buffer. Needs a cyrius-side filing (DCE of unreferenced `.bss`, sigil scratch at first use, or a per-project threshold). |
 
 Every other upstream dependency filed to date is **resolved and archived** — most recently

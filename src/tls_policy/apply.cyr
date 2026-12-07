@@ -52,6 +52,13 @@ const _SANDHI_SSL_FILETYPE_PEM = 1;
 # retired (it was the last libssl coupling for policy enforcement; Batch A1,
 # see docs/architecture/004-native-tls-default.md). SPKI-pin availability is
 # separate — `sandhi_tls_policy_pin_available` below.
+#
+# 1.14.1 — on the deprecated libssl backend this covers mTLS only: a
+# trust-store policy is refused there (the open fails with
+# SANDHI_CONN_OPEN_TLS / SANDHI_ERR_TLS), because libssl installs the system
+# roots before sandhi's hook runs and the policy's CA could only be ADDED to
+# them, so any publicly trusted certificate for the host was still accepted
+# (S6-03). libssl retires at 2.0; `sandhi_tls_backend()` says which is active.
 fn sandhi_tls_policy_enforcement_available(): i64 {
     return tls_available();
 }
@@ -121,29 +128,31 @@ fn _sandhi_apply_hook(hook_ctx, ssl_ctx): i64 {
     return 0;
 }
 
-# Post-handshake SPKI check, allocating all scratch (DER buffer,
-# pointer cell, digest, hex string) from `a`. Returns 1 on match,
-# 0 on any failure (cert missing, pubkey extraction failure, hash
-# mismatch, OOM). Frees the X509 + EVP_PKEY it pulls. None of the
-# allocs escape; an arena reset after this call reclaims everything.
+# Post-handshake SPKI check: the DER and its digest on the stack, the hex
+# strings from `a`. Returns 1 on match, 0 on any failure (cert missing,
+# pubkey extraction failure, hash mismatch, OOM). Frees the X509 + EVP_PKEY
+# it pulls. None of the allocs escape; an arena reset after this call
+# reclaims everything.
+#
+# 1.14.1 — the DER buffer is 4096 bytes. It was 1024, and an RSA-8192
+# SubjectPublicKeyInfo is ~1,062: the read failed, so a pin on such a host
+# failed every open with a bare TLS error (S6-17). 4096 holds RSA keys to
+# ~30,000 bits. It and the digest are on the stack now, not in `a`.
 fn _sandhi_check_spki_a(a, tls_ctx, expected_hex): bool {
     if (tls_ctx == 0 || expected_hex == 0) { return false; }
     # .82: typed, backend-agnostic SPKI read via the stdlib wrapper verb
     # `tls_get_peer_spki_der` — no raw libssl SSL* (load64(ctx+8)) and no
     # tls_dlsym binding (SSL_get1_peer_certificate / X509_get_pubkey /
     # i2d_PUBKEY now live in lib/tls.cyr). Works on the native TLS backend too.
-    # 1024 holds any SubjectPublicKeyInfo (P-256 91 / P-384 120 / RSA-4096 ~550).
-    var der = alloc_via(a, 1024);
-    if (der == 0) { return false; }
-    var written = tls_get_peer_spki_der(tls_ctx, der, 1024);
+    var der[4096];
+    var written = tls_get_peer_spki_der(tls_ctx, &der, 4096);
     if (written <= 0) { return false; }
 
     # SHA-256 the SPKI DER, hex-encode, constant-time compare. The hex
-    # encoding + compare-time normalize buffers all flow through `a`.
-    var digest = alloc_via(a, 32);
-    if (digest == 0) { return false; }
-    sha256(der, written, digest);
-    var actual_hex = sandhi_fp_encode_bytes_a(a, digest, 32);
+    # encoding + compare-time normalize buffers flow through `a`.
+    var digest[32];
+    sha256(&der, written, &digest);
+    var actual_hex = sandhi_fp_encode_bytes_a(a, &digest, 32);
     if (actual_hex == 0) { return false; }
     if (sandhi_fp_eq_a(a, actual_hex, expected_hex) == 1) { return true; }
     return false;
@@ -220,6 +229,19 @@ fn _sandhi_policy_pre_open_a(a, policy, ctx): i64 {
         return 0 - 1;
     }
     if ((flags & SANDHI_TLS_POLICY_CUSTOM_TRUST) != 0 && trust_store == 0) {
+        _sandhi_reqctx_set_err(ctx, SANDHI_CONN_OPEN_TLS);
+        return 0 - 1;
+    }
+
+    # 1.14.1 — a trust store cannot restrict trust on the deprecated libssl
+    # backend, so a policy with one fails closed there. libssl's connect
+    # loads the system roots before `_sandhi_apply_hook` runs, and
+    # `tls_ctx_load_verify_locations` adds the policy's CA to them: a client
+    # meant to trust only a private CA accepted any publicly trusted
+    # certificate for the host, while `enforcement_available()` said 1
+    # (S6-03; the 1.9.12 trust-store downgrade again, on libssl). Checked
+    # before anything else touches the backend.
+    if (trust_store != 0 && tls_get_backend() == TLS_BACKEND_LIBSSL) {
         _sandhi_reqctx_set_err(ctx, SANDHI_CONN_OPEN_TLS);
         return 0 - 1;
     }

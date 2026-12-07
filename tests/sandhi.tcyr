@@ -751,9 +751,9 @@ fn test_redirect_relative_location() {
 }
 
 fn test_redirect_bad_location() {
-    # Non-slash relative is rejected (protocol-relative "//host" would need
-    # real support; skip for v0.3.0).
-    assert_eq(_sandhi_resolve_location("http://example.com/old", "new-no-slash"), 0, "redirect: bad relative");
+    # A reference with another scheme is not followed. (1.14.1 — a relative
+    # one such as "new-no-slash" resolves per RFC 3986 §5.2; tests/client.tcyr.)
+    assert_eq(_sandhi_resolve_location("http://example.com/old", "ftp://example.com/x"), 0, "redirect: bad relative");
     assert_eq(_sandhi_resolve_location("http://example.com/old", 0), 0, "redirect: null Location");
     return 0;
 }
@@ -3278,7 +3278,7 @@ fn test_server_oneshot_verbs_live_peer() {
     store8(buf + have, 0);
     sock_close(cli);
     assert_streq(buf,
-      "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhiHTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+      "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhiHTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
       "oneshot live peer: exact wire bytes");
     return 0;
 }
@@ -6287,7 +6287,7 @@ fn test_server_chunked_request_step_piecewise() {
     assert_eq(sandhi_server_request_has_dup_smuggling_header(one, n1), 0, "chunked step: one framing header");
     var bad[32];
     store64(&bad, 0 - 1);
-    var b = "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloXX0\r\n\r\n";
+    var b = "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloXX0\r\n\r\n";
     var bb = alloc(256);
     memcpy(bb, b, strlen(b));
     assert_eq(_hsv_request_step(bb, strlen(b), &bad), SANDHI_SERVER_ERR_MALFORMED,

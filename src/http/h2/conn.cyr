@@ -10,7 +10,7 @@
 #   sandhi_h2_request  — HEADERS/DATA send (src/http/h2/request.cyr, Bite 5b)
 #   sandhi_h2_response — per-stream receive + decode (src/http/h2/response.cyr, Bite 5c)
 #
-# h2 connection struct (144 bytes):
+# h2 connection struct (184 bytes; 144 through 1.14.0):
 #   +0    conn                  (sandhi_conn ptr — owned by us once attached)
 #   +8    hpack_enc_table       (sandhi_hpack_table — outbound dynamic)
 #   +16   hpack_dec_table       (sandhi_hpack_table — inbound dynamic)
@@ -29,6 +29,12 @@
 #   +120  pending               (16-byte frame result read ahead for the next recv, or 0)
 #   +128  exch_read_ms          (int — this exchange's read timeout, set under the lock)
 #   +136  exch_deadline         (int — this exchange's deadline in clock_now_ms(), 0 = none)
+#   +144  exch_write_ms         (int — this exchange's write timeout, set under the lock; 1.14.1)
+#   +152  enc_update            (int — the HPACK table size the next header block must
+#                                announce, + 1; 0 = none owed; 1.14.1)
+#   +160  route_key             (cstr — the pool's key for this conn, or 0; 1.14.1)
+#   +168  magic                 (int — which sandhi constructor built it; 1.14.1)
+#   +176  in_exchange           (int — 1 while an exchange holds the lock; 1.14.1)
 #
 # Bite 5a of 0.8.0.
 #
@@ -58,9 +64,23 @@ enum SandhiH2ConnOff {
     SANDHI_H2_CONN_OFF_PENDING       = 120;
     SANDHI_H2_CONN_OFF_EXCH_READ_MS  = 128;
     SANDHI_H2_CONN_OFF_EXCH_DEADLINE = 136;
+    SANDHI_H2_CONN_OFF_EXCH_WRITE_MS = 144;
+    SANDHI_H2_CONN_OFF_ENC_UPDATE    = 152;
+    SANDHI_H2_CONN_OFF_ROUTE_KEY     = 160;
+    SANDHI_H2_CONN_OFF_MAGIC         = 168;
+    SANDHI_H2_CONN_OFF_IN_EXCH       = 176;
 }
 
-var SANDHI_H2_CONN_STRUCT_SIZE = 144;
+var SANDHI_H2_CONN_STRUCT_SIZE = 184;
+
+# The magic of a conn built by sandhi_h2_conn_new_a.
+const _SANDHI_H2_CONN_MAGIC       = 0x5348324330303031;
+# The magic of a conn the h2 promotion built on the global heap.
+const _SANDHI_H2_CONN_MAGIC_OWNED = 0x5348324330303032;
+# The largest frame payload sandhi sends, whatever the peer's MAX_FRAME_SIZE.
+const _SANDHI_H2_SEND_FRAME_MAX = 16384;
+# The largest client stream id (RFC 9113 §5.1.1).
+const _SANDHI_H2_SID_MAX = 0x7fffffff;
 
 # Spec defaults — RFC 7540 §6.5.2.
 const _SANDHI_H2_DEFAULT_PEER_FRAME   = 16384;
@@ -125,12 +145,50 @@ fn sandhi_h2_conn_new_a(a, sandhi_conn_ptr): i64 {
     store64(c + SANDHI_H2_CONN_OFF_PENDING, 0);
     store64(c + SANDHI_H2_CONN_OFF_EXCH_READ_MS, 0);
     store64(c + SANDHI_H2_CONN_OFF_EXCH_DEADLINE, 0);
+    store64(c + SANDHI_H2_CONN_OFF_EXCH_WRITE_MS, 0);
+    store64(c + SANDHI_H2_CONN_OFF_ENC_UPDATE, 0);
+    store64(c + SANDHI_H2_CONN_OFF_ROUTE_KEY, 0);
+    store64(c + SANDHI_H2_CONN_OFF_MAGIC, _SANDHI_H2_CONN_MAGIC);
+    store64(c + SANDHI_H2_CONN_OFF_IN_EXCH, 0);
     if (sandhi_conn_ptr != 0) { sock_set_nodelay(sandhi_conn_fd(sandhi_conn_ptr), 1); }
     return c;
 }
 
 fn sandhi_h2_conn_new(sandhi_conn_ptr): i64 {
     return sandhi_h2_conn_new_a(default_alloc(), sandhi_conn_ptr);
+}
+
+# A conn for the h2 promotion: built on the global heap, unattached, and
+# marked as the promotion's own, so a later promotion of its route may revive
+# it once it is retired (`_sandhi_h2_pool_install`). 0 on OOM. 1.14.1
+fn _h2_conn_new_owned(): i64 {
+    var c = sandhi_h2_conn_new_a(default_alloc(), 0);
+    if (c == 0) { return 0; }
+    store64(c + SANDHI_H2_CONN_OFF_DEAD, 1);
+    store64(c + SANDHI_H2_CONN_OFF_MAGIC, _SANDHI_H2_CONN_MAGIC_OWNED);
+    return c;
+}
+
+# 1 when the promotion built `c` (see `_h2_conn_new_owned`).
+fn _h2_conn_owned(c): bool {
+    if (load64(c + SANDHI_H2_CONN_OFF_MAGIC) == _SANDHI_H2_CONN_MAGIC_OWNED) { return true; }
+    return false;
+}
+
+# The pool key `c` is stored under, when a sandhi constructor built it and
+# the pool stored it; else 0.
+fn _h2_conn_route_key(c): i64 {
+    var m = load64(c + SANDHI_H2_CONN_OFF_MAGIC);
+    if (m != _SANDHI_H2_CONN_MAGIC && m != _SANDHI_H2_CONN_MAGIC_OWNED) { return 0; }
+    return load64(c + SANDHI_H2_CONN_OFF_ROUTE_KEY);
+}
+
+# Record the pool key `c` is stored under (a sandhi-built conn only).
+fn _h2_conn_set_route_key(c, key): i64 {
+    var m = load64(c + SANDHI_H2_CONN_OFF_MAGIC);
+    if (m != _SANDHI_H2_CONN_MAGIC && m != _SANDHI_H2_CONN_MAGIC_OWNED) { return 0; }
+    store64(c + SANDHI_H2_CONN_OFF_ROUTE_KEY, key);
+    return 0;
 }
 
 fn sandhi_h2_conn_underlying(c): i64 { return load64(c + SANDHI_H2_CONN_OFF_CONN); }
@@ -156,8 +214,10 @@ fn _sandhi_h2_conn_unlock(c): i64 {
 }
 
 # 1 when the conn is done: an exchange retired it, or the peer sent GOAWAY.
-# The pool's take drops such a conn. The flags only ever go 0 → 1, so the
-# take may read them under the pool's lock alone.
+# The pool's take passes such a conn over. The flags go 0 → 1 under the
+# conn's lock, and back to 0 only when the promotion revives the conn under
+# both the pool's lock and the conn's (1.14.1), so the take may read them
+# under the pool's lock alone.
 fn _sandhi_h2_conn_retired(c): bool {
     if (load64(c + SANDHI_H2_CONN_OFF_DEAD) != 0) { return true; }
     if (load64(c + SANDHI_H2_CONN_OFF_GOAWAY) != 0) { return true; }
@@ -176,10 +236,16 @@ fn _sandhi_h2_conn_usable(c): bool {
 # detach its sandhi_conn, which is returned for the caller to close after the
 # unlock. A thread that took the conn earlier then fails its exchange without
 # writing, as after `sandhi_http_pool_close_h2_conns` (1.13.3).
+#
+# 1.14.1 — and empty both HPACK tables, freeing their entries (S5-11): no
+# exchange decodes on a retired conn again, and through 1.14.0 a retired
+# conn kept up to 4 KB of decode-table entries for the life of the process.
 fn _sandhi_h2_conn_detach_locked(c): i64 {
     var u = load64(c + SANDHI_H2_CONN_OFF_CONN);
     store64(c + SANDHI_H2_CONN_OFF_DEAD, 1);
     store64(c + SANDHI_H2_CONN_OFF_CONN, 0);
+    _hpack_table_clear(sandhi_h2_conn_enc_table(c));
+    _hpack_table_clear(sandhi_h2_conn_dec_table(c));
     return u;
 }
 
@@ -190,6 +256,18 @@ fn _sandhi_h2_conn_retire(c): i64 {
     _sandhi_h2_conn_unlock(c);
     if (u != 0) { sandhi_conn_close(u); }
     return 0;
+}
+
+# Retire a conn the pool is done with (it is retired, or going away) without
+# waiting on an exchange that is finishing a stream on it after a GOAWAY:
+# that exchange retires the conn itself when it ends. 1.14.1 — through
+# 1.14.0 the pool's take waited for it, so one long answer after a graceful
+# GOAWAY held every other request for the route (S3-17).
+fn _h2_conn_retire_unless_busy(c): i64 {
+    if (load64(c + SANDHI_H2_CONN_OFF_GOAWAY) != 0 && load64(c + SANDHI_H2_CONN_OFF_IN_EXCH) != 0) {
+        return 0;
+    }
+    return _sandhi_h2_conn_retire(c);
 }
 
 # Allocate the next odd stream-id for client-originated streams.
@@ -207,38 +285,119 @@ fn sandhi_h2_conn_next_stream_id(c): i64 {
 # ================================================================
 #
 # Send: build the 9-byte header and the payload into one buffer and
-# fire it as one `send_all` (one TLS record; 1.13.6 — through 1.13.5 the
+# fire it as one write (one TLS record; 1.13.6 — through 1.13.5 the
 # header and payload were two writes, and Nagle held the second until the
 # delayed ACK of the first).
 #
 # Recv: read 9 bytes into a header buf, decode to learn payload
 # length, read the payload, return both.
+#
+# 1.14.1 — every read and write is bounded by this exchange's timeouts and
+# deadline (the EXCH_* slots, set under the conn's lock), each recv and each
+# send re-armed with what is left (S5-06): through 1.14.0 a write was bounded
+# by write_ms alone (0: not at all), and a frame dripped a byte at a time
+# reset the read timeout with every byte. A timeout is
+# `_SANDHI_H2_ERR_TIMEOUT` over TLS too (a failed read that took the whole
+# timeout armed for it counts as one, as on the HTTP/1.1 path), and a dead
+# connection (EOF, a reset, a failed write) is `_SANDHI_H2_ERR_IO` (S5-07):
+# through 1.14.0 both were `_SANDHI_H2_ERR_TRUNCATED`, which the exchange
+# reports as a protocol error.
+
+# The payload capacity a frame reader's scratch starts with.
+const _SANDHI_H2_RX_FIRST = 1024;
+
+# What an error sentinel means for the exchange: a SANDHI_ERR_* kind.
+fn _h2_err_kind(code): i64 {
+    if (code == _SANDHI_H2_ERR_TIMEOUT) { return SANDHI_ERR_TIMEOUT; }
+    if (code == _SANDHI_H2_ERR_IO) { return SANDHI_ERR_CONNECT; }
+    return SANDHI_ERR_PROTOCOL;
+}
+
+# Write `len` bytes to the conn under this exchange's write timeout and
+# deadline. 0, `_SANDHI_H2_ERR_TIMEOUT`, `_SANDHI_H2_ERR_IO`, or
+# `_SANDHI_H2_ERR_TRUNCATED` when the conn is detached.
+fn _h2_conn_write(c, buf, len): i64 {
+    var conn = sandhi_h2_conn_underlying(c);
+    if (conn == 0) { return _SANDHI_H2_ERR_TRUNCATED; }
+    var sent[8];
+    store64(&sent, 0);
+    var r = _sandhi_conn_send_all_dl(conn, buf, len, load64(c + SANDHI_H2_CONN_OFF_EXCH_WRITE_MS),
+      load64(c + SANDHI_H2_CONN_OFF_EXCH_DEADLINE), &sent);
+    if (r == 0) { return 0; }
+    if (r == 0 - _SANDHI_EAGAIN) { return _SANDHI_H2_ERR_TIMEOUT; }
+    return _SANDHI_H2_ERR_IO;
+}
+
+# Build a frame in `fbuf` (9 + payload_len bytes, the caller's; `payload` may
+# already sit at fbuf + 9) and write it. 0 or a negative sentinel.
+fn _h2_send_frame_buf(c, fbuf, type, flags, stream_id, payload, payload_len): i64 {
+    if (payload_len < 0) { return _SANDHI_H2_ERR_BAD_LENGTH; }
+    if (payload_len > sandhi_h2_conn_peer_max_frame(c)) { return _SANDHI_H2_ERR_BAD_LENGTH; }
+    var plen = payload_len;
+    if (payload == 0) { plen = 0; }
+    var n = sandhi_h2_hdr_encode(fbuf, 0, plen, type, flags, stream_id);
+    if (n < 0) { return n; }
+    if (plen > 0 && payload != fbuf + SANDHI_H2_FRAME_HEADER_SIZE) {
+        memcpy(fbuf + SANDHI_H2_FRAME_HEADER_SIZE, payload, plen);
+    }
+    return _h2_conn_write(c, fbuf, SANDHI_H2_FRAME_HEADER_SIZE + plen);
+}
+
+# Send a control frame of at most 16 payload octets from a buffer on the
+# stack (an ACK, WINDOW_UPDATE, RST_STREAM or SETTINGS frame).
+fn _h2_send_ctl(c, type, flags, stream_id, payload, payload_len): i64 {
+    if (payload_len > 16) { return _SANDHI_H2_ERR_BAD_LENGTH; }
+    var fb[32];
+    return _h2_send_frame_buf(c, &fb, type, flags, stream_id, payload, payload_len);
+}
 
 # Send a single h2 frame, building it in one buffer from `a`. Per-frame
 # allocation; an arena reset between requests reclaims every frame
-# accumulated within the request.
+# accumulated within the request. sandhi's own exchange sends from a
+# buffer it allocates once (1.14.1).
 fn sandhi_h2_conn_send_frame_a(a, c, type, flags, stream_id, payload, payload_len): i64 {
     if (payload_len < 0) { return _SANDHI_H2_ERR_BAD_LENGTH; }
     if (payload_len > sandhi_h2_conn_peer_max_frame(c)) {
         return _SANDHI_H2_ERR_BAD_LENGTH;
     }
-    var conn = sandhi_h2_conn_underlying(c);
-    if (conn == 0) { return _SANDHI_H2_ERR_TRUNCATED; }
+    if (sandhi_h2_conn_underlying(c) == 0) { return _SANDHI_H2_ERR_TRUNCATED; }
     var plen = payload_len;
     if (payload == 0) { plen = 0; }
     var fbuf = alloc_via(a, SANDHI_H2_FRAME_HEADER_SIZE + plen);
     if (fbuf == 0) { return _SANDHI_H2_ERR_TRUNCATED; }
-    var n = sandhi_h2_hdr_encode(fbuf, 0, payload_len, type, flags, stream_id);
-    if (n < 0) { return n; }
-    if (plen > 0) { memcpy(fbuf + SANDHI_H2_FRAME_HEADER_SIZE, payload, plen); }
-    if (sandhi_conn_send_all(conn, fbuf, SANDHI_H2_FRAME_HEADER_SIZE + plen) < 0) {
-        return _SANDHI_H2_ERR_TRUNCATED;
-    }
-    return 0;
+    return _h2_send_frame_buf(c, fbuf, type, flags, stream_id, payload, payload_len);
 }
 
 fn sandhi_h2_conn_send_frame(c, type, flags, stream_id, payload, payload_len): i64 {
     return sandhi_h2_conn_send_frame_a(default_alloc(), c, type, flags, stream_id, payload, payload_len);
+}
+
+# Read exactly `n` bytes into `buf` (room for n + 1: it is NUL-terminated),
+# each recv bounded by this exchange's read timeout and deadline. `n`, or
+# `_SANDHI_H2_ERR_TIMEOUT` / `_SANDHI_H2_ERR_IO`.
+fn _h2_conn_read_exact(c, conn, buf, n): i64 {
+    var rms = load64(c + SANDHI_H2_CONN_OFF_EXCH_READ_MS);
+    var dl = load64(c + SANDHI_H2_CONN_OFF_EXCH_DEADLINE);
+    var have = 0;
+    while (have < n) {
+        var r = _sandhi_conn_recv_dl(conn, buf + have, n - have, rms, dl);
+        if (r == 0 - _SANDHI_EAGAIN) { return _SANDHI_H2_ERR_TIMEOUT; }
+        if (r <= 0) { return _SANDHI_H2_ERR_IO; }
+        have = have + r;
+    }
+    store8(buf + n, 0);
+    return n;
+}
+
+# The frame read ahead by the request sender, if any, into `result_out`: its
+# length, or 0 when there is none.
+fn _h2_take_pending(c, result_out): i64 {
+    var pend = load64(c + SANDHI_H2_CONN_OFF_PENDING);
+    if (pend == 0) { return 0; }
+    store64(c + SANDHI_H2_CONN_OFF_PENDING, 0);
+    store64(result_out + 0, load64(pend));
+    store64(result_out + 8, load64(pend + 8));
+    return SANDHI_H2_FRAME_HEADER_SIZE + sandhi_h2_hdr_length(load64(pend));
 }
 
 # Read one frame header + payload. Caller passes a result struct
@@ -251,7 +410,8 @@ fn sandhi_h2_conn_send_frame(c, type, flags, stream_id, payload, payload_len): i
 #   +8  payload  (alloc'd buf or 0; payload_len lives on the hdr)
 # Receive one h2 frame into `a`. The hdr struct (via hdr_decode_a),
 # the 9-byte hbuf, and the variable-length payload buf all flow
-# through `a`; the result_out cells are caller-allocated.
+# through `a`; the result_out cells are caller-allocated. sandhi's own
+# exchange reads into one scratch buffer instead (`_h2_recv_frame_sc`).
 #
 # 1.13.6:
 #   - A frame read ahead (`SANDHI_H2_CONN_OFF_PENDING`, set by the request
@@ -266,21 +426,14 @@ fn sandhi_h2_conn_send_frame(c, type, flags, stream_id, payload, payload_len): i
 #   - A read timeout answers `_SANDHI_H2_ERR_TIMEOUT`, and this exchange's
 #     read timeout and deadline (set under the conn's lock) bound each read.
 fn sandhi_h2_conn_recv_frame_a(a, c, result_out): i64 {
-    var pend = load64(c + SANDHI_H2_CONN_OFF_PENDING);
-    if (pend != 0) {
-        store64(c + SANDHI_H2_CONN_OFF_PENDING, 0);
-        store64(result_out + 0, load64(pend));
-        store64(result_out + 8, load64(pend + 8));
-        return SANDHI_H2_FRAME_HEADER_SIZE + sandhi_h2_hdr_length(load64(pend));
-    }
+    var pl = _h2_take_pending(c, result_out);
+    if (pl > 0) { return pl; }
     var conn = sandhi_h2_conn_underlying(c);
     if (conn == 0) { return _SANDHI_H2_ERR_TRUNCATED; }
-    if (_h2_conn_arm_read(c, conn) != 0) { return _SANDHI_H2_ERR_TIMEOUT; }
     var hbuf = alloc_via(a, SANDHI_H2_FRAME_HEADER_SIZE + 1);
     if (hbuf == 0) { return _SANDHI_H2_ERR_TRUNCATED; }
-    var nread = sandhi_conn_recv_all(conn, hbuf, SANDHI_H2_FRAME_HEADER_SIZE);
-    if (nread == 0 - _SANDHI_EAGAIN) { return _SANDHI_H2_ERR_TIMEOUT; }
-    if (nread != SANDHI_H2_FRAME_HEADER_SIZE) { return _SANDHI_H2_ERR_TRUNCATED; }
+    var nread = _h2_conn_read_exact(c, conn, hbuf, SANDHI_H2_FRAME_HEADER_SIZE);
+    if (nread < 0) { return nread; }
     var hdr = sandhi_h2_hdr_decode_a(a, hbuf, SANDHI_H2_FRAME_HEADER_SIZE, 0);
     if (hdr == 0) { return _SANDHI_H2_ERR_MALFORMED; }
     var plen = sandhi_h2_hdr_length(hdr);
@@ -289,28 +442,53 @@ fn sandhi_h2_conn_recv_frame_a(a, c, result_out): i64 {
     if (plen > 0) {
         payload = alloc_via(a, plen + 1);
         if (payload == 0) { return _SANDHI_H2_ERR_TRUNCATED; }
-        if (_h2_conn_arm_read(c, conn) != 0) { return _SANDHI_H2_ERR_TIMEOUT; }
-        var pread = sandhi_conn_recv_all(conn, payload, plen);
-        if (pread == 0 - _SANDHI_EAGAIN) { return _SANDHI_H2_ERR_TIMEOUT; }
-        if (pread != plen) { return _SANDHI_H2_ERR_TRUNCATED; }
+        var pread = _h2_conn_read_exact(c, conn, payload, plen);
+        if (pread < 0) { return pread; }
     }
     store64(result_out + 0, hdr);
     store64(result_out + 8, payload);
     return SANDHI_H2_FRAME_HEADER_SIZE + plen;
 }
 
-# Bound the next read by this exchange's deadline: its read timeout, or the
-# time left if that is sooner. 0, or -1 once the deadline has passed. No-op
-# without a deadline (the socket keeps the timeouts the exchange set once).
-fn _h2_conn_arm_read(c, conn): i64 {
-    var dl = load64(c + SANDHI_H2_CONN_OFF_EXCH_DEADLINE);
-    if (dl == 0) { return 0; }
-    var left = dl - clock_now_ms();
-    if (left <= 0) { return 0 - 1; }
-    var rms = load64(c + SANDHI_H2_CONN_OFF_EXCH_READ_MS);
-    if (rms <= 0 || rms > left) { rms = left; }
-    _h2_sock_timeout_ms(sandhi_conn_fd(conn), rms, _SANDHI_SO_RCVTIMEO);
+# A frame reader's scratch, from `a`, into the cell `sc` ({block @0, payload
+# capacity @8}): the block holds a hdr struct at +0, the 9-byte header at
+# +32 and the payload from +48, and grows to the largest frame read into it
+# (`_h2_recv_frame_sc`). 0, or -1 on OOM. 1.14.1
+fn _h2_rx_scratch_a(a, sc): i64 {
+    var b = alloc_via(a, 48 + _SANDHI_H2_RX_FIRST + 1);
+    if (b == 0) { return 0 - 1; }
+    store64(sc, b);
+    store64(sc + 8, _SANDHI_H2_RX_FIRST);
     return 0;
+}
+
+# The same into the scratch `sc` (see `_h2_rx_scratch_a`), reused frame
+# after frame: the frame answered is valid until the next read into it.
+# 1.14.1 (S5-05) — through 1.14.0 each frame's header, struct and payload
+# were allocated from the request's allocator, so a peer could grow one
+# exchange's memory without bound with frames that carry nothing; the
+# scratch grows only to the largest frame, 16,384 octets at most.
+fn _h2_recv_frame_sc(a, c, sc, result_out): i64 {
+    var pl = _h2_take_pending(c, result_out);
+    if (pl > 0) { return pl; }
+    var conn = sandhi_h2_conn_underlying(c);
+    if (conn == 0) { return _SANDHI_H2_ERR_TRUNCATED; }
+    var blk = load64(sc);
+    var nread = _h2_conn_read_exact(c, conn, blk + 32, SANDHI_H2_FRAME_HEADER_SIZE);
+    if (nread < 0) { return nread; }
+    var plen = sandhi_h2_hdr_length(_h2_hdr_decode_into(blk, blk + 32));
+    if (plen > _SANDHI_H2_DEFAULT_PEER_FRAME) { return _SANDHI_H2_ERR_BAD_LENGTH; }
+    if (_h2_buf_reserve_a(a, sc, plen, _SANDHI_H2_DEFAULT_PEER_FRAME, 49) < 0) { return _SANDHI_H2_ERR_TRUNCATED; }
+    blk = load64(sc);
+    var payload = 0;
+    if (plen > 0) {
+        payload = blk + 48;
+        var pread = _h2_conn_read_exact(c, conn, payload, plen);
+        if (pread < 0) { return pread; }
+    }
+    store64(result_out + 0, blk);
+    store64(result_out + 8, payload);
+    return SANDHI_H2_FRAME_HEADER_SIZE + plen;
 }
 
 # Set a socket timeout in ms; 0 clears it (blocks without limit).
@@ -347,14 +525,11 @@ fn sandhi_h2_conn_recv_frame(c, result_out): i64 {
 # the HPACK decoder out of step. A PUSH_PROMISE now fails the exchange.
 
 fn sandhi_h2_conn_send_preface_and_settings_a(a, c): i64 {
-    var conn = sandhi_h2_conn_underlying(c);
-    if (sandhi_conn_send_all(conn, _SANDHI_H2_PREFACE, 24) < 0) {
-        return _SANDHI_H2_ERR_TRUNCATED;
-    }
-    var pl = alloc_via(a, 6);
-    if (pl == 0) { return _SANDHI_H2_ERR_TRUNCATED; }
-    sandhi_h2_settings_pair_encode(pl, 0, SANDHI_H2_SETTINGS_ENABLE_PUSH, 0);
-    return sandhi_h2_conn_send_frame_a(a, c, SANDHI_H2_FRAME_SETTINGS, 0, 0, pl, 6);
+    var w = _h2_conn_write(c, _SANDHI_H2_PREFACE, 24);
+    if (w < 0) { return w; }
+    var pl[8];
+    sandhi_h2_settings_pair_encode(&pl, 0, SANDHI_H2_SETTINGS_ENABLE_PUSH, 0);
+    return _h2_send_ctl(c, SANDHI_H2_FRAME_SETTINGS, 0, 0, &pl, 6);
 }
 
 fn sandhi_h2_conn_send_preface_and_settings(c): i64 {
@@ -376,6 +551,14 @@ fn sandhi_h2_conn_send_preface_and_settings(c): i64 {
 #   - MAX_HEADER_LIST_SIZE is kept; the request sender refuses a header list
 #     larger than it.
 # ENABLE_PUSH is moot: sandhi is a client and never asks for push.
+#
+# 1.14.1 — a HEADER_TABLE_SIZE below the encoder table's maximum lowers it
+# and owes the peer a Dynamic Table Size Update at the start of the next
+# header block (RFC 7541 §4.2; `SANDHI_H2_CONN_OFF_ENC_UPDATE`); one at or
+# above it changes nothing (sandhi never indexes, so a larger table is never
+# used). Through 1.14.0 the encoder table followed the setting silently, and a
+# decoder that waits for the update (nghttp2: Apache mod_http2, nghttpx)
+# refused every later request with COMPRESSION_ERROR (S5-16).
 fn _h2_conn_apply_setting(c, id, value): i64 {
     if (id == SANDHI_H2_SETTINGS_MAX_FRAME_SIZE) {
         if (value < _SANDHI_H2_DEFAULT_PEER_FRAME || value > SANDHI_H2_MAX_FRAME_SIZE) {
@@ -388,24 +571,30 @@ fn _h2_conn_apply_setting(c, id, value): i64 {
         if (value > _SANDHI_H2_MAX_WINDOW) { return _SANDHI_H2_ERR_FLOW; }
         store64(c + SANDHI_H2_CONN_OFF_PEER_WINDOW, value);
     } elif (id == SANDHI_H2_SETTINGS_HEADER_TABLE_SIZE) {
-        sandhi_hpack_table_set_max_size(sandhi_h2_conn_enc_table(c), value);
+        var t = sandhi_h2_conn_enc_table(c);
+        var cur = sandhi_hpack_table_max_size(t);
+        var owed = load64(c + SANDHI_H2_CONN_OFF_ENC_UPDATE);
+        if (owed != 0 && owed - 1 < cur) { cur = owed - 1; }
+        if (value < cur) {
+            sandhi_hpack_table_set_max_size(t, value);
+            store64(c + SANDHI_H2_CONN_OFF_ENC_UPDATE, value + 1);
+        }
     } elif (id == SANDHI_H2_SETTINGS_MAX_HEADER_LIST_SIZE) {
         store64(c + SANDHI_H2_CONN_OFF_PEER_HDR_LIST, value);
     }
     return 0;
 }
 
-# Parse a SETTINGS frame payload into pairs and apply each.
+# Parse a SETTINGS frame payload into pairs and apply each. `a` is unused
+# since 1.14.1 (the pairs are decoded into cells on the stack).
 fn sandhi_h2_conn_apply_settings_payload_a(a, c, payload, payload_len): i64 {
     if (payload_len % 6 != 0) { return _SANDHI_H2_ERR_MALFORMED; }
     var off = 0;
-    var id_cell = alloc_via(a, 8);
-    var v_cell = alloc_via(a, 8);
-    if (id_cell == 0 || v_cell == 0) { return _SANDHI_H2_ERR_MALFORMED; }
+    var cells[16];
     while (off < payload_len) {
-        var n = sandhi_h2_settings_pair_decode(payload, payload_len, off, id_cell, v_cell);
+        var n = sandhi_h2_settings_pair_decode(payload, payload_len, off, &cells, &cells + 8);
         if (n < 0) { return n; }
-        var sr = _h2_conn_apply_setting(c, load64(id_cell), load64(v_cell));
+        var sr = _h2_conn_apply_setting(c, load64(&cells), load64(&cells + 8));
         if (sr < 0) { return sr; }
         off = n;
     }
@@ -418,33 +607,31 @@ fn sandhi_h2_conn_apply_settings_payload(c, payload, payload_len): i64 {
 }
 
 fn sandhi_h2_conn_send_settings_ack_a(a, c): i64 {
-    return sandhi_h2_conn_send_frame_a(a, c,
-      SANDHI_H2_FRAME_SETTINGS, SANDHI_H2_FLAG_ACK, 0, 0, 0);
+    return _h2_send_ctl(c, SANDHI_H2_FRAME_SETTINGS, SANDHI_H2_FLAG_ACK, 0, 0, 0);
 }
 
 fn sandhi_h2_conn_send_settings_ack(c): i64 {
     return sandhi_h2_conn_send_settings_ack_a(default_alloc(), c);
 }
 
-# Receive the peer's first frame, allocating the result struct +
-# downstream recv_frame scratch from `a`. Recurses on the legal-but-
-# odd "peer-acks-before-sending" case; that recursion shares `a` so
-# all the per-handshake scratch lives in one allocator.
+# Receive the peer's first frame, which must be its SETTINGS (RFC 9113
+# §3.4), apply them and ACK them. The frame is read into a scratch buffer
+# from `a`.
+#
+# 1.14.1 — a first frame that is anything else, a SETTINGS ACK included, is
+# refused (`_SANDHI_H2_ERR_MALFORMED`). Through 1.14.0 an ACK first was taken
+# for "legal but odd" and the function recursed, reading ACK after ACK: a
+# peer's million ACKs allocated 64 MB, and a recursion that deep holds only
+# because the compiler turns the tail call into a loop (S5-05).
 fn sandhi_h2_conn_recv_peer_settings_a(a, c): i64 {
-    var result = alloc_via(a, 16);
-    if (result == 0) { return _SANDHI_H2_ERR_TRUNCATED; }
-    var n = sandhi_h2_conn_recv_frame_a(a, c, result);
+    var res[16];
+    var n = sandhi_h2_conn_recv_frame_a(a, c, &res);
     if (n < 0) { return n; }
-    var hdr = load64(result + 0);
-    if (sandhi_h2_hdr_type(hdr) != SANDHI_H2_FRAME_SETTINGS) {
-        return _SANDHI_H2_ERR_MALFORMED;
-    }
-    if ((sandhi_h2_hdr_flags(hdr) & SANDHI_H2_FLAG_ACK) != 0) {
-        store64(c + SANDHI_H2_CONN_OFF_OUR_ACKED, 1);
-        return sandhi_h2_conn_recv_peer_settings_a(a, c);
-    }
-    var payload = load64(result + 8);
-    var ar = sandhi_h2_conn_apply_settings_payload_a(a, c, payload, sandhi_h2_hdr_length(hdr));
+    var hdr = load64(&res);
+    if (sandhi_h2_hdr_type(hdr) != SANDHI_H2_FRAME_SETTINGS) { return _SANDHI_H2_ERR_MALFORMED; }
+    if ((sandhi_h2_hdr_flags(hdr) & SANDHI_H2_FLAG_ACK) != 0) { return _SANDHI_H2_ERR_MALFORMED; }
+    if (sandhi_h2_hdr_stream_id(hdr) != 0) { return _SANDHI_H2_ERR_MALFORMED; }
+    var ar = sandhi_h2_conn_apply_settings_payload_a(a, c, load64(&res + 8), sandhi_h2_hdr_length(hdr));
     if (ar < 0) { return ar; }
     return sandhi_h2_conn_send_settings_ack_a(a, c);
 }
@@ -453,3 +640,67 @@ fn sandhi_h2_conn_recv_peer_settings(c): i64 {
     return sandhi_h2_conn_recv_peer_settings_a(default_alloc(), c);
 }
 
+# Run the h2 connection handshake on `conn` (the preface and SETTINGS out,
+# the peer's SETTINGS in and ACKed), every write and read bounded by `rms` /
+# `wms` and the deadline `dl` (0 = none), on a handshake struct from `a`
+# that carries the peer's settings: no tables, no lock, not to be used for
+# an exchange (`_h2_conn_adopt_locked` takes its settings). The struct, or 0
+# with the SANDHI_ERR_* kind at `err_cell`. 1.14.1 — the h2 promotion's;
+# through 1.14.0 its handshake ran with no deadline (S5-04).
+fn _h2_conn_handshake_a(a, conn, rms, wms, dl, err_cell): i64 {
+    store64(err_cell, SANDHI_ERR_INTERNAL);
+    var hs = alloc_via(a, SANDHI_H2_CONN_STRUCT_SIZE);
+    if (hs == 0) { return 0; }
+    var i = 0;
+    while (i < SANDHI_H2_CONN_STRUCT_SIZE) { store64(hs + i, 0); i = i + 8; }
+    store64(hs + SANDHI_H2_CONN_OFF_CONN, conn);
+    store64(hs + SANDHI_H2_CONN_OFF_NEXT_SID, 1);
+    store64(hs + SANDHI_H2_CONN_OFF_PEER_FRAME, _SANDHI_H2_DEFAULT_PEER_FRAME);
+    store64(hs + SANDHI_H2_CONN_OFF_PEER_WINDOW, _SANDHI_H2_DEFAULT_PEER_WINDOW);
+    store64(hs + SANDHI_H2_CONN_OFF_SEND_WINDOW, _SANDHI_H2_DEFAULT_PEER_WINDOW);
+    store64(hs + SANDHI_H2_CONN_OFF_EXCH_READ_MS, rms);
+    store64(hs + SANDHI_H2_CONN_OFF_EXCH_WRITE_MS, wms);
+    store64(hs + SANDHI_H2_CONN_OFF_EXCH_DEADLINE, dl);
+    sock_set_nodelay(sandhi_conn_fd(conn), 1);
+    var r = sandhi_h2_conn_send_preface_and_settings_a(a, hs);
+    if (r >= 0) { r = sandhi_h2_conn_recv_peer_settings_a(a, hs); }
+    if (r < 0) {
+        store64(err_cell, _h2_err_kind(r));
+        return 0;
+    }
+    store64(err_cell, SANDHI_OK);
+    return hs;
+}
+
+# Make `c` the conn for `conn` with the settings the handshake struct `hs`
+# negotiated (the caller holds `c`'s lock): its tables emptied and at their
+# defaults, the encoder's maximum and any size update it owes from `hs`, a
+# fresh stream-id counter and flow-control state, and `c` live again. Used
+# for a conn the promotion builds and for one it revives. 1.14.1
+fn _h2_conn_adopt_locked(c, hs, conn): i64 {
+    var enc = sandhi_h2_conn_enc_table(c);
+    _hpack_table_clear(enc);
+    _hpack_table_clear(sandhi_h2_conn_dec_table(c));
+    var owed = load64(hs + SANDHI_H2_CONN_OFF_ENC_UPDATE);
+    if (owed != 0 && owed - 1 < sandhi_hpack_table_max_size(enc)) {
+        sandhi_hpack_table_set_max_size(enc, owed - 1);
+    }
+    store64(c + SANDHI_H2_CONN_OFF_ENC_UPDATE, owed);
+    store64(c + SANDHI_H2_CONN_OFF_NEXT_SID, 1);
+    store64(c + SANDHI_H2_CONN_OFF_OUR_ACKED, load64(hs + SANDHI_H2_CONN_OFF_OUR_ACKED));
+    store64(c + SANDHI_H2_CONN_OFF_PEER_SEEN, load64(hs + SANDHI_H2_CONN_OFF_PEER_SEEN));
+    store64(c + SANDHI_H2_CONN_OFF_PEER_FRAME, load64(hs + SANDHI_H2_CONN_OFF_PEER_FRAME));
+    store64(c + SANDHI_H2_CONN_OFF_PEER_STREAMS, load64(hs + SANDHI_H2_CONN_OFF_PEER_STREAMS));
+    store64(c + SANDHI_H2_CONN_OFF_PEER_WINDOW, load64(hs + SANDHI_H2_CONN_OFF_PEER_WINDOW));
+    store64(c + SANDHI_H2_CONN_OFF_PEER_HDR_LIST, load64(hs + SANDHI_H2_CONN_OFF_PEER_HDR_LIST));
+    store64(c + SANDHI_H2_CONN_OFF_SEND_WINDOW, load64(hs + SANDHI_H2_CONN_OFF_SEND_WINDOW));
+    store64(c + SANDHI_H2_CONN_OFF_RECV_UNACKED, 0);
+    store64(c + SANDHI_H2_CONN_OFF_PENDING, 0);
+    store64(c + SANDHI_H2_CONN_OFF_EXCH_READ_MS, 0);
+    store64(c + SANDHI_H2_CONN_OFF_EXCH_WRITE_MS, 0);
+    store64(c + SANDHI_H2_CONN_OFF_EXCH_DEADLINE, 0);
+    store64(c + SANDHI_H2_CONN_OFF_GOAWAY, 0);
+    store64(c + SANDHI_H2_CONN_OFF_CONN, conn);
+    store64(c + SANDHI_H2_CONN_OFF_DEAD, 0);
+    return c;
+}

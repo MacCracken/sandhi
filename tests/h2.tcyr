@@ -1013,6 +1013,171 @@ fn test_h2_pool_goaway_evicts_on_take() {
     return 0;
 }
 
+# ================================================================
+# 1.14.1 — request encoding, response decoding (unit rows; the live ones
+# are in tests/h2_live.tcyr)
+# ================================================================
+
+# Decode the whole block `hbuf[0..n)` with a fresh table; the count of
+# fields named `name` (pseudo-headers included).
+fn _t_h2u_count(hbuf, n, name): i64 {
+    var t = sandhi_hpack_table_new(0);
+    var off = alloc(8);
+    store64(off, 0);
+    var no = alloc(8);
+    var vo = alloc(8);
+    var c = 0;
+    while (load64(off) < n) {
+        var r = sandhi_hpack_decode_field(t, hbuf, n, off, no, vo);
+        if (r < 0) { return 0 - 1; }
+        if (r != _SANDHI_HPACK_TBL_UPDATE) {
+            if (streq(load64(no), name) == 1) { c = c + 1; }
+        }
+    }
+    return c;
+}
+
+# 1.14.1 (S5-12) — a caller's host, content-length and ':'-prefixed headers
+# stay out of an h2 request, as the HTTP/1.1 builder keeps Host and
+# Content-Length out. Through 1.14.0 they went out: a content-length beside
+# DATA of another length (the H2.CL desync), a host against :authority, a
+# second :path after the regular fields.
+fn test_h2_request_drops_reserved_headers() {
+    var h = sandhi_headers_new();
+    sandhi_headers_add(h, "Host", "internal.admin");
+    sandhi_headers_add(h, "Content-Length", "0");
+    sandhi_headers_add(h, ":path", "/admin");
+    sandhi_headers_add(h, "X-Ok", "1");
+    var h2c = sandhi_h2_conn_new(0);
+    var hbuf = alloc(8192);
+    var n = sandhi_h2_request_encode_headers(h2c, "POST", "https", "/upload", "example.com", h, hbuf);
+    assert(n > 0, "h2 reserved: the block encodes");
+    assert_eq(_t_h2u_count(hbuf, n, ":path"), 1, "h2 reserved: one :path, the request's");
+    assert_eq(_t_h2u_count(hbuf, n, "host"), 0, "h2 reserved: no host");
+    assert_eq(_t_h2u_count(hbuf, n, "content-length"), 0, "h2 reserved: no content-length");
+    assert_eq(_t_h2u_count(hbuf, n, "x-ok"), 1, "h2 reserved: other headers go out");
+    return 0;
+}
+
+# 1.14.1 (S5-16) — a peer lowering SETTINGS_HEADER_TABLE_SIZE is owed a
+# Dynamic Table Size Update at the start of the next header block (RFC 7541
+# §4.2); through 1.14.0 none was sent, and nghttp2-based servers refused
+# every later request. A size at or above the encoder's needs none.
+fn test_h2_table_size_update_owed() {
+    var c = sandhi_h2_conn_new(0);
+    var hbuf = alloc(8192);
+    _h2_conn_apply_setting(c, SANDHI_H2_SETTINGS_HEADER_TABLE_SIZE, 8192);
+    var n0 = sandhi_h2_request_encode_headers(c, "GET", "https", "/", "x", 0, hbuf);
+    assert_eq(load8(hbuf), 0x82, "h2 size update: a larger table asks for nothing");
+    _h2_conn_apply_setting(c, SANDHI_H2_SETTINGS_HEADER_TABLE_SIZE, 0);
+    var n = sandhi_h2_request_encode_headers(c, "GET", "https", "/", "x", 0, hbuf);
+    assert_eq(load8(hbuf), 0x20, "h2 size update: a block after HEADER_TABLE_SIZE 0 starts with an update to 0");
+    var t = sandhi_hpack_table_new(0);
+    var off = alloc(8);
+    store64(off, 0);
+    var no = alloc(8);
+    var vo = alloc(8);
+    assert_eq(sandhi_hpack_decode_field(t, hbuf, n, off, no, vo), _SANDHI_HPACK_TBL_UPDATE,
+      "h2 size update: which a decoder reads as one");
+    assert_eq(load64(vo), 0, "h2 size update: to 0");
+    _h2_conn_apply_setting(c, SANDHI_H2_SETTINGS_HEADER_TABLE_SIZE, 4096);
+    sandhi_h2_request_encode_headers(c, "GET", "https", "/", "x", 0, hbuf);
+    assert_eq(load8(hbuf), 0x20, "h2 size update: raising it again leaves the encoder at 0");
+    assert(n0 > 0, "h2 size update: the blocks encode");
+    return 0;
+}
+
+# 1.14.1 (S5-17) — an IPv6 literal's :authority is bracketed; through 1.14.0
+# "https://[::1]:8443/" went out as "::1:8443".
+fn test_h2_authority_brackets_v6() {
+    var a = arena_allocator(65536);
+    assert_streq(_h2_authority_a(a, sandhi_url_parse("https://[::1]:8443/x")), "[::1]:8443",
+      "h2 authority: an IPv6 literal with a port");
+    assert_streq(_h2_authority_a(a, sandhi_url_parse("https://[::1]/x")), "[::1]",
+      "h2 authority: an IPv6 literal on the default port");
+    assert_streq(_h2_authority_a(a, sandhi_url_parse("http://h.example:8080/")), "h.example:8080",
+      "h2 authority: a name with a port");
+    assert_streq(_h2_authority_a(a, sandhi_url_parse("https://h.example/")), "h.example",
+      "h2 authority: a name on the default port");
+    return 0;
+}
+
+# 1.14.1 (S5-18) — a Huffman string's output is sized for the 5-bit codes
+# that are the shortest; through 1.14.0 it took 8 bytes per input byte.
+fn test_h2_huffman_output_bound() {
+    var n = 1638;
+    var s = alloc(n + 1);
+    memset(s, 97, n);
+    store8(s + n, 0);
+    var enc = alloc(2048);
+    var e = sandhi_hpack_huffman_encode(enc, 0, s);
+    assert_eq(e, 1024, "h2 huffman: 1,638 'a's encode to 1,024 bytes");
+    var a = arena_allocator(65536);
+    var raw = allocator_state(a);
+    var out = sandhi_hpack_huffman_decode_a(a, enc, 0, e);
+    assert(out != 0 && strlen(out) == n, "h2 huffman: and decode back");
+    assert(arena_used(raw) < 2048, "h2 huffman: into under 2 KiB, not 8 KiB");
+    return 0;
+}
+
+# 1.14.1 (S5-19) — a Dynamic Table Size Update is taken only at the start of
+# a block, and at most two (RFC 7541 §4.2); through 1.14.0 one was taken
+# after a field.
+fn test_h2_size_update_position() {
+    var h2c = sandhi_h2_conn_new(0);
+    var b = alloc(16);
+    store8(b, 0x88);
+    store8(b + 1, 0x3f); store8(b + 2, 0xe1); store8(b + 3, 0x1f);   # an update to 4096
+    assert_eq(_h2_decode_response_headers(h2c, b, 4, sandhi_headers_new()), 0,
+      "h2 size update: one after a field makes the block malformed");
+    store8(b, 0x3f); store8(b + 1, 0xe1); store8(b + 2, 0x1f); store8(b + 3, 0x88);
+    assert_eq(_h2_decode_response_headers(h2c, b, 4, sandhi_headers_new()), 200,
+      "h2 size update: one at the start is taken");
+    store8(b, 0x20); store8(b + 1, 0x20); store8(b + 2, 0x20); store8(b + 3, 0x88);
+    assert_eq(_h2_decode_response_headers(h2c, b, 4, sandhi_headers_new()), 0,
+      "h2 size update: a third is malformed");
+    return 0;
+}
+
+# A block of :status 200 and one literal field (no indexing) `name`: `value`.
+fn _t_h2u_field_block(b, name, value): i64 {
+    store8(b, 0x88);
+    store8(b + 1, 0x00);
+    var nl = strlen(name);
+    var vl = strlen(value);
+    store8(b + 2, nl);
+    memcpy(b + 3, name, nl);
+    store8(b + 3 + nl, vl);
+    memcpy(b + 4 + nl, value, vl);
+    return 4 + nl + vl;
+}
+
+# 1.14.1 (V-rest-03, S5-15) — a response field that RFC 9113 §8.2 makes
+# malformed fails the block: a value with CR or LF (through 1.14.0 dropped
+# without a word), an upper-case name, a connection-specific field (kept);
+# and :status is exactly three digits (through 1.14.0 any digit string).
+fn test_h2_response_fields_validated() {
+    var h2c = sandhi_h2_conn_new(0);
+    var b = alloc(128);
+    var n = _t_h2u_field_block(b, "x-a", "one\r\ntwo");
+    assert_eq(_h2_decode_response_headers(h2c, b, n, sandhi_headers_new()), 0,
+      "h2 fields: a value with CR LF is malformed");
+    n = _t_h2u_field_block(b, "X-Upper", "v");
+    assert_eq(_h2_decode_response_headers(h2c, b, n, sandhi_headers_new()), 0,
+      "h2 fields: an upper-case name is malformed");
+    n = _t_h2u_field_block(b, "transfer-encoding", "chunked");
+    assert_eq(_h2_decode_response_headers(h2c, b, n, sandhi_headers_new()), 0,
+      "h2 fields: a connection-specific field is malformed");
+    n = _t_h2u_field_block(b, "x-fine", "v");
+    var h = sandhi_headers_new();
+    assert_eq(_h2_decode_response_headers(h2c, b, n, h), 200, "h2 fields: an ordinary field is kept");
+    assert_streq(sandhi_headers_get(h, "x-fine"), "v", "h2 fields: with its value");
+    assert_eq(_h2_parse_status("0200"), 0, "h2 fields: :status 0200 is malformed");
+    assert_eq(_h2_parse_status("2000"), 0, "h2 fields: :status 2000 is malformed");
+    assert_eq(_h2_parse_status("099"), 0, "h2 fields: :status 099 is malformed");
+    return 0;
+}
+
 fn main() {
     alloc_init();
 
@@ -1151,6 +1316,24 @@ fn main() {
 
     test_group("h2/pool/goaway_evicts");
     test_h2_pool_goaway_evicts_on_take();
+
+    test_group("h2/1141/request_drops_reserved_headers");
+    test_h2_request_drops_reserved_headers();
+
+    test_group("h2/1141/table_size_update_owed");
+    test_h2_table_size_update_owed();
+
+    test_group("h2/1141/authority_brackets_v6");
+    test_h2_authority_brackets_v6();
+
+    test_group("h2/1141/huffman_output_bound");
+    test_h2_huffman_output_bound();
+
+    test_group("h2/1141/size_update_position");
+    test_h2_size_update_position();
+
+    test_group("h2/1141/response_fields_validated");
+    test_h2_response_fields_validated();
 
     return assert_summary();
 }

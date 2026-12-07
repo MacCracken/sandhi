@@ -1,0 +1,1629 @@
+# sandhi client test suite — the HTTP/1.1 request layer (request build, the
+# buffered exchanges, response framing, redirects, URL parsing) and the native
+# resolver. Added at 1.14.1 with the P(-1) audit's client and DNS rows; its own
+# program so tests/sandhi.tcyr stays under the per-program fixup-table cap
+# (architecture/001).
+#
+# Live rows run a loopback server on a thread and skip cleanly when loopback,
+# threads or IPv6 are unavailable. Their ports (24500-24599) sit below Linux's
+# ephemeral range, which the suite's own connections draw from. Rows that may
+# crash before their fix run the probe in a forked child; they come first,
+# before any thread exists.
+
+include "src/version_str.cyr"
+include "src/error.cyr"
+include "src/obs/trace.cyr"
+include "src/obs/prof.cyr"
+include "src/http/headers.cyr"
+include "src/http/url.cyr"
+include "src/tls_policy/session_cache.cyr"
+include "src/http/conn.cyr"
+include "src/tls_policy/policy.cyr"
+include "src/tls_policy/fingerprint.cyr"
+include "src/tls_policy/apply.cyr"
+include "src/http/response.cyr"
+include "src/net/resolve.cyr"
+include "src/http/client.cyr"
+include "src/http/pool.cyr"
+include "src/http/h2/huffman.cyr"
+include "src/http/h2/hpack.cyr"
+include "src/http/h2/frame.cyr"
+include "src/http/h2/conn.cyr"
+include "src/http/h2/request.cyr"
+include "src/http/h2/response.cyr"
+include "src/http/h2/pool_glue.cyr"
+include "src/http/h2/dispatch.cyr"
+include "src/http/retry.cyr"
+include "src/http/sse.cyr"
+include "src/http/stream.cyr"
+include "src/http/download.cyr"
+include "src/tls_policy/alpn.cyr"
+include "src/tls_policy/mod.cyr"
+include "src/rpc/json.cyr"
+include "src/rpc/dispatch.cyr"
+include "src/rpc/webdriver.cyr"
+include "src/rpc/appium.cyr"
+include "src/rpc/mcp.cyr"
+include "src/rpc/mod.cyr"
+include "src/discovery/service.cyr"
+include "src/discovery/chain.cyr"
+include "src/discovery/daimon.cyr"
+include "src/discovery/local.cyr"
+include "src/discovery/register.cyr"
+include "src/discovery/mod.cyr"
+include "src/server/mod.cyr"
+include "src/main.cyr"
+
+# ================================================================
+# Helpers
+# ================================================================
+
+# Run `fp(arg)` in a forked child with stderr closed. Its exit status; 1000 +
+# the signal when one killed it; -1 when fork is unavailable (Windows).
+fn _tc_child(fp, arg) {
+    var pid = sys_fork();
+    if (pid < 0) { return 0 - 1; }
+    if (pid == 0) {
+        sys_close(2);
+        var rc = fncall1(fp, arg);
+        sys_exit(rc & 255);
+    }
+    var st[8];
+    store64(&st, 0);
+    sys_waitpid(pid, &st, 0);
+    var status = load64(&st) & 0xFFFFFFFF;
+    if ((status & 127) != 0) { return 1000 + (status & 127); }
+    return (status >> 8) & 255;
+}
+
+# Append cstr `s` at `off` in `dst` (NUL included); the new end.
+fn _tc_cat(dst, off, s) {
+    var n = strlen(s);
+    memcpy(dst + off, s, n + 1);
+    return off + n;
+}
+
+# Append the decimal `n` (>= 0) at `off` in `dst`; the new end.
+fn _tc_int(dst, off, n) {
+    var d[24];
+    var k = fmt_int_buf(n, &d);
+    memcpy(dst + off, &d, k);
+    store8(dst + off + k, 0);
+    return off + k;
+}
+
+# "http://127.0.0.1:<port><path>" on the heap.
+fn _tc_url(port, path) {
+    var u = alloc(64 + strlen(path));
+    var o = _tc_cat(u, 0, "http://127.0.0.1:");
+    o = _tc_int(u, o, port);
+    _tc_cat(u, o, path);
+    return u;
+}
+
+# A loopback listener on `port`, or -1.
+fn _tc_listen(port) {
+    var lr_tag, lfd = tcp_socket();
+    if (is_err_result(lr_tag) == 1) { return 0 - 1; }
+    sock_reuse(lfd);
+    if (is_err_result(sock_bind(lfd, INADDR_LOOPBACK(), port)) == 1) { sock_close(lfd); return 0 - 1; }
+    if (is_err_result(sock_listen(lfd, 16)) == 1) { sock_close(lfd); return 0 - 1; }
+    return lfd;
+}
+
+# Write `s` to the file `path` (created or truncated). 1, or 0.
+fn _tc_write_file(path, s, n) {
+    var fd = file_open(path, O_WRONLY | O_CREAT | O_TRUNC, 0x1A4);
+    if (fd < 0) { return 0; }
+    var w = file_write(fd, s, n);
+    file_close(fd);
+    if (w != n) { return 0; }
+    return 1;
+}
+
+# A plaintext conn record over `fd` with 0-RTT status `ed`, built by hand.
+fn _tc_plain_conn(fd, ed) {
+    var c = alloc(SANDHI_CONN_STRUCT_SIZE);
+    memset(c, 0, SANDHI_CONN_STRUCT_SIZE);
+    store64(c + SANDHI_CONN_OFF_KIND, SANDHI_CONN_PLAIN);
+    store64(c + SANDHI_CONN_OFF_FD, fd);
+    store64(c + SANDHI_CONN_OFF_0RTT_STATUS, ed);
+    return c;
+}
+
+# ================================================================
+# A scripted HTTP/1.1 server on a thread
+# ================================================================
+#
+# One connection at a time, in accept order: each request (head, then its
+# Content-Length body) is counted and answered by its path, and the conn is
+# read again until the client closes it, the request said `Connection: close`,
+# the answer closes, or it sits idle for 500 ms. `BARRIER` is answered `OK`
+# uncounted: when its answer arrives, every connection accepted before it has
+# been served.
+var _tc_lfd = 0 - 1;
+var _tc_port = 0;
+var _tc_stop = 0;
+var _tc_count = 0;
+var _tc_last = 0;
+var _tc_b100 = 0;
+var _tc_b40k = 0;
+var _tc_b10k = 0;
+
+# A chunked 302 whose Location and Content-Type come only in its trailers.
+var _tc_trailer_302 = 0;
+var _tc_bare = 0;
+var _tc_leak = 0;
+var _tc_next = 0;
+
+fn _tc_trailer_init() {
+    if (_tc_trailer_302 != 0) { return _tc_trailer_302; }
+    var b = alloc(256);
+    var o = _tc_cat(b, 0, "HTTP/1.1 302 Found\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n");
+    _tc_cat(b, o, "Location: /via-trailer\r\nContent-Type: text/evil\r\nX-Checksum: abc\r\n\r\n");
+    _tc_trailer_302 = b;
+    return b;
+}
+
+fn _tc_send(cfd, s) {
+    sock_send_all(cfd, s, strlen(s));
+    return 0;
+}
+
+fn _tc_pfx(s, p) {
+    return memeq(s, p, strlen(p));
+}
+
+# The request's Content-Length (0 when it has none) in its head req[0, hl).
+fn _tc_req_clen(req, hl) {
+    var p = strstr(req, "Content-Length: ");
+    if (p < 0 || p >= hl) { return 0; }
+    var n = 0;
+    var i = p + 16;
+    while (load8(req + i) >= 48 && load8(req + i) <= 57) {
+        n = n * 10 + (load8(req + i) - 48);
+        i = i + 1;
+    }
+    return n;
+}
+
+# Answer the request whose head is req[0, hl) on `cfd`: 1 when the conn is to
+# be closed after it.
+fn _tc_answer(cfd, req, hl) {
+    if (memeq(req, "BARRIER", 7) == 1) {
+        _tc_send(cfd, "OK");
+        return 1;
+    }
+    var n = hl;
+    if (n > 4095) { n = 4095; }
+    memcpy(_tc_last, req, n);
+    store8(_tc_last + n, 0);
+    atomic_fetch_add(&_tc_count, 1);
+    var close = 0;
+    var ci = strstr(req, "Connection: close");
+    if (ci >= 0 && ci < hl) { close = 1; }
+    var sp = 0;
+    while (sp < hl && load8(req + sp) != 32) { sp = sp + 1; }
+    var path = req + sp + 1;
+    if (_tc_pfx(path, "/count ") == 1) {
+        _tc_send(cfd, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n");
+        sock_send_all(cfd, _tc_b100, 100);
+    } elif (_tc_pfx(path, "/big ") == 1) {
+        _tc_send(cfd, "HTTP/1.1 200 OK\r\nContent-Length: 40000\r\n\r\n");
+        sock_send_all(cfd, _tc_b40k, 40000);
+    } elif (_tc_pfx(path, "/302 ") == 1) {
+        _tc_send(cfd, "HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\n\r\n");
+    } elif (_tc_pfx(path, "/te-case ") == 1) {
+        _tc_send(cfd, "HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
+    } elif (_tc_pfx(path, "/head-te ") == 1) {
+        _tc_send(cfd, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+    } elif (_tc_pfx(path, "/304-te ") == 1) {
+        _tc_send(cfd, "HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\n\r\n");
+    } elif (_tc_pfx(path, "/clen-wrap ") == 1) {
+        _tc_send(cfd, "HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551621\r\n\r\n");
+        sock_send_all(cfd, _tc_b10k, 10000);
+        return 1;
+    } elif (_tc_pfx(path, "/empty ") == 1) {
+        return 1;
+    } elif (_tc_pfx(path, "/s407-next ") == 1) {
+        var kp = strstr(req, "X-Keep: 1");
+        if (kp < 0 || kp >= hl) { atomic_fetch_add(&_tc_bare, 1); }
+        var ap = strstr(req, "Authorization");
+        if (ap >= 0 && ap < hl) { atomic_fetch_add(&_tc_leak, 1); }
+        atomic_fetch_add(&_tc_next, 1);
+        _tc_send(cfd, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    } elif (_tc_pfx(path, "/s407 ") == 1) {
+        _tc_send(cfd, "HTTP/1.1 302 Found\r\nLocation: http://localhost:24510/s407-next\r\nContent-Length: 0\r\n\r\n");
+    } elif (_tc_pfx(path, "/trailer ") == 1) {
+        _tc_send(cfd, _tc_trailer_init());
+    } else {
+        _tc_send(cfd, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    }
+    return close;
+}
+
+# Serve the requests of one accepted conn.
+fn _tc_serve_conn(cfd, buf) {
+    _sandhi_conn_set_timeout_ms(cfd, 500, _SANDHI_SO_RCVTIMEO);
+    var have = 0;
+    loop {
+        var e = strstr(buf, "\r\n\r\n");
+        if (have == 0) { e = 0 - 1; }
+        while (e < 0) {
+            if (have >= 65536) { return 0; }
+            var rt, n = sock_recv(cfd, buf + have, 65536 - have);
+            if (is_err_result(rt) == 1 || n <= 0) { return 0; }
+            have = have + n;
+            store8(buf + have, 0);
+            e = strstr(buf, "\r\n\r\n");
+        }
+        var hl = e + 4;
+        var want = hl + _tc_req_clen(buf, hl);
+        if (want > 65536) { return 0; }
+        while (have < want) {
+            var rt2, n2 = sock_recv(cfd, buf + have, 65536 - have);
+            if (is_err_result(rt2) == 1 || n2 <= 0) { return 0; }
+            have = have + n2;
+            store8(buf + have, 0);
+        }
+        var close = _tc_answer(cfd, buf, hl);
+        var k = 0;
+        while (want + k < have) {
+            store8(buf + k, load8(buf + want + k));
+            k = k + 1;
+        }
+        have = have - want;
+        store8(buf + have, 0);
+        if (close == 1) { return 0; }
+    }
+    return 0;
+}
+
+fn _tc_server(arg) {
+    var buf = alloc(65537);
+    while (_tc_stop == 0) {
+        if (fd_wait_ready(_tc_lfd, 0, 50) == 1) {
+            var at, cfd = sock_accept(_tc_lfd);
+            if (is_err_result(at) == 0) {
+                store8(buf, 0);
+                _tc_serve_conn(cfd, buf);
+                sock_close(cfd);
+            }
+        }
+    }
+    return 0;
+}
+
+# Start the server on `port`: its thread, or 0 when loopback or threads are
+# unavailable.
+fn _tc_start(port) {
+    if (THREADS_CONCURRENT != 1) { return 0; }
+    if (_tc_b100 == 0) {
+        _tc_b100 = alloc(100);
+        memset(_tc_b100, 120, 100);
+        _tc_b40k = alloc(40000);
+        memset(_tc_b40k, 120, 40000);
+        _tc_b10k = alloc(10000);
+        memset(_tc_b10k, 120, 10000);
+        _tc_last = alloc(4096);
+    }
+    store8(_tc_last, 0);
+    _tc_lfd = _tc_listen(port);
+    if (_tc_lfd < 0) { return 0; }
+    _tc_port = port;
+    _tc_stop = 0;
+    return thread_create(&_tc_server, 0);
+}
+
+fn _tc_end(th) {
+    _tc_stop = 1;
+    thread_join(th);
+    sock_close(_tc_lfd);
+    _tc_lfd = 0 - 1;
+    return 0;
+}
+
+# Wait until the server has served every connection made before this call.
+fn _tc_barrier() {
+    var ct, c = tcp_socket();
+    if (is_err_result(ct) == 1) { return 0; }
+    if (is_err_result(sock_connect(c, INADDR_LOOPBACK(), _tc_port)) == 1) { sock_close(c); return 0; }
+    _sandhi_conn_set_timeout_ms(c, 5000, _SANDHI_SO_RCVTIMEO);
+    sock_send_all(c, "BARRIER\r\n\r\n", 11);
+    var b[16];
+    var rt, n = sock_recv(c, &b, 16);
+    sock_close(c);
+    return 0;
+}
+
+# ================================================================
+# P1 — requests and redirects under allocator exhaustion (forked)
+# ================================================================
+
+# S4-03: a relative Location resolved on a nearly exhausted `a` crashed
+# (str_data of a failed str_builder_build_a). Child exit: 0 for no URL, 1 for
+# the right one, 2 for a wrong one. Mutation: building the URL with unchecked
+# appends and an unchecked build fails the first row (signal deaths).
+fn _tc_loc_fail_after(k) {
+    var r = _sandhi_resolve_location_a(fail_after_n_allocs(k), "http://h.example:8080/a", "/b");
+    if (r == 0) { return 0; }
+    if (streq(r, "http://h.example:8080/b") == 1) { return 1; }
+    return 2;
+}
+
+fn _tc_loc_arena(n) {
+    var r = _sandhi_resolve_location_a(arena_allocator(n), "http://h.example:8080/a", "/b");
+    if (r == 0) { return 0; }
+    if (streq(r, "http://h.example:8080/b") == 1) { return 1; }
+    return 2;
+}
+
+fn _tc_sweep_child(fp, lo, hi, st, full_cell) {
+    var bad = 0;
+    var k = lo;
+    while (k <= hi) {
+        var e = _tc_child(fp, k);
+        if (e < 0) { e = fncall1(fp, k); }
+        if (e == 1) { store64(full_cell, load64(full_cell) + 1); }
+        if (e != 0 && e != 1) { bad = bad + 1; }
+        k = k + st;
+    }
+    return bad;
+}
+
+fn test_location_oom_no_crash() {
+    var full[8];
+    store64(&full, 0);
+    var b1 = _tc_sweep_child(&_tc_loc_fail_after, 0, 24, 1, &full);
+    assert_eq(b1, 0, "location OOM: every allocation budget answers 0 or the whole URL, never a crash");
+    var b2 = _tc_sweep_child(&_tc_loc_arena, 8, 1024, 8, &full);
+    assert_eq(b2, 0, "location OOM: every arena size answers 0 or the whole URL, never a crash");
+    assert(load64(&full) > 0, "location OOM: a budget that fits gives http://h.example:8080/b");
+    return 0;
+}
+
+# V-client-01: a request whose path or Host did not fit handed the builder a 0
+# (strlen(0), SIGSEGV) when its 88-byte header still fit. Child exit: the
+# err kind. Mutation: dropping the null checks in `_sandhi_http_do_impl_a` and
+# the builder fails the first row.
+var _tc_longurl = 0;
+
+fn _tc_get_long(n) {
+    return sandhi_http_err_kind(sandhi_http_get_a(arena_allocator(n), _tc_longurl, 0));
+}
+
+fn test_request_oom_no_crash() {
+    _tc_longurl = alloc(512);
+    var o = _tc_cat(_tc_longurl, 0, "http://127.0.0.1:24599/");
+    memset(_tc_longurl + o, 97, 400);
+    store8(_tc_longurl + o + 400, 0);
+    var crashes = 0;
+    var odd = 0;
+    var n = 64;
+    while (n <= 4096) {
+        var e = _tc_child(&_tc_get_long, n);
+        if (e < 0) { e = _tc_get_long(n); }
+        if (e >= 1000) { crashes = crashes + 1; }
+        elif (e != SANDHI_ERR_INTERNAL && e != SANDHI_ERR_PARSE && e != SANDHI_ERR_CONNECT) { odd = odd + 1; }
+        n = n + 16;
+    }
+    assert_eq(crashes, 0, "request OOM: no arena size crashes the request");
+    assert_eq(odd, 0, "request OOM: each answers INTERNAL (no room), PARSE or CONNECT (the closed port)");
+    assert_eq(_tc_get_long(64), SANDHI_ERR_INTERNAL, "request OOM: a 64-byte arena is INTERNAL");
+    return 0;
+}
+
+# ================================================================
+# Request build (S4-07, S4-16, S4-08)
+# ================================================================
+
+# S4-07: a failed append was skipped and later ones went through, so the
+# request went out with a part missing (here the 3,007-byte Authorization
+# value). Every size now gives the whole request or none. Mutation: building
+# without the `bad` checks fails the first row.
+fn test_build_request_whole_or_nothing() {
+    var h = sandhi_headers_new();
+    var tok = alloc(3008);
+    memset(tok, 65, 3007);
+    store8(tok + 3007, 0);
+    sandhi_headers_add(h, "Authorization", tok);
+    sandhi_headers_add(h, "X-Other", "v");
+    var ref = _sandhi_client_build_request_va(arena_allocator(65536), "GET", "/x",
+      "127.0.0.1:24500", h, 0, 0);
+    var bad = 0;
+    var whole = 0;
+    var none = 0;
+    var s = 64;
+    while (s <= 16384) {
+        var r = _sandhi_client_build_request_va(arena_allocator(s), "GET", "/x", "127.0.0.1:24500", h, 0, 0);
+        if (r == 0) {
+            none = none + 1;
+        } elif (str_eq(r, ref) == 1) {
+            whole = whole + 1;
+        } else {
+            bad = bad + 1;
+        }
+        s = s + 16;
+    }
+    assert_eq(bad, 0, "request build: no arena size yields a request with a part missing");
+    assert(whole > 0, "request build: the sizes that fit give the whole request");
+    assert(none > 0, "request build: the sizes that do not give none");
+    return 0;
+}
+
+# S4-07: the redirect header strip dropped what it could not add (all of it
+# when the block did not fit). The copy is now whole or 0, and the `_ok` form
+# tells running out apart from nothing to copy. Mutation: ignoring
+# sandhi_headers_add_a's -2 in the strip fails the first row.
+fn test_strip_whole_or_nothing() {
+    var h = sandhi_headers_new();
+    sandhi_headers_add(h, "Accept", "text/plain");
+    sandhi_headers_add(h, "Authorization", "Bearer t");
+    sandhi_headers_add(h, "X-A", "1");
+    sandhi_headers_add(h, "Cookie", "c=1");
+    sandhi_headers_add(h, "X-B", "2");
+    sandhi_headers_add(h, "X-C", "3");
+    var bad = 0;
+    var whole = 0;
+    var k = 0;
+    while (k <= 40) {
+        var r = _sandhi_strip_sensitive_headers_a(fail_after_n_allocs(k), h);
+        if (r != 0) {
+            if (sandhi_headers_count(r) == 4) { whole = whole + 1; } else { bad = bad + 1; }
+        }
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "strip: never a partial copy");
+    assert(whole > 0, "strip: a budget that fits copies the four non-credential headers");
+    var cell[8];
+    assert_eq(_sandhi_strip_sensitive_headers_ok_a(fail_after_n_allocs(3), h, &cell), 0,
+      "strip _ok: a copy that does not fit is a failure");
+    assert_eq(_sandhi_strip_sensitive_headers_ok_a(default_alloc(), 0, &cell), 1,
+      "strip _ok: no headers is not a failure");
+    assert_eq(load64(&cell), 0, "strip _ok: and copies nothing");
+    assert_eq(_sandhi_http_hop_headers_ok_a(fail_after_n_allocs(0), 0, "http://a.test/x",
+        "http://b.test/y", h, &cell), 0, "hop headers _ok: a cross-authority strip that does not fit fails the hop");
+    assert_eq(_sandhi_http_hop_headers_ok_a(fail_after_n_allocs(0), 0, "http://a.test/x",
+        "http://a.test/y", h, &cell), 1, "hop headers _ok: same authority needs no copy");
+    assert_eq(load64(&cell), h, "hop headers _ok: and keeps the headers");
+    var ctx = _sandhi_reqctx_new_a(default_alloc());
+    store64(ctx + SANDHI_REQCTX_OFF_CRED_DIGEST, _sandhi_compute_cred_digest(h));
+    _sandhi_http_hop_headers_ok_a(fail_after_n_allocs(0), ctx, "http://a.test/x", "http://b.test/y", h, &cell);
+    assert_eq(_sandhi_reqctx_cred(ctx), 0, "hop headers _ok: a failed hop keys no credentials");
+    return 0;
+}
+
+# S4-16: the method went into the request line unchecked. Mutation: dropping
+# the token check in the builder fails the first row.
+fn test_method_must_be_token() {
+    var a = arena_allocator(65536);
+    assert_eq(_sandhi_client_build_request_va(a, "GET /a HTTP/1.1\r\nHost: x\r\n\r\nDELETE", "/", "h", 0, 0, 0), 0,
+      "method: one holding CRLF and a second request line is refused");
+    assert_eq(_sandhi_client_build_request_va(a, "G T", "/", "h", 0, 0, 0), 0,
+      "method: one holding a space is refused");
+    assert_eq(_sandhi_client_build_request_va(a, "", "/", "h", 0, 0, 0), 0, "method: an empty one is refused");
+    assert_eq(_sandhi_client_build_request_va(a, 0, "/", "h", 0, 0, 0), 0, "method: a null one is refused");
+    assert_neq(_sandhi_client_build_request_va(a, "PATCH", "/", "h", 0, 0, 0), 0, "method: PATCH builds");
+    assert_neq(_sandhi_client_build_request_va(a, "M-SEARCH", "/", "h", 0, 0, 0), 0, "method: any token builds");
+    assert_eq(_sandhi_client_build_request_va(a, "GET", 0, "h", 0, 0, 0), 0, "build: a null path is refused");
+    assert_eq(_sandhi_client_build_request_va(a, "GET", "/", 0, 0, 0, 0), 0, "build: a null Host is refused");
+    var r = sandhi_http_get_opts_a(a, "http://127.0.0.1:24599/", 0, 0);
+    assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_CONNECT, "method: a valid request still reaches the open");
+    r = _sandhi_http_dispatch_a(a, "GET / HTTP/1.1\r\n\r\nX", "http://127.0.0.1:24599/", 0, 0, 0, 0);
+    assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_PARSE, "method: the request verbs answer PARSE before any open");
+    return 0;
+}
+
+# S4-08: names were checked only for CR / LF, so ones the client's reserved-name
+# filter does not match exactly went on the wire next to its own Host /
+# Content-Length / Transfer-Encoding. Mutation: dropping the token check in
+# sandhi_headers_add_a fails the first row.
+fn test_header_names_are_tokens() {
+    var h = sandhi_headers_new();
+    assert_eq(sandhi_headers_add(h, "Transfer-Encoding ", "chunked"), 0 - 1,
+      "header name: a trailing space is refused");
+    assert_eq(sandhi_headers_add(h, "Content-Length\t", "0"), 0 - 1, "header name: a trailing TAB is refused");
+    assert_eq(sandhi_headers_add(h, "Host\x0b", "evil.example"), 0 - 1, "header name: a VT is refused");
+    assert_eq(sandhi_headers_add(h, "", "v"), 0 - 1, "header name: an empty one is refused");
+    assert_eq(sandhi_headers_add(h, "X:A", "v"), 0 - 1, "header name: one holding ':' is refused");
+    assert_eq(sandhi_headers_add(h, "X A", "v"), 0 - 1, "header name: one holding a space is refused");
+    assert_eq(sandhi_headers_set(h, "Host\x0b", "evil.example"), 0 - 1, "header name: set refuses it too");
+    assert_eq(sandhi_headers_add(h, "X-Ok", "v"), 0, "header name: a token is added");
+    assert_eq(sandhi_headers_set(h, "x-ok", "w"), 0, "header name: and set");
+    assert_eq(sandhi_headers_count(h), 1, "header name: only the token is kept");
+    var raw = "Transfer-Encoding\x0b: chunked\r\n\r\n";
+    var w = sandhi_headers_parse(raw, strlen(raw));
+    assert_eq(sandhi_headers_count(w), 1, "header name: the wire parser keeps the field");
+    assert_eq(_sandhi_client_build_request_va(arena_allocator(65536), "POST", "/p", "h", w, 1, 0), 0,
+      "header name: the request builder refuses to send it");
+    return 0;
+}
+
+# ================================================================
+# Response framing (S4-05/S6-09, S4-06, S1-08/S4-17, S4-19, S4-21)
+# ================================================================
+
+# _sandhi_resp_is_chunked over a block holding `Transfer-Encoding: v`.
+fn _tc_te(v) {
+    var h = sandhi_headers_new();
+    sandhi_headers_add(h, "Transfer-Encoding", v);
+    return _sandhi_resp_is_chunked(h);
+}
+
+fn _tc_parse(s) {
+    return sandhi_http_response_parse(s, strlen(s));
+}
+
+# S4-05 / S6-09: `chunked` was a case-sensitive substring match. Mutation:
+# restoring the lowercase substring search fails the "Chunked" rows.
+fn test_te_chunked_last_coding() {
+    assert_eq(_tc_te("chunked"), 1, "TE: chunked");
+    assert_eq(_tc_te("Chunked"), 1, "TE: Chunked (codings are case-insensitive)");
+    assert_eq(_tc_te("CHUNKED"), 1, "TE: CHUNKED");
+    assert_eq(_tc_te("gzip, chunked"), 1, "TE: chunked last");
+    assert_eq(_tc_te("gzip,chunked"), 1, "TE: chunked last, no space");
+    assert_eq(_tc_te("chunked,"), 1, "TE: an empty element is skipped");
+    assert_eq(_tc_te("chunked;x=\"a,b\""), 1, "TE: a quoted comma in a parameter does not split");
+    assert_eq(_tc_te("chunked, gzip"), 0, "TE: chunked not last is not chunked framing");
+    assert_eq(_tc_te("xchunkedy"), 0, "TE: a longer token is not chunked");
+    assert_eq(_tc_te("notchunked"), 0, "TE: nor a suffix");
+    assert_eq(_tc_te("gzip"), 0, "TE: another coding");
+    assert_eq(_sandhi_resp_is_chunked(0), 0, "TE: no header block");
+    var r = _tc_parse("HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
+    assert_eq(sandhi_http_err_kind(r), SANDHI_OK, "TE Chunked: OK");
+    assert_streq(sandhi_http_body(r), "hello", "TE Chunked: the body is decoded, not the framing");
+    r = _tc_parse("HTTP/1.1 200 OK\r\nTransfer-Encoding: CHUNKED\r\nContent-Length: 3\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
+    assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_PROTOCOL, "TE CHUNKED with Content-Length: refused");
+    r = _tc_parse("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nContent-Length: 3\r\n\r\nabc");
+    assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_PROTOCOL, "any TE with Content-Length: refused");
+    r = _tc_parse("HTTP/1.1 200 OK\r\nTransfer-Encoding: notchunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
+    assert_eq(sandhi_http_err_kind(r), SANDHI_OK, "TE notchunked: close-delimited");
+    assert_eq(sandhi_http_body_len(r), 15, "TE notchunked: the bytes as they came, not chunk-decoded");
+    return 0;
+}
+
+# S4-06: a bodiless response that declared chunked was decoded from an empty
+# body (PROTOCOL, status 0). Mutation: framing HEAD / 204 / 304 like any other
+# response fails these rows.
+fn test_bodiless_framing() {
+    var a = arena_allocator(65536);
+    var head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+    var r = _sandhi_http_response_parse_nb_a(a, head, strlen(head), 1);
+    assert_eq(sandhi_http_err_kind(r), SANDHI_OK, "HEAD + chunked: OK");
+    assert_eq(sandhi_http_status(r), 200, "HEAD + chunked: status 200");
+    assert_eq(sandhi_http_body_len(r), 0, "HEAD + chunked: no body");
+    r = _tc_parse("HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\n\r\n");
+    assert_eq(sandhi_http_err_kind(r), SANDHI_OK, "304 + chunked: OK");
+    assert_eq(sandhi_http_status(r), 304, "304 + chunked: status 304");
+    r = _tc_parse("HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n");
+    assert_eq(sandhi_http_status(r), 204, "204 + chunked: status 204");
+    var hc = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n";
+    r = _sandhi_http_response_parse_nb_a(a, hc, strlen(hc), 1);
+    assert_eq(sandhi_http_body_len(r), 0, "HEAD + Content-Length: no body");
+    var bad = "HTTP/1.1 200 OK\r\nContent-Length: x\r\n\r\n";
+    r = _sandhi_http_response_parse_nb_a(a, bad, strlen(bad), 1);
+    assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_PROTOCOL, "HEAD + a malformed Content-Length: still refused");
+    r = _tc_parse("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+    assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_PROTOCOL, "a GET's 200 + chunked with no chunks: still malformed");
+    return 0;
+}
+
+# S1-08 / S4-17: the Content-Length accumulator wrapped (2^64 + 5 read as 5) and
+# an empty value read as 0. Mutation: dropping the overflow check fails the
+# first row.
+fn test_content_length_bound() {
+    assert_eq(_sandhi_resp_parse_clen("18446744073709551621"), 0 - 1, "CL: 2^64 + 5 is refused, not 5");
+    assert_eq(_sandhi_resp_parse_clen("9223372036854775808"), 0 - 1, "CL: 2^63 is refused, not negative");
+    assert_eq(_sandhi_resp_parse_clen("9223372036854775807"), 0x7FFFFFFFFFFFFFFF, "CL: 2^63 - 1 is read");
+    assert_eq(_sandhi_resp_parse_clen("00000000000000000000042"), 42, "CL: leading zeros do not overflow");
+    assert_eq(_sandhi_resp_parse_clen(" 42 "), 42, "CL: surrounding whitespace");
+    assert_eq(_sandhi_resp_parse_clen(""), 0 - 1, "CL: an empty value is malformed");
+    assert_eq(_sandhi_resp_parse_clen("   "), 0 - 1, "CL: whitespace only is malformed");
+    assert_eq(_sandhi_resp_parse_clen(0), 0, "CL: no field");
+    var r = _tc_parse("HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551621\r\n\r\nhello world");
+    assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_PROTOCOL, "CL 2^64 + 5: PROTOCOL, not a 5-byte body");
+    r = _tc_parse("HTTP/1.1 200 OK\r\nContent-Length: \r\n\r\nhello");
+    assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_PROTOCOL, "CL empty: PROTOCOL");
+    return 0;
+}
+
+# S4-19: trailers that drive behaviour were merged into the headers, so a 302
+# whose only Location came in the trailers was followed. Mutation: removing
+# Location from the forbidden list fails the first row.
+fn test_trailers_not_merged() {
+    var r = _tc_parse(_tc_trailer_init());
+    assert_eq(sandhi_http_err_kind(r), SANDHI_OK, "trailers: the response parses");
+    assert_eq(sandhi_headers_get(sandhi_http_headers(r), "Location"), 0,
+      "trailers: a trailer Location is not a header");
+    assert_eq(sandhi_headers_get(sandhi_http_headers(r), "Content-Type"), 0, "trailers: nor a trailer Content-Type");
+    assert_streq(sandhi_headers_get(sandhi_http_headers(r), "X-Checksum"), "abc", "trailers: other fields still merge");
+    return 0;
+}
+
+# S4-21: an error response could carry no header block, and the header readers
+# dereferenced 0. Mutation: building the struct before checking the block fails
+# the first row.
+fn test_error_response_headers() {
+    var hollow = 0;
+    var n = 24;
+    while (n <= 256) {
+        var r = _sandhi_resp_err_a(arena_allocator(n), SANDHI_ERR_TIMEOUT);
+        if (r != 0 && sandhi_http_headers(r) == 0) { hollow = hollow + 1; }
+        n = n + 8;
+    }
+    assert_eq(hollow, 0, "err response: never one without a header block");
+    assert_eq(sandhi_headers_count(0), 0, "headers: count of no block is 0");
+    assert_eq(sandhi_headers_get(0, "X"), 0, "headers: get on no block is 0");
+    assert_eq(sandhi_headers_has(0, "X"), 0, "headers: has on no block is 0");
+    assert_eq(sandhi_headers_name_at(0, 0), 0, "headers: name_at on no block is 0");
+    assert_eq(sandhi_headers_value_at(0, 0), 0, "headers: value_at on no block is 0");
+    assert_eq(sandhi_headers_remove(0, "X"), 0, "headers: remove on no block is 0");
+    return 0;
+}
+
+# ================================================================
+# URLs and redirects (S4-14, S4-22, S4-12, S4-11 / V-rest-02)
+# ================================================================
+
+# S4-14: the host ran to ':', '/' or '?' only and any byte after a port ended
+# the URL, so other parsers saw another authority. Mutation: letting the scan
+# accept any byte after the port fails the "8080abc" row.
+fn test_url_authority() {
+    assert_eq(sandhi_url_parse("http://internal.corp:80@public.example/"), 0, "url: userinfo after a port is refused");
+    assert_eq(sandhi_url_parse("http://user@public.example/"), 0, "url: userinfo is refused");
+    assert_eq(sandhi_url_parse("http://host:8080abc/real/path"), 0, "url: junk after the port is refused");
+    assert_eq(sandhi_url_parse("http://[::1]junk/real"), 0, "url: junk after ']' is refused");
+    assert_eq(sandhi_url_parse("http://[evil.example]/"), 0, "url: brackets hold an IPv6 literal only");
+    assert_eq(sandhi_url_parse("http://a\\b/"), 0, "url: a backslash in the host is refused");
+    assert_eq(sandhi_url_parse("http://a\x01b/"), 0, "url: a control byte in the host is refused");
+    var u = sandhi_url_parse("http://public.example#.attacker.example/");
+    assert_neq(u, 0, "url: '#' ends the authority");
+    assert_streq(sandhi_url_host(u), "public.example", "url: so the host is public.example");
+    assert_streq(sandhi_url_path(u), "/", "url: and the path the default");
+    u = sandhi_url_parse("http://h/p#frag");
+    assert_streq(sandhi_url_path(u), "/p", "url: the fragment is not part of the path");
+    u = sandhi_url_parse("http://h/p?q=1#frag");
+    assert_streq(sandhi_url_query(u), "q=1", "url: nor of the query");
+    u = sandhi_url_parse("http://h:8080?x");
+    assert_eq(sandhi_url_port(u), 8080, "url: '?' right after the port");
+    assert_streq(sandhi_url_query(u), "x", "url: starts the query");
+    u = sandhi_url_parse("https://[2001:db8::1]:8443/a?b");
+    assert_streq(sandhi_url_host(u), "2001:db8::1", "url: bracketed host");
+    assert_eq(sandhi_url_port(u), 8443, "url: bracketed host, port");
+    assert_streq(sandhi_url_path(u), "/a", "url: bracketed host, path");
+    assert_neq(sandhi_url_parse("http://example.com"), 0, "url: no path still parses");
+    return 0;
+}
+
+fn _tc_loc(base, loc, want) {
+    var r = _sandhi_resolve_location(base, loc);
+    if (want == 0) { return r == 0; }
+    if (r == 0) { return 0; }
+    return streq(r, want);
+}
+
+# S4-22: only absolute URLs and '/' paths were resolved; '//host' went to the
+# current host and relative paths were not followed. Mutation: answering 0 for
+# a reference without a leading '/' fails the relative rows.
+fn test_location_rfc3986() {
+    assert_eq(_tc_loc("http://good.com/a", "//cdn.example.com/x", "http://cdn.example.com/x"), 1,
+      "loc: //host keeps the scheme");
+    assert_eq(_tc_loc("https://good.com/a", "//cdn.example.com/x", "https://cdn.example.com/x"), 1,
+      "loc: //host over https");
+    assert_eq(_tc_loc("http://good.com/a/b", "c", "http://good.com/a/c"), 1, "loc: a relative path merges");
+    assert_eq(_tc_loc("http://good.com/a/b", "?q=1", "http://good.com/a/b?q=1"), 1, "loc: a query-only reference");
+    assert_eq(_tc_loc("http://g/a", "/x#f", "http://g/x"), 1, "loc: the fragment is dropped");
+    assert_eq(_tc_loc("http://g/a/b/c", "../../x", "http://g/x"), 1, "loc: dot segments are removed");
+    assert_eq(_tc_loc("http://g/a/b/c", "./", "http://g/a/b/"), 1, "loc: ./ is the directory");
+    assert_eq(_tc_loc("http://g/a/b/c", "..", "http://g/a/"), 1, "loc: .. at the end keeps a slash");
+    assert_eq(_tc_loc("http://g/a", "/x/../y/./z", "http://g/y/z"), 1, "loc: an absolute path is cleaned");
+    assert_eq(_tc_loc("http://g/a", "/../../x", "http://g/x"), 1, "loc: .. never climbs above the root");
+    assert_eq(_tc_loc("http://g/a?y", "", "http://g/a?y"), 1, "loc: an empty reference is the base");
+    assert_eq(_tc_loc("https://g:8443/a/b", "c?d", "https://g:8443/a/c?d"), 1, "loc: port and query carry");
+    assert_eq(_tc_loc("http://g/a", "mailto:x@y", 0), 1, "loc: another scheme is not followed");
+    assert_eq(_tc_loc("http://g/a", "http:x", 0), 1, "loc: a scheme without an authority is not followed");
+    assert_eq(_tc_loc("http://g/a", "HTTPS://h/p#f", "HTTPS://h/p"), 1, "loc: an absolute URL is taken as it is");
+    return 0;
+}
+
+# S4-12: the redirect checks parsed both URLs on the global heap per hop.
+# Mutation: parsing with sandhi_url_parse in either check fails the first row.
+fn test_redirect_checks_keep_no_heap() {
+    var b = alloc_used();
+    var k = 0;
+    var same = 0;
+    while (k < 20) {
+        same = same + _sandhi_url_same_authority("http://a.example:8080/x?y", "http://a.example:8080/next");
+        _sandhi_url_is_https_downgrade("https://a.example/x", "http://b.example/y");
+        k = k + 1;
+    }
+    assert_eq(alloc_used() - b, 0, "redirect checks: nothing kept on the global heap");
+    assert_eq(same, 20, "redirect checks: same authority");
+    assert_eq(_sandhi_url_same_authority("http://a.com/", "http://a.com:80/x"), 1, "same authority: the default port");
+    assert_eq(_sandhi_url_same_authority("http://a.com/", "http://a.co/"), 0,
+      "same authority: a host prefix is another host");
+    assert_eq(_sandhi_url_same_authority("http://a.com/", "http://a.com:81/"), 0, "same authority: another port");
+    assert_eq(_sandhi_url_same_authority("http://a.com/", "ftp://a.com/"), 0,
+      "same authority: an unparseable URL is not the same");
+    assert_eq(_sandhi_url_is_https_downgrade("https://a/", "http://a/"), 1, "downgrade: https to http");
+    assert_eq(_sandhi_url_is_https_downgrade("https://a/", "https://b/"), 0, "downgrade: https to https");
+    return 0;
+}
+
+fn _tc_bytes_are(p, want, n) {
+    return memeq(p, want, n);
+}
+
+# S4-11 / V-rest-02: an IPv6 literal was looked up in DNS, and Host and a
+# relative redirect came out unbracketed. Mutation: dropping the literal fast
+# path in `_sandhi_client_resolve_v6_a` fails the resolve rows.
+fn test_ipv6_literal() {
+    var b[16];
+    var w[16];
+    memset(&w, 0, 16);
+    store8(&w + 15, 1);
+    assert_eq(_sandhi_net_parse_ipv6("::1", &b), 0, "v6: ::1 parses");
+    assert_eq(_tc_bytes_are(&b, &w, 16), 1, "v6: ::1 is 0...01");
+    memset(&w, 0, 16);
+    store8(&w, 0x20); store8(&w + 1, 0x01); store8(&w + 2, 0x0d); store8(&w + 3, 0xb8); store8(&w + 15, 1);
+    assert_eq(_sandhi_net_parse_ipv6("2001:db8::1", &b), 0, "v6: 2001:db8::1 parses");
+    assert_eq(_tc_bytes_are(&b, &w, 16), 1, "v6: 2001:db8::1 bytes");
+    memset(&w, 0, 16);
+    store8(&w + 10, 0xff); store8(&w + 11, 0xff);
+    store8(&w + 12, 1); store8(&w + 13, 2); store8(&w + 14, 3); store8(&w + 15, 4);
+    assert_eq(_sandhi_net_parse_ipv6("::ffff:1.2.3.4", &b), 0, "v6: an embedded IPv4 tail parses");
+    assert_eq(_tc_bytes_are(&b, &w, 16), 1, "v6: ::ffff:1.2.3.4 bytes");
+    assert_eq(_sandhi_net_parse_ipv6("1:2:3:4:5:6:7:8", &b), 0, "v6: eight groups parse");
+    assert_eq(load8(&b + 15), 8, "v6: the last group");
+    assert_eq(_sandhi_net_parse_ipv6("1:2:3:4:5:6:7::", &b), 0, "v6: :: standing for one group");
+    assert_eq(_sandhi_net_parse_ipv6("1:2:3", &b), 0 - 1, "v6: too few groups");
+    assert_eq(_sandhi_net_parse_ipv6("1::2::3", &b), 0 - 1, "v6: two ::");
+    assert_eq(_sandhi_net_parse_ipv6(":::", &b), 0 - 1, "v6: :::");
+    assert_eq(_sandhi_net_parse_ipv6("fe80::1%eth0", &b), 0 - 1, "v6: a zone");
+    assert_eq(_sandhi_net_parse_ipv6("12345::", &b), 0 - 1, "v6: a five-digit group");
+    assert_eq(_sandhi_net_parse_ipv6("1:2:3:4:5:6:7:8:9", &b), 0 - 1, "v6: nine groups");
+    assert_eq(_sandhi_net_parse_ipv6("1:2:3:4:5:6:7:8::", &b), 0 - 1, "v6: eight groups and ::");
+    assert_eq(_sandhi_net_parse_ipv6("1:", &b), 0 - 1, "v6: a trailing ':'");
+    assert_eq(_sandhi_net_parse_ipv6("", &b), 0 - 1, "v6: empty");
+    var a = arena_allocator(65536);
+    assert_streq(_sandhi_client_host_header_a(a, sandhi_url_parse("http://[::1]:8080/")), "[::1]:8080",
+      "v6 Host: bracketed with the port");
+    assert_streq(_sandhi_client_host_header_a(a, sandhi_url_parse("https://[2001:db8::1]/")), "[2001:db8::1]",
+      "v6 Host: bracketed on the default port");
+    assert_streq(_sandhi_client_host_header_a(a, sandhi_url_parse("http://h.example:8080/")), "h.example:8080",
+      "Host: a name keeps no brackets");
+    var loc = _sandhi_resolve_location("http://[::1]:8080/a", "/b");
+    assert_streq(loc, "http://[::1]:8080/b", "v6 redirect: the base keeps its brackets");
+    assert_neq(sandhi_url_parse(loc), 0, "v6 redirect: and parses");
+    var t0 = clock_now_ms();
+    assert_eq(_sandhi_client_resolve_a(a, "::1"), 0 - 1, "v6 resolve: no v4 address, no lookup");
+    assert_eq(_sandhi_client_resolve_dl_a(a, "::1", 0), 0 - 1, "v6 resolve: the deadline form too");
+    var v = _sandhi_client_resolve_v6_a(a, "::1");
+    assert_neq(v, 0, "v6 resolve: the literal is the address");
+    if (v != 0) { assert_eq(load8(v + 15), 1, "v6 resolve: ::1"); }
+    assert_neq(_sandhi_client_resolve_v6_dl_a(a, "2001:db8::5", 0), 0, "v6 resolve: the deadline form too");
+    assert_eq(_sandhi_client_resolve_v6_a(a, "1:2:3"), 0, "v6 resolve: a malformed literal is no address");
+    assert(clock_now_ms() - t0 < 500, "v6 resolve: without a DNS round trip");
+    return 0;
+}
+
+# ================================================================
+# Resolver (S4-10, S4-26, S4-23)
+# ================================================================
+
+# S4-10: the first nameserver line was taken whatever it held, and only the
+# first 4,095 bytes were read. Mutation: answering the parse of the first
+# nameserver line fails the first row.
+fn test_resolv_conf_scan() {
+    var path = "_t_client_rc.tmp";
+    var c1 = "nameserver ::1\nnameserver 127.0.0.1\n";
+    if (_tc_write_file(path, c1, strlen(c1)) == 0) {
+        assert_eq(1, 1, "resolv.conf: cannot write a temp file — skipped");
+        return 0;
+    }
+    assert_eq(_sandhi_resolve_nameserver_in(path), 0x0100007F, "resolv.conf: an IPv6 nameserver first is skipped");
+    var c2 = "nameserver fe80::1%eth0\nnameserver 10.0.0.2\n";
+    _tc_write_file(path, c2, strlen(c2));
+    assert_eq(_sandhi_resolve_nameserver_in(path), 0x0200000A, "resolv.conf: a scoped one too");
+    var big = alloc(8192);
+    var o = 0;
+    var k = 0;
+    while (k < 6) {
+        store8(big + o, 35);
+        memset(big + o + 1, 99, 899);
+        store8(big + o + 900, 10);
+        o = o + 901;
+        k = k + 1;
+    }
+    o = _tc_cat(big, o, "nameserver 10.0.0.2\n");
+    _tc_write_file(path, big, o);
+    assert_eq(_sandhi_resolve_nameserver_in(path), 0x0200000A,
+      "resolv.conf: a nameserver past 5 KB of comments is read");
+    var c3 = "search example\n";
+    _tc_write_file(path, c3, strlen(c3));
+    assert_eq(_sandhi_resolve_nameserver_in(path), 0 - 1, "resolv.conf: none");
+    sys_unlink(path);
+    return 0;
+}
+
+# S4-26: `localhost` went to DNS, /etc/hosts was never read, and the name
+# compare took 176 B from `a` per record. Mutation: dropping the localhost step
+# fails the first row.
+fn test_resolver_local_names() {
+    var none = "_t_client_nohosts.tmp";
+    assert_eq(_sandhi_resolve_local_ipv4("localhost", none), INADDR_LOOPBACK(), "local: localhost");
+    assert_eq(_sandhi_resolve_local_ipv4("api.localhost", none), INADDR_LOOPBACK(), "local: *.localhost");
+    assert_eq(_sandhi_resolve_local_ipv4("LOCALHOST.", none), INADDR_LOOPBACK(), "local: any case, a trailing dot");
+    assert_eq(_sandhi_resolve_local_ipv4("localhostx", none), 0 - 1, "local: another name");
+    var path = "_t_client_hosts.tmp";
+    var hs = "# hosts\n10.1.2.3 svc.internal alias\n";
+    if (_tc_write_file(path, hs, strlen(hs)) == 1) {
+        assert_eq(_sandhi_resolve_local_ipv4("svc.internal", path), 0x0302010A, "local: a hosts entry");
+        assert_eq(_sandhi_resolve_local_ipv4("alias", path), 0x0302010A, "local: its alias");
+        assert_eq(_sandhi_resolve_local_ipv4("other.internal", path), 0 - 1, "local: a name it does not hold");
+        sys_unlink(path);
+    }
+    var t0 = clock_now_ms();
+    assert_eq(sandhi_resolve_ipv4("localhost"), INADDR_LOOPBACK(), "resolve: localhost without a query");
+    #ifndef CYRIUS_TARGET_WIN
+    var a = arena_allocator(4096);
+    var v6 = sandhi_resolve_ipv6_a(a, "localhost");
+    assert_neq(v6, 0, "resolve v6: localhost");
+    if (v6 != 0) { assert_eq(load8(v6 + 15), 1, "resolve v6: is ::1"); }
+    #endif
+    assert(clock_now_ms() - t0 < 500, "resolve: localhost answers at once");
+    return 0;
+}
+
+# A reply to the query q[0, n) into `r`: A 10.9.8.7 for its question, or, with
+# `other` 1, the same TXID answering A 6.6.6.6 for the question evil.example.
+fn _tc_dns_reply(q, n, r, other) {
+    var w = n;
+    if (other == 0) {
+        memcpy(r, q, n);
+    } else {
+        memcpy(r, q, 12);
+        var nm = "\x04evil\x07example\x00";
+        memcpy(r + 12, nm, 14);
+        store8(r + 26, 0); store8(r + 27, 1); store8(r + 28, 0); store8(r + 29, 1);
+        w = 30;
+    }
+    store8(r + 2, 0x81); store8(r + 3, 0x80);
+    store8(r + 4, 0); store8(r + 5, 1); store8(r + 6, 0); store8(r + 7, 1);
+    store8(r + 8, 0); store8(r + 9, 0); store8(r + 10, 0); store8(r + 11, 0);
+    store8(r + w, 0xC0); store8(r + w + 1, 0x0C);
+    store8(r + w + 2, 0); store8(r + w + 3, 1); store8(r + w + 4, 0); store8(r + w + 5, 1);
+    store8(r + w + 6, 0); store8(r + w + 7, 0); store8(r + w + 8, 0); store8(r + w + 9, 60);
+    store8(r + w + 10, 0); store8(r + w + 11, 4);
+    if (other == 0) {
+        store8(r + w + 12, 10); store8(r + w + 13, 9); store8(r + w + 14, 8); store8(r + w + 15, 7);
+    } else {
+        store8(r + w + 12, 6); store8(r + w + 13, 6); store8(r + w + 14, 6); store8(r + w + 15, 6);
+    }
+    return w + 16;
+}
+
+# S4-23: the reply's question was never compared with the query. Mutation:
+# skipping the question compare in `_sandhi_resolve_is_reply` fails the
+# "another question" row.
+fn test_dns_reply_matching() {
+    var q[512];
+    var r[512];
+    var qlen = _sandhi_resolve_build_query(0x1234, "svc.example", &q);
+    var rl = _tc_dns_reply(&q, qlen, &r, 0);
+    assert_eq(_sandhi_resolve_is_reply(&r, rl, &q, qlen), 1, "dns: the reply to the query");
+    assert_eq(_sandhi_resolve_parse_response_a(default_alloc(), &r, rl, 0x1234), 0x0708090A, "dns: answers 10.9.8.7");
+    store8(&r + 14, 86);
+    assert_eq(_sandhi_resolve_is_reply(&r, rl, &q, qlen), 1, "dns: the question echoed in another case");
+    store8(&r + 14, 118);
+    store8(&r + 2, 0x01);
+    assert_eq(_sandhi_resolve_is_reply(&r, rl, &q, qlen), 0, "dns: QR clear is not a reply");
+    store8(&r + 2, 0x89);
+    assert_eq(_sandhi_resolve_is_reply(&r, rl, &q, qlen), 0, "dns: opcode 1 is not the reply");
+    store8(&r + 2, 0x81);
+    store8(&r + 1, 0x35);
+    assert_eq(_sandhi_resolve_is_reply(&r, rl, &q, qlen), 0, "dns: another TXID is not the reply");
+    var rl2 = _tc_dns_reply(&q, qlen, &r, 1);
+    assert_eq(_sandhi_resolve_is_reply(&r, rl2, &q, qlen), 0, "dns: an answer to another question is not the reply");
+    assert_eq(_sandhi_resolve_is_reply(&r, 11, &q, qlen), 0, "dns: a short datagram is not the reply");
+    var b = alloc_used();
+    rl = _tc_dns_reply(&q, qlen, &r, 0);
+    _sandhi_resolve_parse_response_a(default_alloc(), &r, rl, 0x1234);
+    assert_eq(alloc_used() - b, 0, "dns: the A parse keeps nothing on the global heap");
+    return 0;
+}
+
+# ================================================================
+# Live: the exchanges against the scripted server
+# ================================================================
+
+# The arena bytes one POST of "data" to `path` with options `o` uses (1 MiB
+# arena).
+fn _tc_post_used(path, o) {
+    var a = arena_allocator(1048576);
+    sandhi_http_post_opts_a(a, _tc_url(_tc_port, path), 0, "data", 4, o);
+    return arena_used(allocator_state(a));
+}
+
+# POST "data" to `path` with options `o` through a fixed arena of each size
+# lo..hi step st: the sizes the server saw the request more than once for.
+# Adds the OK answers to stat[0] and the others to stat[8].
+fn _tc_post_sweep(path, lo, hi, st, o, stat) {
+    var url = _tc_url(_tc_port, path);
+    var dups = 0;
+    var s = lo;
+    while (s <= hi) {
+        var c0 = atomic_load(&_tc_count);
+        var r = sandhi_http_post_opts_a(arena_allocator(s), url, 0, "data", 4, o);
+        _tc_barrier();
+        if (atomic_load(&_tc_count) - c0 > 1) { dups = dups + 1; }
+        if (sandhi_http_err_kind(r) == SANDHI_OK) {
+            store64(stat, load64(stat) + 1);
+        } else {
+            store64(stat + 8, load64(stat + 8) + 1);
+        }
+        s = s + st;
+    }
+    return dups;
+}
+
+# S3-01 / S4-01 (P1): a response that did not fit in `a` came back 0, which the
+# retry loop took for "the reused conn failed": the POST the server had
+# answered was sent again. Swept across the arena sizes where the response
+# stops fitting, buffered and pooled. With `max_response_bytes` 64 the receive
+# buffer a second send needs (72 bytes) still fits where the refusal does not,
+# so that sweep is the one that sees a second send; the others pin the larger
+# shapes. Mutation: looping on `resp == 0` instead of the exchange's `again`
+# cell fails the 64-byte rows.
+fn test_no_resend_on_oom() {
+    var th = _tc_start(24501);
+    if (th == 0) { assert_eq(1, 1, "no resend: loopback or threads unavailable — skipped"); return 0; }
+    var stat[16];
+    store64(&stat, 0);
+    store64(&stat + 8, 0);
+    var o = sandhi_http_options_new();
+    var u1 = _tc_post_used("/count", o);
+    assert_eq(_tc_post_sweep("/count", u1 - 400, u1 + 16, 8, o, &stat), 0,
+      "no resend: a POST whose 100-byte response did not fit is sent once");
+    var u2 = _tc_post_used("/big", o);
+    assert_eq(_tc_post_sweep("/big", u2 - 41000, u2 + 64, 256, o, &stat), 0,
+      "no resend: a POST whose 40,000-byte response did not fit is sent once");
+    var om = sandhi_http_options_new();
+    sandhi_http_options_max_response_bytes(om, 64);
+    var u3 = _tc_post_used("/count", om);
+    assert_eq(_tc_post_sweep("/count", u3 - 600, u3 + 16, 8, om, &stat), 0,
+      "no resend: with a 64-byte cap, a refusal that did not fit is not a resend");
+    var p = sandhi_http_pool_new(4, 60000);
+    var op = sandhi_http_options_new();
+    sandhi_http_options_pool(op, p);
+    var u4 = _tc_post_used("/big", op);
+    assert_eq(_tc_post_sweep("/big", u4 - 41000, u4 + 64, 256, op, &stat), 0,
+      "no resend: pooled, the same");
+    sandhi_http_options_max_response_bytes(op, 64);
+    var u5 = _tc_post_used("/count", op);
+    assert_eq(_tc_post_sweep("/count", u5 - 600, u5 + 16, 8, op, &stat), 0,
+      "no resend: pooled with a 64-byte cap, the same");
+    sandhi_http_pool_close(p);
+    assert(load64(&stat) > 0, "no resend: the sizes that fit answer OK");
+    assert(load64(&stat + 8) > 0, "no resend: the sweep crossed sizes that do not");
+    _tc_end(th);
+    return 0;
+}
+
+# S4-16 live: a method holding a request line put a second request on the wire.
+fn test_method_injection_live() {
+    var th = _tc_start(24502);
+    if (th == 0) { assert_eq(1, 1, "method live: loopback or threads unavailable — skipped"); return 0; }
+    var c0 = atomic_load(&_tc_count);
+    var r = sandhi_http_request_auto("GET /a HTTP/1.1\r\nHost: x\r\n\r\nDELETE", _tc_url(24502, "/x"), 0, 0, 0, 0);
+    _tc_barrier();
+    assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_PARSE, "method live: PARSE");
+    assert_eq(atomic_load(&_tc_count) - c0, 0, "method live: and nothing reached the server");
+    _tc_end(th);
+    return 0;
+}
+
+var _tc_sink_buf = 0;
+var _tc_sink_n = 0;
+
+fn _tc_sink(ctx, p, n) {
+    if (_tc_sink_n + n > 4096) { return 0 - 1; }
+    memcpy(_tc_sink_buf + _tc_sink_n, p, n);
+    _tc_sink_n = _tc_sink_n + n;
+    store8(_tc_sink_buf + _tc_sink_n, 0);
+    return 1;
+}
+
+# S4-05 / S6-09 live: `Transfer-Encoding: Chunked` put the chunk framing in the
+# body (buffered and pooled) and in a download's file.
+fn test_te_case_live() {
+    var th = _tc_start(24503);
+    if (th == 0) { assert_eq(1, 1, "TE live: loopback or threads unavailable — skipped"); return 0; }
+    var url = _tc_url(24503, "/te-case");
+    var r = sandhi_http_get(url, 0);
+    assert_eq(sandhi_http_err_kind(r), SANDHI_OK, "TE live: OK");
+    assert_streq(sandhi_http_body(r), "hello", "TE live: the body is decoded");
+    var p = sandhi_http_pool_new(4, 60000);
+    var o = sandhi_http_options_new();
+    sandhi_http_options_pool(o, p);
+    sandhi_http_options_total_ms(o, 3000);
+    r = sandhi_http_get_opts(url, 0, o);
+    assert_streq(sandhi_http_body(r), "hello", "TE live: pooled, decoded at the terminal chunk");
+    assert_eq(sandhi_http_pool_idle_count(p), 1, "TE live: and the conn is pooled");
+    sandhi_http_pool_close(p);
+    _tc_sink_buf = alloc(4097);
+    _tc_sink_n = 0;
+    var d = sandhi_http_download_sink(url, &_tc_sink, 0, 0);
+    assert_eq(sandhi_download_err(d), SANDHI_OK, "TE live: download OK");
+    assert_eq(_tc_sink_n, 5, "TE live: the download writes the 5 body bytes");
+    _tc_end(th);
+    return 0;
+}
+
+# S4-06 live: HEAD and 304 with `Transfer-Encoding: chunked` were PROTOCOL.
+fn test_bodiless_live() {
+    var th = _tc_start(24504);
+    if (th == 0) { assert_eq(1, 1, "bodiless live: loopback or threads unavailable — skipped"); return 0; }
+    var r = sandhi_http_head(_tc_url(24504, "/head-te"), 0);
+    assert_eq(sandhi_http_err_kind(r), SANDHI_OK, "HEAD live: OK");
+    assert_eq(sandhi_http_status(r), 200, "HEAD live: 200");
+    assert_eq(sandhi_http_body_len(r), 0, "HEAD live: no body");
+    r = sandhi_http_get(_tc_url(24504, "/304-te"), 0);
+    assert_eq(sandhi_http_err_kind(r), SANDHI_OK, "304 live: OK");
+    assert_eq(sandhi_http_status(r), 304, "304 live: 304");
+    var p = sandhi_http_pool_new(4, 60000);
+    var o = sandhi_http_options_new();
+    sandhi_http_options_pool(o, p);
+    sandhi_http_options_total_ms(o, 3000);
+    r = sandhi_http_request_auto("HEAD", _tc_url(24504, "/head-te"), 0, 0, 0, o);
+    assert_eq(sandhi_http_status(r), 200, "HEAD pooled: 200");
+    assert_eq(sandhi_http_pool_idle_count(p), 1, "HEAD pooled: the conn is pooled");
+    r = sandhi_http_get_opts(_tc_url(24504, "/304-te"), 0, o);
+    assert_eq(sandhi_http_status(r), 304, "304 pooled: 304 on the reused conn");
+    assert_eq(sandhi_http_err_kind(r), SANDHI_OK, "304 pooled: OK");
+    sandhi_http_pool_close(p);
+    _tc_end(th);
+    return 0;
+}
+
+# S1-08 live: `Content-Length: 18446744073709551621` and 10,000 bytes came back
+# OK with a 5-byte body.
+fn test_content_length_live() {
+    var th = _tc_start(24505);
+    if (th == 0) { assert_eq(1, 1, "CL live: loopback or threads unavailable — skipped"); return 0; }
+    var o = sandhi_http_options_new();
+    sandhi_http_options_total_ms(o, 3000);
+    var r = sandhi_http_get_opts(_tc_url(24505, "/clen-wrap"), 0, o);
+    assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_PROTOCOL, "CL live: PROTOCOL");
+    var p = sandhi_http_pool_new(4, 60000);
+    sandhi_http_options_pool(o, p);
+    r = sandhi_http_get_opts(_tc_url(24505, "/clen-wrap"), 0, o);
+    assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_PROTOCOL, "CL live: pooled, PROTOCOL");
+    assert_eq(sandhi_http_pool_idle_count(p), 0, "CL live: and the conn is not pooled");
+    sandhi_http_pool_close(p);
+    _tc_end(th);
+    return 0;
+}
+
+# S4-19 live: a Location sent only as a trailer was followed.
+fn test_trailer_location_live() {
+    var th = _tc_start(24506);
+    if (th == 0) { assert_eq(1, 1, "trailer live: loopback or threads unavailable — skipped"); return 0; }
+    var o = sandhi_http_options_new();
+    sandhi_http_options_follow_redirects(o, 1);
+    var c0 = atomic_load(&_tc_count);
+    var r = sandhi_http_get_opts(_tc_url(24506, "/trailer"), 0, o);
+    _tc_barrier();
+    assert_eq(sandhi_http_status(r), 302, "trailer live: the 302 is not followed");
+    assert_eq(atomic_load(&_tc_count) - c0, 1, "trailer live: no request for the trailer's Location");
+    _tc_end(th);
+    return 0;
+}
+
+# S4-20: a server that closed without a byte of response was PROTOCOL, which
+# the retry verbs never retry. Mutation: parsing the empty buffer again fails
+# the first row.
+fn test_empty_reply_is_connect() {
+    var th = _tc_start(24507);
+    if (th == 0) { assert_eq(1, 1, "empty reply: loopback or threads unavailable — skipped"); return 0; }
+    var url = _tc_url(24507, "/empty");
+    var r = sandhi_http_get(url, 0);
+    assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_CONNECT, "empty reply: CONNECT");
+    var p = sandhi_http_pool_new(4, 60000);
+    var o = sandhi_http_options_new();
+    sandhi_http_options_pool(o, p);
+    r = sandhi_http_get_opts(url, 0, o);
+    assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_CONNECT, "empty reply: pooled, CONNECT");
+    sandhi_http_pool_close(p);
+    var rp = sandhi_retry_new();
+    sandhi_retry_max_attempts(rp, 3);
+    sandhi_retry_initial_backoff_ms(rp, 1);
+    sandhi_retry_max_backoff_ms(rp, 2);
+    var c0 = atomic_load(&_tc_count);
+    r = sandhi_http_get_retry(url, 0, 0, rp);
+    _tc_barrier();
+    assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_CONNECT, "empty reply: retried to the end, CONNECT");
+    assert_eq(atomic_load(&_tc_count) - c0, 3, "empty reply: the retry verb sent it three times");
+    _tc_end(th);
+    return 0;
+}
+
+# S4-12 live: following a redirect kept the four URL parses of each hop on the
+# global heap, whatever allocator the request had.
+fn test_redirect_heap_flat() {
+    var th = _tc_start(24508);
+    if (th == 0) { assert_eq(1, 1, "redirect heap: loopback or threads unavailable — skipped"); return 0; }
+    var a = arena_allocator_growable(65536);
+    var o = sandhi_http_options_new();
+    sandhi_http_options_follow_redirects(o, 1);
+    sandhi_http_options_max_hops(o, 1);
+    var url = _tc_url(24508, "/302");
+    var r = sandhi_http_get_opts_a(a, url, 0, o);
+    assert_eq(sandhi_http_status(r), 200, "redirect heap: the 302 is followed to /next");
+    reset_via(a);
+    var b = alloc_used();
+    var ok = 0;
+    var k = 0;
+    while (k < 20) {
+        if (sandhi_http_status(sandhi_http_get_opts_a(a, url, 0, o)) == 200) { ok = ok + 1; }
+        reset_via(a);
+        k = k + 1;
+    }
+    assert_eq(ok, 20, "redirect heap: 20 followed requests answer 200");
+    assert_eq(alloc_used() - b, 0, "redirect heap: and keep nothing on the global heap");
+    _tc_end(th);
+    return 0;
+}
+
+# ================================================================
+# Live: IPv6 literal, DNS responder, 0-RTT status
+# ================================================================
+
+var _tc_v6_lfd = 0 - 1;
+var _tc_v6_head = 0;
+
+fn _tc_v6_server(arg) {
+    if (fd_wait_ready(_tc_v6_lfd, 0, 3000) != 1) { return 0; }
+    var at, cfd = sock_accept(_tc_v6_lfd);
+    if (is_err_result(at) == 1) { return 0; }
+    _sandhi_conn_set_timeout_ms(cfd, 2000, _SANDHI_SO_RCVTIMEO);
+    var have = 0;
+    while (have < 1024) {
+        var rt, n = sock_recv(cfd, _tc_v6_head + have, 1024 - have);
+        if (is_err_result(rt) == 1 || n <= 0) { break; }
+        have = have + n;
+        store8(_tc_v6_head + have, 0);
+        if (strstr(_tc_v6_head, "\r\n\r\n") >= 0) { break; }
+    }
+    _tc_send(cfd, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+    sock_close(cfd);
+    return 0;
+}
+
+# S4-11 live: `http://[::1]:P/` was sent to DNS and failed DISCOVERY.
+fn test_ipv6_literal_live() {
+    if (THREADS_CONCURRENT != 1) { assert_eq(1, 1, "v6 live: threads unavailable — skipped"); return 0; }
+    var fd = sys_socket(AF_INET6, 1, 0);
+    if (fd < 0) { assert_eq(1, 1, "v6 live: no IPv6 socket — skipped"); return 0; }
+    sock_reuse(fd);
+    var one[16];
+    memset(&one, 0, 16);
+    store8(&one + 15, 1);
+    var sa = sockaddr_in6(&one, 24540);
+    if (sa == 0 || sys_bind(fd, sa, 28) < 0 || sys_listen(fd, 4) < 0) {
+        sock_close(fd);
+        assert_eq(1, 1, "v6 live: no IPv6 loopback — skipped");
+        return 0;
+    }
+    _tc_v6_lfd = fd;
+    _tc_v6_head = alloc(1025);
+    store8(_tc_v6_head, 0);
+    var th = thread_create(&_tc_v6_server, 0);
+    var t0 = clock_now_ms();
+    var r = sandhi_http_get("http://[::1]:24540/v6", 0);
+    var ms = clock_now_ms() - t0;
+    thread_join(th);
+    sock_close(fd);
+    assert_eq(sandhi_http_err_kind(r), SANDHI_OK, "v6 live: the literal is dialled");
+    assert_eq(sandhi_http_status(r), 200, "v6 live: 200");
+    assert(strstr(_tc_v6_head, "\r\nHost: [::1]:24540\r\n") >= 0, "v6 live: Host is bracketed");
+    assert(ms < 2000, "v6 live: with no DNS wait");
+    return 0;
+}
+
+var _tc_dns_fd = 0 - 1;
+var _tc_dns_mode = 0;
+var _tc_dns_n = 0;
+
+# Answer one query on `_tc_dns_fd`. Mode 1 sends a datagram with a wrong TXID
+# first; mode 2 drops the first query; mode 3 answers another question.
+fn _tc_dns_server(arg) {
+    var q[512];
+    var r[512];
+    var sa[128];
+    var sl[8];
+    var end = clock_now_ms() + 5000;
+    var answered = 0;
+    while (answered == 0 && clock_now_ms() < end) {
+        if (fd_wait_ready(_tc_dns_fd, 0, 100) == 1) {
+            store64(&sl, 128);
+            var n = sys_recvfrom(_tc_dns_fd, &q, 512, 0, &sa, &sl);
+            if (n > 12) {
+                _tc_dns_n = _tc_dns_n + 1;
+                var salen = load64(&sl) & 0xFFFFFFFF;
+                if (_tc_dns_mode != 2 || _tc_dns_n > 1) {
+                    if (_tc_dns_mode == 1) {
+                        var fl = _tc_dns_reply(&q, n, &r, 0);
+                        store8(&r + 1, load8(&r + 1) ^ 0xFF);
+                        sys_sendto(_tc_dns_fd, &r, fl, 0, &sa, salen);
+                        sleep_ms(30);
+                    }
+                    var other = 0;
+                    if (_tc_dns_mode == 3) { other = 1; }
+                    var rl = _tc_dns_reply(&q, n, &r, other);
+                    sys_sendto(_tc_dns_fd, &r, rl, 0, &sa, salen);
+                    answered = 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+# Look svc.example.test up against the responder in `mode`, waiting `tmo` ms:
+# the address, or -2 when the fixture is unavailable.
+fn _tc_dns_run(mode, tmo) {
+    var ft, fd = udp_socket();
+    if (is_err_result(ft) == 1) { return 0 - 2; }
+    if (is_err_result(sock_bind(fd, INADDR_LOOPBACK(), 24530)) == 1) { sock_close(fd); return 0 - 2; }
+    _tc_dns_fd = fd;
+    _tc_dns_mode = mode;
+    _tc_dns_n = 0;
+    var th = thread_create(&_tc_dns_server, 0);
+    var a = arena_allocator(65536);
+    var v = _sandhi_resolve_ipv4_query_ns_a(a, "svc.example.test", 0x1234, tmo, INADDR_LOOPBACK(), 24530);
+    thread_join(th);
+    sock_close(fd);
+    return v;
+}
+
+# S4-15 / S4-23 live: one datagram that was not the reply failed the lookup, a
+# lost query was never sent again, and an answer to another question was
+# taken. Mutation: returning the first datagram read fails the mode 1 row.
+fn test_dns_lookup_live() {
+    #ifdef CYRIUS_TARGET_WIN
+    assert_eq(1, 1, "dns live: Windows looks names up with the system resolver — skipped");
+    return 0;
+    #endif
+    if (THREADS_CONCURRENT != 1) { assert_eq(1, 1, "dns live: threads unavailable — skipped"); return 0; }
+    var v = _tc_dns_run(0, 2000);
+    if (v == 0 - 2) { assert_eq(1, 1, "dns live: no loopback UDP — skipped"); return 0; }
+    assert_eq(v, 0x0708090A, "dns live: the answer");
+    assert_eq(_tc_dns_run(1, 2000), 0x0708090A, "dns live: a wrong-TXID datagram first is dropped");
+    var t0 = clock_now_ms();
+    assert_eq(_tc_dns_run(2, 2000), 0x0708090A, "dns live: a lost query is sent again");
+    assert(clock_now_ms() - t0 < 1900, "dns live: within the lookup's time");
+    assert_eq(_tc_dns_run(3, 600), 0 - 1, "dns live: an answer to another question is refused");
+    return 0;
+}
+
+var _tc_ed_lfd = 0 - 1;
+var _tc_ed_got = 0;
+
+# Answer the conn's first request at once (the early data's), then read the
+# second request and answer it.
+fn _tc_ed_server(arg) {
+    if (fd_wait_ready(_tc_ed_lfd, 0, 3000) != 1) { return 0; }
+    var at, cfd = sock_accept(_tc_ed_lfd);
+    if (is_err_result(at) == 1) { return 0; }
+    _tc_send(cfd, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none");
+    _sandhi_conn_set_timeout_ms(cfd, 1000, _SANDHI_SO_RCVTIMEO);
+    var have = 0;
+    while (have < 1024) {
+        var rt, n = sock_recv(cfd, _tc_ed_got + have, 1024 - have);
+        if (is_err_result(rt) == 1 || n <= 0) { break; }
+        have = have + n;
+        store8(_tc_ed_got + have, 0);
+        if (strstr(_tc_ed_got, "\r\n\r\n") >= 0) { break; }
+    }
+    if (have > 0) { _tc_send(cfd, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ntwo"); }
+    sleep_ms(50);
+    sock_close(cfd);
+    return 0;
+}
+
+# S3-11 / S4-09: a pooled conn kept its 0-RTT ACCEPTED status, so every later
+# request on it sent only its body. Mutation: not clearing the status in
+# `_sandhi_http_exchange_io_a` fails the first two rows.
+fn test_pooled_0rtt_status_used_once() {
+    if (THREADS_CONCURRENT != 1) { assert_eq(1, 1, "0-RTT pooled: threads unavailable — skipped"); return 0; }
+    _tc_ed_lfd = _tc_listen(24520);
+    if (_tc_ed_lfd < 0) { assert_eq(1, 1, "0-RTT pooled: loopback unavailable — skipped"); return 0; }
+    _tc_ed_got = alloc(1025);
+    store8(_tc_ed_got, 0);
+    var th = thread_create(&_tc_ed_server, 0);
+    var ct, cfd = tcp_socket();
+    sock_connect(cfd, INADDR_LOOPBACK(), 24520);
+    var conn = _tc_plain_conn(cfd, TLS_EARLY_DATA_ACCEPTED);
+    var a = arena_allocator(1048576);
+    var p = sandhi_http_pool_new(2, 60000);
+    var req1 = _sandhi_client_build_request_va(a, "GET", "/one", "127.0.0.1:24520", 0, 0, 1);
+    var r1 = _sandhi_http_exchange_keepalive_a(a, conn, req1, 0, 0, 0, 2000, 2000, 0, p,
+      "127.0.0.1", 24520, 0, 0, 1);
+    assert_streq(sandhi_http_body(r1), "one", "0-RTT pooled: the early-data request is answered");
+    assert_eq(sandhi_conn_0rtt_status(conn), TLS_EARLY_DATA_NOT_SENT, "0-RTT pooled: the status is used once");
+    var c2 = _sandhi_pool_take(p, "127.0.0.1", 24520, 0);
+    assert_eq(c2, conn, "0-RTT pooled: the conn was pooled");
+    var body = "GET /smuggled HTTP/1.1\r\nHost: x\r\n\r\n";
+    var req2 = _sandhi_client_build_request_va(a, "POST", "/two", "127.0.0.1:24520", 0, strlen(body), 1);
+    var r2 = 0;
+    if (c2 != 0) {
+        r2 = _sandhi_http_exchange_keepalive_a(a, c2, req2, body, strlen(body), 0, 2000, 2000, 0, p,
+          "127.0.0.1", 24520, 0, 1, 0);
+    }
+    thread_join(th);
+    sock_close(_tc_ed_lfd);
+    sandhi_http_pool_close(p);
+    assert_eq(memeq(_tc_ed_got, "POST /two ", 10), 1,
+      "0-RTT pooled: the next request's line goes out, not only its body");
+    assert_streq(sandhi_http_body(r2), "two", "0-RTT pooled: and is answered");
+    return 0;
+}
+
+# ================================================================
+# Runner
+# ================================================================
+
+# S3-10: with no total_ms a negative read_ms, write_ms or connect_ms came back
+# from the clamp as itself, the -1 "deadline passed" value, so a fresh request
+# failed as TIMEOUT before it connected. Mutation: returning `raw_ms` as is
+# when there is no deadline fails the row.
+fn test_negative_timeouts_live() {
+    var th = _tc_start(24509);
+    if (th == 0) { assert_eq(1, 1, "negative timeouts: loopback or threads unavailable — skipped"); return 0; }
+    var o = sandhi_http_options_new();
+    sandhi_http_options_read_ms(o, 0 - 1);
+    sandhi_http_options_write_ms(o, 0 - 1);
+    sandhi_http_options_connect_ms(o, 0 - 1);
+    var r = sandhi_http_get_opts(_tc_url(24509, "/x"), 0, o);
+    assert_eq(sandhi_http_err_kind(r), SANDHI_OK, "negative timeouts: a fresh request is sent");
+    assert_eq(sandhi_http_status(r), 200, "negative timeouts: and answered");
+    _tc_end(th);
+    return 0;
+}
+
+var _tc_ev = 0;
+
+fn _tc_on_event(ctx, ev) {
+    _tc_ev = _tc_ev + 1;
+    return 1;
+}
+
+# S7-18 / S4-16: the stream and the `_auto` verbs took a method that is not a
+# token. The stream refused it only once its request failed to build, as
+# INTERNAL; with a pool, the `_auto` verbs opened the h2 promotion's TLS
+# connection before the HTTP/1.1 request line refused it. Both are PARSE now, with nothing
+# opened. Mutation: dropping either check fails its row.
+fn test_method_check_before_open_live() {
+    var th = _tc_start(24511);
+    if (th == 0) { assert_eq(1, 1, "method open: loopback or threads unavailable — skipped"); return 0; }
+    var c0 = atomic_load(&_tc_count);
+    var r = sandhi_http_stream(_tc_url(24511, "/x"), "GET /a HTTP/1.1\r\nHost: x\r\n\r\nPOST", 0, 0, 0,
+      &_tc_on_event, 0);
+    _tc_barrier();
+    assert_eq(sandhi_stream_err(r), SANDHI_ERR_PARSE, "method open: the stream answers PARSE");
+    assert_eq(atomic_load(&_tc_count) - c0, 0, "method open: and nothing reached the server");
+    _tc_end(th);
+    var lfd = _tc_listen(24512);
+    if (lfd < 0) { assert_eq(1, 1, "method open: loopback unavailable on 24512 — skipped"); return 0; }
+    var o = sandhi_http_options_new();
+    sandhi_http_options_total_ms(o, 400);
+    var pool = sandhi_http_pool_new(4, 60000);
+    sandhi_http_options_pool(o, pool);
+    var r2 = sandhi_http_request_auto("GET\r\nX", "https://127.0.0.1:24512/x", 0, 0, 0, o);
+    assert_eq(sandhi_http_err_kind(r2), SANDHI_ERR_PARSE, "method open: an `_auto` https request answers PARSE");
+    assert_eq(fd_wait_ready(lfd, 0, 0), 0, "method open: without opening a connection");
+    sandhi_http_pool_close(pool);
+    sock_close(lfd);
+    return 0;
+}
+
+var _tc_s407_url = 0;
+var _tc_s407_h = 0;
+var _tc_s407_o = 0;
+
+# An allocator that fails only its `n`-th allocation (from 1; 0 never) and
+# serves every other from the global heap, so the work after a failure still
+# runs. State: {allocations so far, n}.
+fn _tc_fail1_alloc(state, size) {
+    var c = load64(state) + 1;
+    store64(state, c);
+    if (c == load64(state + 8)) { return 0; }
+    return alloc(size);
+}
+
+fn _tc_fail1_realloc(state, old_ptr, old_size, new_size) {
+    var np = _tc_fail1_alloc(state, new_size);
+    if (np == 0) { return 0; }
+    _alloc_copy_min(np, old_ptr, old_size, new_size);
+    return np;
+}
+
+fn _tc_fail1_reset(state) {
+    store64(state, 0);
+    return 0;
+}
+
+fn _tc_fail_nth(n) {
+    var st = alloc(16);
+    store64(st, 0);
+    store64(st + 8, n);
+    return allocator_new(&_tc_fail1_alloc, &_tc_fail1_realloc, &_alloc_free_noop, &_tc_fail1_reset, st);
+}
+
+var _tc_s407_used = 0;
+
+fn _tc_s407_dl(k) {
+    _tc_sink_n = 0;
+    var a = _tc_fail_nth(k);
+    var r = sandhi_http_download_sink_headers_a(a, _tc_s407_url, &_tc_sink, 0, _tc_s407_h, _tc_s407_o);
+    _tc_s407_used = load64(allocator_state(a));
+    if (sandhi_download_err(r) == SANDHI_OK) { return 1; }
+    return 0;
+}
+
+fn _tc_s407_auto(k) {
+    var a = _tc_fail_nth(k);
+    var r = sandhi_http_request_auto_a(a, "GET", _tc_s407_url, _tc_s407_h, 0, 0, _tc_s407_o);
+    _tc_s407_used = load64(allocator_state(a));
+    if (sandhi_http_err_kind(r) == SANDHI_OK && sandhi_http_status(r) == 200) { return 1; }
+    return 0;
+}
+
+# Run `fp(k)` for k = 1 .. the allocations a run with none failing makes: how
+# many answered 1. -1 when the run with none failing does not.
+fn _tc_s407_sweep(fp) {
+    if (fncall1(fp, 0) != 1) { return 0 - 1; }
+    var hi = _tc_s407_used;
+    var ok = 0;
+    var k = 1;
+    while (k <= hi) {
+        if (fncall1(fp, k) == 1) { ok = ok + 1; }
+        k = k + 1;
+    }
+    return ok;
+}
+
+# S4-07: the download and the `_auto` redirect drivers stripped a
+# cross-authority hop's credentials with the unchecked copy, so an allocator
+# that ran out mid-copy sent the next hop with none of the caller's headers.
+# With each allocation of the request failed in turn (and only that one),
+# each hop to the other authority now carries X-Keep and no Authorization, or
+# is not sent. Mutation: either driver back on the unchecked copy fails the
+# "none without" row.
+fn test_redirect_strip_live() {
+    var th = _tc_start(24510);
+    if (th == 0) { assert_eq(1, 1, "strip live: loopback or threads unavailable — skipped"); return 0; }
+    if (_tc_sink_buf == 0) { _tc_sink_buf = alloc(4097); }
+    _tc_s407_url = _tc_url(24510, "/s407");
+    _tc_s407_h = sandhi_headers_new();
+    sandhi_headers_add(_tc_s407_h, "Authorization", "Bearer secret");
+    sandhi_headers_add(_tc_s407_h, "X-Keep", "1");
+    _tc_s407_o = sandhi_http_options_new();
+    sandhi_http_options_follow_redirects(_tc_s407_o, 1);
+    sandhi_http_options_total_ms(_tc_s407_o, 3000);
+    var ok1 = _tc_s407_sweep(&_tc_s407_dl);
+    var ok2 = _tc_s407_sweep(&_tc_s407_auto);
+    _tc_barrier();
+    assert(ok1 >= 0, "strip live: with no allocation failing the redirected download completes");
+    assert(ok2 >= 0, "strip live: and so does the redirected `_auto` request");
+    assert(atomic_load(&_tc_next) > 0, "strip live: hops to the other authority reached the server");
+    assert_eq(atomic_load(&_tc_bare), 0, "strip live: none without the caller's other headers");
+    assert_eq(atomic_load(&_tc_leak), 0, "strip live: and none with its Authorization");
+    _tc_end(th);
+    return 0;
+}
+
+fn main() {
+    # Forked rows first, while no other thread exists.
+    test_group("client/1141/location_oom_no_crash");
+    test_location_oom_no_crash();
+
+    test_group("client/1141/request_oom_no_crash");
+    test_request_oom_no_crash();
+
+    test_group("client/1141/build_request_whole_or_nothing");
+    test_build_request_whole_or_nothing();
+
+    test_group("client/1141/strip_whole_or_nothing");
+    test_strip_whole_or_nothing();
+
+    test_group("client/1141/method_must_be_token");
+    test_method_must_be_token();
+
+    test_group("client/1141/header_names_are_tokens");
+    test_header_names_are_tokens();
+
+    test_group("client/1141/te_chunked_last_coding");
+    test_te_chunked_last_coding();
+
+    test_group("client/1141/bodiless_framing");
+    test_bodiless_framing();
+
+    test_group("client/1141/content_length_bound");
+    test_content_length_bound();
+
+    test_group("client/1141/trailers_not_merged");
+    test_trailers_not_merged();
+
+    test_group("client/1141/error_response_headers");
+    test_error_response_headers();
+
+    test_group("client/1141/url_authority");
+    test_url_authority();
+
+    test_group("client/1141/location_rfc3986");
+    test_location_rfc3986();
+
+    test_group("client/1141/redirect_checks_keep_no_heap");
+    test_redirect_checks_keep_no_heap();
+
+    test_group("client/1141/ipv6_literal");
+    test_ipv6_literal();
+
+    test_group("client/1141/resolv_conf_scan");
+    test_resolv_conf_scan();
+
+    test_group("client/1141/resolver_local_names");
+    test_resolver_local_names();
+
+    test_group("client/1141/dns_reply_matching");
+    test_dns_reply_matching();
+
+    test_group("client/1141/no_resend_on_oom");
+    test_no_resend_on_oom();
+
+    test_group("client/1141/method_injection_live");
+    test_method_injection_live();
+
+    test_group("client/1141/te_case_live");
+    test_te_case_live();
+
+    test_group("client/1141/bodiless_live");
+    test_bodiless_live();
+
+    test_group("client/1141/content_length_live");
+    test_content_length_live();
+
+    test_group("client/1141/trailer_location_live");
+    test_trailer_location_live();
+
+    test_group("client/1141/empty_reply_is_connect");
+    test_empty_reply_is_connect();
+
+    test_group("client/1141/redirect_heap_flat");
+    test_redirect_heap_flat();
+
+    test_group("client/1141/ipv6_literal_live");
+    test_ipv6_literal_live();
+
+    test_group("client/1141/dns_lookup_live");
+    test_dns_lookup_live();
+
+    test_group("client/1141/pooled_0rtt_status_used_once");
+    test_pooled_0rtt_status_used_once();
+
+    test_group("client/1141/negative_timeouts_live");
+    test_negative_timeouts_live();
+
+    test_group("client/1141/method_check_before_open_live");
+    test_method_check_before_open_live();
+
+    test_group("client/1141/redirect_strip_live");
+    test_redirect_strip_live();
+
+    return assert_summary();
+}
+
+var exit_code = main();
+syscall(60, exit_code);

@@ -65,18 +65,31 @@ leaks into the other. TLS-to-TLS-same-host-different-port is also its own route.
 ## Pool shuts the conn when
 
 - Response had `err_kind != SANDHI_OK` (parse, protocol, timeout, etc.).
-- Status is outside `200..=399` (4xx / 5xx / anomalous).
-- Server sent `Connection: close` in the response.
-- HTTP/1.0 close-delimited body (no framing declared).
+- Status is outside `200..=399` (4xx / 5xx / anomalous), or is `101 Switching Protocols`.
+- Server's `Connection` field lists `close` (also as one of several tokens, e.g.
+  `keep-alive, close`).
+- HTTP/1.0 response without `Connection: keep-alive`, or a close-delimited body.
+- Server sent bytes past the end of the response (the conn is out of step).
+
+Idle conns past the idle timeout are closed wherever they sit in a route's list: a
+take or put on the route closes its stale ones, and once per idle timeout a put closes
+every route's, including routes no request comes back to (1.14.1).
 
 In all those cases, the conn is already closed by the time the response struct
 hands back to the caller — you don't have to do anything.
 
 ## Memory cost
 
-A few KB per active route — an idle_conn struct is 16 bytes, a `sandhi_conn` is
-24 bytes, plus the vec overhead. At `max_per_host=8`, a pool with 10 routes
-holds ~3 KB idle-state plus whatever the kernel keeps for the open sockets.
+- **The pool:** a 64-byte struct and two maps, from the pool's allocator (the `a` of
+  `sandhi_http_pool_new_a`, the global heap for `sandhi_http_pool_new`). That allocator
+  must outlive the pool and must not be reset while the pool is in use.
+- **Per route:** its key (from the pool's allocator) and a vector of conns (global heap),
+  about 150-300 bytes, kept for the pool's life even once the route is empty
+  (reclaiming it is roadmap 1.14.5).
+- **Per idle conn:** a 64-byte conn record (`SANDHI_CONN_STRUCT_SIZE`; a freelist block
+  for plaintext), and for TLS the conn's own connection arena (about 192 KB at its high
+  water), held until the conn is closed. There is no separate idle record: a conn's put
+  time is in the conn.
 
 ## Cleanup
 
@@ -84,14 +97,14 @@ holds ~3 KB idle-state plus whatever the kernel keeps for the open sockets.
 sandhi_http_pool_close(pool);
 ```
 
-Closes every idle conn (fd + TLS context). The pool struct stays allocated and
-reusable — you can continue to use it after close; it just has no idle conns.
+Closes every idle conn (fd + TLS context) and, since 1.14.1, every h2 conn the pool
+holds (any `_auto` request on a pooled HTTPS route whose peer picks h2; see
+`http2-manual.md`). The pool struct stays allocated and reusable — you can continue to
+use it after close; it just has no conns.
 
-For pools that hold h2 conns (any `_auto` request on a pooled HTTPS route whose peer
-picks h2; see `http2-manual.md`), call
-`sandhi_http_pool_close_h2_conns(pool)` **first** to tear down the h2 side
-cleanly, *then* `sandhi_http_pool_close(pool)` for the 1.1 side. The h2 map
-is not walked by the generic close for build-order reasons.
+`sandhi_http_pool_close_h2_conns(pool)` closes only the h2 side and keeps the 1.1 conns.
+Through 1.14.0 the generic close cleared the h2 map without closing its conns, so it had
+to be called first; calling it first is still harmless.
 
 ## Observability
 
@@ -120,8 +133,10 @@ thread its own pool. `sandhi_http_pool_close_h2_conns` waits for a request in fl
 each connection, and a thread still holding a closed connection gets
 `SANDHI_ERR_PROTOCOL` rather than writing to a reused descriptor. Since 1.13.6 an h2
 connection whose exchange fails (a timeout, a protocol error, a GOAWAY) is closed by that
-exchange and dropped by the next take, so later requests open a fresh one; see
-`http2-manual.md` for the rest of the h2 behaviour.
+exchange and passed over by the next take, so later requests open a fresh one. Since
+1.14.1 the retired connection stays in the pool's map and the route's next promotion
+reuses its memory, and an `_auto` request waits for a shared connection only within its
+`total_ms`; see `http2-manual.md` for the rest of the h2 behaviour.
 
 One pool per thread still works everywhere and avoids any contention, if that suits the
 program better.
