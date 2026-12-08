@@ -4,6 +4,70 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.14.3] — 2026-12-07
+
+**JSON Merge Patch (RFC 7396); JSON-RPC batch held.** No pin change (6.7.18). Two new public
+verbs, `sandhi_json_merge_patch_a` and `sandhi_json_merge_patch`.
+
+JSON-RPC 2.0 batch, which the roadmap listed for 1.14.3, is held for a consumer ask (the
+maintainer's call). Its motivating use was MCP tool discovery, and MCP removed JSON-RPC
+batching in its 2025-06-18 revision: the current Streamable HTTP transport says the body of a
+POST "MUST be a single JSON-RPC request or notification", so an MCP batch verb would send
+what a current server must refuse. The reasoning is in the proposal.
+
+Post-fold, none of this reaches a consumer until a cyrius release re-vendors
+`lib/sandhi.cyr` from this `dist/sandhi.cyr`.
+
+### Added
+
+- **rpc: `sandhi_json_merge_patch_a(a, target, patch)` / `sandhi_json_merge_patch(target,
+  patch)`**, RFC 7396 (`src/rpc/json.cyr`). Applies the merge-patch document `patch` to
+  `target` (`target` 0 is no target) and returns the result as new JSON text from `a`. A patch
+  that is not an object is the result; an object merges member by member, `null` removes a
+  member, any other value merges recursively. Text in, text out, like the rest of the JSON
+  module: both documents are walked in place, with no tree.
+  - **Input is checked, not interpreted** (ADR 0004): each document must be one JSON value under
+    the RFC 8259 grammar (whitespace around it allowed), nested at most 256 levels, and an
+    object the merge walks member by member must not repeat a name. Otherwise, and when `a`
+    runs out, the result is 0. The grammar check is iterative, so a 100,000-deep document is
+    refused without recursing.
+  - **Names compare as JSON strings:** escapes and UTF-8 are decoded before comparing, so
+    `"a"` names member `a`, and an escaped and a raw `é` are one name. A kept member keeps
+    the target's spelling.
+  - **Output:** objects the merge builds are compact; values it copies keep their text. Members
+    come in the target's order, then the patch's new ones. The result is at most the two
+    inputs' lengths together plus 2, and is the only allocation the merge makes.
+  - **Cost:** matching names is quadratic in an object's member count.
+- **fuzz: `fuzz/merge_patch.fcyr`**, the fifteenth harness: seeded target / patch pairs built
+  from every JSON value kind, five shared member names in several spellings, and a third of
+  patch members null; a quarter mutate the target and a quarter the patch. Every result must be
+  one well-formed value within the size bound, merging the patch again must change nothing, and
+  an unmutated pair spelled plainly must merge to the plainly spelled result. That last check is
+  what catches a merge comparing names as raw bytes: idempotence alone cannot, because the
+  second pass compares the same way.
+
+### Changed
+
+- **docs: the merge-patch / batch proposal** records the batch hold (with the MCP changelog and
+  transport wording) and the merge patch's settled design; the roadmap moves batch to the
+  held-for-a-consumer-ask list and TLS ALPN lists to 1.14.4.
+
+### Verification
+
+- **5,365 assertions** on Linux, all passing: sandhi 1,122, h2 1,794, alloc 629, rpc 389,
+  server 270, client 601, h2_live 227, stream 265, discovery 67, raw include 1. The 60 new rpc
+  rows include every RFC 7396 Appendix A case and the §3 example. Each new check was confirmed
+  by a mutation: no grammar check, no repeated-name check, and names compared raw each fail
+  their rows (the last also fails the fuzz harness, case 29). Under wine the rpc suite runs 375,
+  all passing, and as aarch64 under qemu 389 (only rpc was re-run on those two: the other
+  suites' code is unchanged since 1.14.2, which brings wine to 5,269).
+- `cyrius fuzz` 15/15, plain and `--poison=ab`; `programs-compile-check` (36 programs),
+  `surface-link-check` (1,277 fns), lint, fmt and vet clean; the smoke builds (DCE, libssl,
+  aarch64, agnos) pass.
+- All five dist bundles regenerated with `cyrius distlib --all` (a second run changes nothing).
+  The merge reaches the full, `-rpc` and `-discovery` bundles; `-tls` and `-server` take the
+  version stamp only. `.deps` leaf sets unchanged.
+
 ## [1.14.2] — 2026-12-07
 
 **The roadmap's quick items, in one patch (the maintainer's call):** the three things the
@@ -112,9 +176,6 @@ Post-fold, none of this reaches a consumer until a cyrius release re-vendors
 
 ### Not fixed here
 
-- **The CHANGELOG [1.14.1] and `state.md` finding count**, "149 findings (27 P1, 53 P2, 68 P3)":
-  the three add up to 148. The audit's own record decides which number is right; it is left as
-  it was.
 - **The rest of the narrowed 1.14.1 findings** stay on roadmap 1.14.5, unchanged.
 
 ### Verification

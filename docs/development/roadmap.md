@@ -6,11 +6,11 @@
 > [`proposals/`](proposals/README.md); bugs + consumer-coordination in
 > [`issues/`](issues/README.md). When an item ships it moves out of this file
 > (into the CHANGELOG), so everything here is still to-do. Last swept clean of
-> completed work on **2026-12-07** at 1.14.2, the roadmap's quick items in one patch (the
-> maintainer's call): what the 1.14.1 wrap-up left undone and five of the audit's narrowed
-> remainders. The line's first proposal item, JSON-RPC batch, moves to 1.14.3. 1.14.1 was the
-> P(-1) audit and repair sweep; what it left open is the last 1.14.x entry and, where it
-> needs a stdlib verb, *Blocked on another repo*. 1.14.0 opened the line with the pin to
+> completed work on **2026-12-07** at 1.14.3, JSON Merge Patch (RFC 7396). JSON-RPC batch,
+> scheduled there, is held for a consumer ask: MCP, its motivating use, removed batching
+> (the proposal has the details). 1.14.2 took the roadmap's quick items in one patch (the
+> maintainer's call). 1.14.1 was the P(-1) audit and repair sweep; what it left open is the
+> last 1.14.x entry and, where it needs a stdlib verb, *Blocked on another repo*. 1.14.0 opened the line with the pin to
 > cyrius 6.7.18 and the eight consumer-filed defects of 2026-11-02 – 11-17. The 1.11.x,
 > 1.12.x and 1.13.x lines are complete (the 1.12.x traits item was re-scoped to the
 > transport seam: CHANGELOG [1.12.3]). History is in the CHANGELOG.
@@ -41,19 +41,12 @@ is currently **cyrius 6.7.18** (since 1.14.0; the full trail is in `state.md`).
 
 ## 1.14.x — Proposals: RPC and TLS surface
 
-- **1.14.3 — JSON-RPC 2.0 batch** (`src/rpc/dispatch.cyr` + `src/rpc/mcp.cyr`):
-  send an array of requests in one POST, demultiplex the responses by `id`. MCP
-  tool discovery (many small calls) is the motivating use. Settle partial failure,
-  notification-vs-request mixing and ordering in the proposal before coding.
-  [Proposal](proposals/2026-06-23-json-merge-patch-and-rpc-batch.md).
-- **JSON Merge Patch (RFC 7396)** (`src/rpc/json.cyr`): recursive object merge,
-  `null` deletes a member. Same proposal; ships separately.
-- **TLS ALPN protocols beyond `http/1.1` + `h2`** (`src/http/conn.cyr` ALPN wire
+- **1.14.4 — TLS ALPN protocols beyond `http/1.1` + `h2`** (`src/http/conn.cyr` ALPN wire
   buffers + `_sandhi_alpn_*`): a caller-supplied advertise list, per request (it
   builds on the 1.13 request-context slot, not a process-wide list).
   [Proposal](proposals/2026-06-23-tls-alpn-extensions.md).
-- **1.14.5 — what the 1.14.1 audit left open** (provisional, may slip; after the three
-  proposal items above). Each is the remainder of a finding whose main fix shipped in
+- **1.14.5 — what the 1.14.1 audit left open** (provisional, may slip; after the
+  proposal item above). Each is the remainder of a finding whose main fix shipped in
   1.14.1; the finding ids are the CHANGELOG [1.14.1] ones.
   - **`run_async` cooperative per-connection I/O** (`src/server/mod.cyr`; S2-06, P2). Each
     connection's budget now starts at accept, so a batch of slow clients costs about one
@@ -129,7 +122,11 @@ is currently **cyrius 6.7.18** (since 1.14.0; the full trail is in `state.md`).
     so the server could answer 408 as it does over plaintext; today it closes with a TLS
     close_notify and no HTTP answer, as documented.
   - **New surface, held for a consumer ask** (CLAUDE.md: small and earned surface; listed so
-    they are not lost): `sandhi_sse_event_data_len` for SSE data holding a NUL (S6-14; the
+    they are not lost): JSON-RPC 2.0 batch (`src/rpc/dispatch.cyr`; held at 1.14.3: MCP removed
+    batching in its 2025-06-18 revision, and no AGNOS consumer speaks plain JSON-RPC 2.0 batch;
+    partial failure, notifications mixed with requests and ordering are settled when one asks,
+    [proposal](proposals/2026-06-23-json-merge-patch-and-rpc-batch.md));
+    `sandhi_sse_event_data_len` for SSE data holding a NUL (S6-14; the
     data is a NUL-terminated string, cut at a NUL, and so is the one event an MCP stream
     makes of an `application/json` answer since 1.14.1); a send for the lower-level h2 pair
     that carries the response reader (`sandhi_h2_request_send_a` +
@@ -270,11 +267,12 @@ move a sandhi pin.
   the same patch (as the 1.2.8 sandhi → rpc split did). The suite is 1,066
   assertions on Linux at 1.13.2.
 - **Fuzz-corpus expansion.** Add harnesses as new parse surfaces land; each
-  proposal above that parses wire input (batch responses, merge-patch documents,
-  `Set-Cookie`, the CONNECT response) brings its own `fuzz/*.fcyr`. The server's
-  request-header readers got theirs at 1.13.2 (`fuzz/server_request.fcyr`); 1.14.1 added
-  the server's chunked decoder, the client's framed read, the streaming chunked decoder,
-  the h2 frame reader and the mDNS answer parser, and RPC envelope paths in `json.fcyr`.
+  proposal above that parses wire input (`Set-Cookie`, the CONNECT response; batch
+  responses if batch returns) brings its own `fuzz/*.fcyr`. The server's request-header
+  readers got theirs at 1.13.2 (`fuzz/server_request.fcyr`); 1.14.1 added the server's
+  chunked decoder, the client's framed read, the streaming chunked decoder, the h2 frame
+  reader and the mDNS answer parser, and RPC envelope paths in `json.fcyr`; 1.14.3 merge
+  patch (`fuzz/merge_patch.fcyr`).
   Another candidate: Huffman decoding on its own.
 - **Native client vs `openssl s_server -tls1_2` on the Ed25519 fixture —
   unverified.** The 1.10.7 session-cache investigation saw the native client fail

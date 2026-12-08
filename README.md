@@ -21,10 +21,10 @@ at 1.0.0 / Cyrius v5.7.0 ([ADR 0002](docs/adr/0002-clean-break-fold-at-cyrius-v5
 Patches land here first; `dist/sandhi.cyr` is regenerated each release and a
 small cyrius slot re-folds it.
 
-Current: **1.14.2**, pinned to **Cyrius 6.7.18**. **5,305 test assertions green** across ten
+Current: **1.14.3**, pinned to **Cyrius 6.7.18**. **5,365 test assertions green** across ten
 suites (sandhi, h2, alloc, rpc, server, client, h2_live, stream, discovery, raw-include) on
-Linux. CI also runs the suites on macOS and on Windows (5,209 under wine, where rows that
-need fork, signals or AF_UNIX skip), plus a `cyrius fuzz` harness suite (14
+Linux. CI also runs the suites on macOS and on Windows (5,269 under wine, where rows that
+need fork, signals or AF_UNIX skip), plus a `cyrius fuzz` harness suite (15
 parser-robustness harnesses). Builds clean for x86_64,
 aarch64, and the **AGNOS** target.
 
@@ -89,7 +89,7 @@ is in [`cyrius.cyml`](cyrius.cyml) `[deps].stdlib`.
 | `src/http/stream.cyr` | Streaming HTTP + WHATWG SSE parser |
 | `src/http/download.cyr` | Binary streaming download to an fd or byte-sink — never buffers the whole body (resident memory bounded regardless of size); the non-SSE counterpart to `stream.cyr`. `sandhi_http_download` / `_download_sink` (1.6.4) |
 | `src/http/h2/*` | Full HTTP/2 stack: frames (RFC 7540), HPACK + Huffman (RFC 7541), connection lifecycle, request/response, dispatch |
-| `src/rpc/*` | JSON-RPC dialects: W3C WebDriver, Appium extensions, MCP-over-HTTP + SSE — transport only per [ADR 0001](docs/adr/0001-sandhi-is-a-composer-not-a-reimplementer.md) |
+| `src/rpc/*` | JSON-RPC dialects: W3C WebDriver, Appium extensions, MCP-over-HTTP + SSE — transport only per [ADR 0001](docs/adr/0001-sandhi-is-a-composer-not-a-reimplementer.md); a small JSON builder / reader with RFC 7396 merge patch (`sandhi_json_merge_patch`) |
 | `src/discovery/*` | Service discovery: chain composition, daimon-backed resolver, mDNS — QU-bit unicast (default) + opt-in multicast (QM) resolver `sandhi_discovery_local_mc_resolver` (1.5.5, over Cyrius 6.2.7 multicast primitives) |
 | `src/tls_policy/*` | Cert pinning (SPKI, constant-time compare), mTLS, trust store, ALPN, backend selection. Enforcement is live + **native on every mode** (1.6.0 / Batch A1): pinning + trust-store + mTLS all enforce on the native default backend; high-level threading via `sandhi_http_options_tls_policy` (1.4.6); fail-closed |
 | `src/tls_policy/session_cache.cyr` | TLS 1.3/1.2 client session-resumption cache — TTL + max-size LRU eviction, cred-strip-aware keying, safe under concurrent opens (1.3.1–1.13.5) |
@@ -160,7 +160,7 @@ cyrius build programs/smoke.cyr build/sandhi-smoke          # smoke link proof (
 cyrius test  tests/sandhi.tcyr                              # core (1,122 assertions)
 cyrius test  tests/h2.tcyr                                  # h2-specific (1,794 assertions)
 cyrius test  tests/alloc.tcyr                               # allocator / arena (629 assertions)
-cyrius test  tests/rpc.tcyr                                 # RPC dialects (329 assertions)
+cyrius test  tests/rpc.tcyr                                 # RPC dialects + JSON (389 assertions)
 cyrius test  tests/server.tcyr                              # server (270 assertions)
 cyrius test  tests/client.tcyr                              # client over loopback (601 assertions)
 cyrius test  tests/h2_live.tcyr                             # h2 over loopback (227 assertions)

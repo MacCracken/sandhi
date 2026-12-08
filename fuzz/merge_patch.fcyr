@@ -1,0 +1,259 @@
+# Fuzz: sandhi_json_merge_patch_a — RFC 7396 merge patch over JSON text
+# (1.14.3). Each case builds a target and a patch from a JSON generator: every
+# value kind, whitespace between tokens, and five member names (two of them
+# also spelled as \u escapes, one as raw UTF-8 or its escape), so the two
+# documents share names and the merge's replace, delete, recurse and add
+# paths all run. Patches set a third of their members to null. A quarter of
+# the cases mutate the target and a quarter the patch (1-3 byte-level
+# mutations); an eighth have no target. Invariants:
+#   - an unmutated pair merges (exit 20 otherwise);
+#   - a result is one well-formed JSON value (21) no longer than the two
+#     inputs together plus 2 (22);
+#   - merging the patch into the result again succeeds (23) and changes
+#     nothing (24): RFC 7396 merge patch is idempotent;
+#   - for an unmutated pair, spelling every name plainly (`_mp_canon`) in the
+#     result gives what merging the plainly spelled pair gives (25), so names
+#     that differ only in spelling are one name. Idempotence alone cannot see
+#     a merge that compares raw bytes: its second pass compares the same way.
+# A fault, an over-read past an input (exit 134, or a digest that differs
+# under `--poison=ab`) or a broken invariant fails, and the driver names the
+# case and its seed.
+# Stdlib auto-included via cyrius.cyml; sandhi modules below (single-pass order).
+
+include "src/version_str.cyr"
+include "src/error.cyr"
+include "src/rpc/json.cyr"
+include "fuzz/fz_driver.cyr"
+
+const _MP_CAP = 32768;
+var _mp_t = 0;
+var _mp_p = 0;
+var _mp_full = 0;
+
+fn _mp_put(b, p, s, n) {
+    if (p + n > _MP_CAP - 16) {
+        _mp_full = 1;
+        return p;
+    }
+    memcpy(b + p, s, n);
+    return p + n;
+}
+
+fn _mp_putc(b, p, c) {
+    var one[8];
+    store8(&one, c);
+    return _mp_put(b, p, &one, 1);
+}
+
+# A space or two, one time in four.
+fn _mp_ws(b, p) {
+    if (fz_one_in(4) == 0) { return p; }
+    p = _mp_putc(b, p, 32);
+    if (fz_one_in(2) == 1) { p = _mp_putc(b, p, 10); }
+    return p;
+}
+
+# A spelling of the member name with id `id` (0-4), quoted.
+fn _mp_name(b, p, id) {
+    var alt = fz_below(2);
+    if (id == 0) {
+        if (alt == 0) { return _mp_put(b, p, "\"a\"", 3); }
+        return _mp_put(b, p, "\"\\u0061\"", 8);
+    }
+    if (id == 1) { return _mp_put(b, p, "\"b\"", 3); }
+    if (id == 2) {
+        if (alt == 0) { return _mp_put(b, p, "\"c\"", 3); }
+        return _mp_put(b, p, "\"\\u0063\"", 8);
+    }
+    if (id == 3) { return _mp_put(b, p, "\"ab\"", 4); }
+    if (alt == 0) { return _mp_put(b, p, "\"\xc3\xa9\"", 4); }
+    return _mp_put(b, p, "\"\\u00e9\"", 8);
+}
+
+fn _mp_scalar(b, p) {
+    var k = fz_below(9);
+    if (k == 0) { return _mp_put(b, p, "0", 1); }
+    if (k == 1) { return _mp_put(b, p, "-12", 3); }
+    if (k == 2) { return _mp_put(b, p, "3.25e-2", 7); }
+    if (k == 3) { return _mp_put(b, p, "\"x\"", 3); }
+    if (k == 4) { return _mp_put(b, p, "\"\\n\\u0041\"", 10); }
+    if (k == 5) { return _mp_put(b, p, "true", 4); }
+    if (k == 6) { return _mp_put(b, p, "false", 5); }
+    if (k == 7) { return _mp_put(b, p, "\"\xc3\xa9\"", 4); }
+    return _mp_put(b, p, "null", 4);
+}
+
+fn _mp_array(b, p, depth, patch) {
+    p = _mp_putc(b, p, 91);
+    var n = fz_below(4);
+    var i = 0;
+    while (i < n) {
+        if (i > 0) { p = _mp_putc(b, p, 44); }
+        p = _mp_value(b, p, depth + 1, patch);
+        i = i + 1;
+    }
+    p = _mp_ws(b, p);
+    return _mp_putc(b, p, 93);
+}
+
+# An object whose members have distinct names (by id, whatever the spelling).
+fn _mp_object(b, p, depth, patch) {
+    p = _mp_putc(b, p, 123);
+    p = _mp_ws(b, p);
+    var used = 0;
+    var first = 1;
+    var n = fz_below(5);
+    var i = 0;
+    while (i < n) {
+        var id = fz_below(5);
+        if ((used & (1 << id)) == 0) {
+            used = used | (1 << id);
+            if (first == 0) { p = _mp_putc(b, p, 44); }
+            first = 0;
+            p = _mp_ws(b, p);
+            p = _mp_name(b, p, id);
+            p = _mp_ws(b, p);
+            p = _mp_putc(b, p, 58);
+            if (patch == 1 && fz_one_in(3) == 1) {
+                p = _mp_ws(b, p);
+                p = _mp_put(b, p, "null", 4);
+                p = _mp_ws(b, p);
+            } else {
+                p = _mp_value(b, p, depth + 1, patch);
+            }
+        }
+        i = i + 1;
+    }
+    return _mp_putc(b, p, 125);
+}
+
+# A value, nested at most four levels below `depth` 0; an object four times
+# in five at the top, and objects likelier in a patch.
+fn _mp_value(b, p, depth, patch) {
+    p = _mp_ws(b, p);
+    var k = fz_below(10);
+    if (patch == 1 && k >= 3) { k = k + 2; }
+    if (depth == 0 && fz_one_in(5) == 0) { k = 9; }
+    if (depth >= 4) { k = 0; }
+    if (k < 3) {
+        p = _mp_scalar(b, p);
+    } elif (k < 5) {
+        p = _mp_array(b, p, depth, patch);
+    } else {
+        p = _mp_object(b, p, depth, patch);
+    }
+    return _mp_ws(b, p);
+}
+
+# `s` (0: none) with each escaped name spelling written plainly: "\u0061"
+# as "a", "\u0063" as "c", "\u00e9" as the raw UTF-8. No generated value
+# holds those quoted spellings, so only names change. From `a`.
+fn _mp_canon(a, s) {
+    if (s == 0) { return 0; }
+    var n = strlen(s);
+    var out = alloc_via(a, n + 1);
+    if (out == 0) { return 0; }
+    var i = 0;
+    var w = 0;
+    while (i < n) {
+        if (i + 8 <= n && memeq(s + i, "\"\\u0061\"", 8) == 1) {
+            memcpy(out + w, "\"a\"", 3);
+            w = w + 3;
+            i = i + 8;
+        } elif (i + 8 <= n && memeq(s + i, "\"\\u0063\"", 8) == 1) {
+            memcpy(out + w, "\"c\"", 3);
+            w = w + 3;
+            i = i + 8;
+        } elif (i + 8 <= n && memeq(s + i, "\"\\u00e9\"", 8) == 1) {
+            memcpy(out + w, "\"\xc3\xa9\"", 4);
+            w = w + 4;
+            i = i + 8;
+        } else {
+            store8(out + w, load8(s + i));
+            w = w + 1;
+            i = i + 1;
+        }
+    }
+    store8(out + w, 0);
+    return out;
+}
+
+fn _mp_case(k) {
+    var a = fz_arena();
+    _mp_full = 0;
+    var tn = _mp_value(_mp_t, 0, 0, 0);
+    var pn = _mp_value(_mp_p, 0, 0, 1);
+    var mutated = _mp_full;
+    var m = fz_below(4);
+    if (m == 1) {
+        tn = fz_mutate(_mp_t, tn, _MP_CAP - 1);
+        mutated = 1;
+    } elif (m == 2) {
+        pn = fz_mutate(_mp_p, pn, _MP_CAP - 1);
+        mutated = 1;
+    }
+    store8(_mp_t + tn, 0);
+    store8(_mp_p + pn, 0);
+    var tx = 0;
+    if (fz_one_in(8) == 0) { tx = fz_exact(a, _mp_t, tn + 1); }
+    var px = fz_exact(a, _mp_p, pn + 1);
+    var r = sandhi_json_merge_patch_a(a, tx, px);
+    if (r == 0) {
+        if (mutated == 0) { syscall(60, 20); }
+        fz_mix(0 - 1);
+        return 0;
+    }
+    var rl = strlen(r);
+    var tl = 0;
+    if (tx != 0) { tl = strlen(tx); }
+    if (_sandhi_json_check_doc(r, rl) == 0) { syscall(60, 21); }
+    if (rl > tl + strlen(px) + 2) { syscall(60, 22); }
+    var r2 = sandhi_json_merge_patch_a(a, r, px);
+    if (r2 == 0) { syscall(60, 23); }
+    if (streq(r2, r) == 0) { syscall(60, 24); }
+    if (mutated == 0) {
+        var rc = sandhi_json_merge_patch_a(a, _mp_canon(a, tx), _mp_canon(a, px));
+        if (rc == 0 || streq(_mp_canon(a, r), rc) == 0) { syscall(60, 25); }
+    }
+    fz_mix_cstr(r);
+    return 0;
+}
+
+# A document that must be refused, built in place: `n` copies of `open`
+# then `n` of `close`.
+fn _mp_nest(open, close, n) {
+    var b = alloc(2 * n + 1);
+    var i = 0;
+    while (i < n) {
+        store8(b + i, open);
+        store8(b + n + i, close);
+        i = i + 1;
+    }
+    store8(b + 2 * n, 0);
+    return b;
+}
+
+fn main() {
+    alloc_init();
+    _mp_t = alloc(_MP_CAP);
+    _mp_p = alloc(_MP_CAP);
+
+    # --- baselines: the merge still answers the RFC's cases ---
+    var r = sandhi_json_merge_patch("{\"a\":\"b\",\"b\":\"c\"}", "{\"a\":null,\"c\":{\"d\":1}}");
+    if (r == 0 || streq(r, "{\"b\":\"c\",\"c\":{\"d\":1}}") == 0) { return 10; }
+    if (sandhi_json_merge_patch("[1,2]", "{\"a\":\"b\",\"c\":null}") == 0) { return 11; }
+
+    # --- deep and degenerate documents: refused, without recursing ---
+    if (sandhi_json_merge_patch(0, _mp_nest(91, 93, 200000)) != 0) { return 12; }
+    if (sandhi_json_merge_patch(_mp_nest(123, 125, 50000), "{}") != 0) { return 13; }
+    if (sandhi_json_merge_patch(0, _mp_nest(91, 125, 300)) != 0) { return 14; }
+    if (sandhi_json_merge_patch(0, "\"") != 0) { return 15; }
+    if (sandhi_json_merge_patch(0, "\"\\u") != 0) { return 16; }
+    if (sandhi_json_merge_patch(0, "-") != 0) { return 17; }
+
+    # --- the seeded corpus ---
+    return fz_run("merge patch fuzz", 20000, &_mp_case);
+}
+
+var _ec = main();
+syscall(60, _ec);

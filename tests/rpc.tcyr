@@ -1817,6 +1817,143 @@ fn test_rpc_policy_ip_literals() {
 # Runner
 # ================================================================
 
+# ================================================================
+# 1.14.3 — JSON Merge Patch (RFC 7396)
+# ================================================================
+
+# Apply `patch` to `target` in a fresh arena and check the result is `want`
+# (0: refused).
+fn _t_mp(target, patch, want, name): i64 {
+    _t_streq(sandhi_json_merge_patch_a(arena_allocator(65536), target, patch), want, name);
+    return 0;
+}
+
+# RFC 7396 Appendix A, every case, with the RFC's results (the objects the
+# merge builds are compact, and new members follow the target's).
+fn test_merge_patch_rfc_examples() {
+    _t_mp("{\"a\":\"b\"}", "{\"a\":\"c\"}", "{\"a\":\"c\"}", "merge patch A.1: a member replaced");
+    _t_mp("{\"a\":\"b\"}", "{\"b\":\"c\"}", "{\"a\":\"b\",\"b\":\"c\"}", "merge patch A.2: one added");
+    _t_mp("{\"a\":\"b\"}", "{\"a\":null}", "{}", "merge patch A.3: null removes it");
+    _t_mp("{\"a\":\"b\",\"b\":\"c\"}", "{\"a\":null}", "{\"b\":\"c\"}", "merge patch A.4: and only it");
+    _t_mp("{\"a\":[\"b\"]}", "{\"a\":\"c\"}", "{\"a\":\"c\"}", "merge patch A.5: an array replaced by a string");
+    _t_mp("{\"a\":\"c\"}", "{\"a\":[\"b\"]}", "{\"a\":[\"b\"]}", "merge patch A.6: a string by an array");
+    _t_mp("{\"a\":{\"b\":\"c\"}}", "{\"a\":{\"b\":\"d\",\"c\":null}}", "{\"a\":{\"b\":\"d\"}}",
+      "merge patch A.7: nested, and a null for a member the target lacks");
+    _t_mp("{\"a\":[{\"b\":\"c\"}]}", "{\"a\":[1]}", "{\"a\":[1]}", "merge patch A.8: arrays replaced whole");
+    _t_mp("[\"a\",\"b\"]", "[\"c\",\"d\"]", "[\"c\",\"d\"]", "merge patch A.9: an array patch is the result");
+    _t_mp("{\"a\":\"b\"}", "[\"c\"]", "[\"c\"]", "merge patch A.10: over an object too");
+    _t_mp("{\"a\":\"foo\"}", "null", "null", "merge patch A.11: a null patch is null");
+    _t_mp("{\"a\":\"foo\"}", "\"bar\"", "\"bar\"", "merge patch A.12: a string patch the string");
+    _t_mp("{\"e\":null}", "{\"a\":1}", "{\"e\":null,\"a\":1}", "merge patch A.13: a null in the target stays");
+    _t_mp("[1,2]", "{\"a\":\"b\",\"c\":null}", "{\"a\":\"b\"}", "merge patch A.14: an object patch over an array");
+    _t_mp("{}", "{\"a\":{\"bb\":{\"ccc\":null}}}", "{\"a\":{\"bb\":{}}}",
+      "merge patch A.15: nulls inside a new member are dropped");
+    # Section 3's example, written as the RFC writes it.
+    var t = "{\n  \"title\": \"Goodbye!\",\n  \"author\" : {\n    \"givenName\" : \"John\",\n    \"familyName\" : \"Doe\"\n  },\n  \"tags\":[ \"example\", \"sample\" ],\n  \"content\": \"This will be unchanged\"\n}";
+    var p = "{\n  \"title\": \"Hello!\",\n  \"phoneNumber\": \"+01-123-456-7890\",\n  \"author\": {\n    \"familyName\": null\n  },\n  \"tags\": [ \"example\" ]\n}";
+    var want = "{\"title\":\"Hello!\",\"author\":{\"givenName\":\"John\"},\"tags\":[ \"example\" ],\"content\":\"This will be unchanged\",\"phoneNumber\":\"+01-123-456-7890\"}";
+    var r = sandhi_json_merge_patch(t, p);
+    _t_streq(r, want, "merge patch §3: the RFC's example");
+    if (r != 0) {
+        assert(strlen(r) <= strlen(t) + strlen(p) + 2, "merge patch §3: within the size bound");
+        _t_streq(sandhi_json_merge_patch(r, p), want, "merge patch §3: applying it again changes nothing");
+    }
+    return 0;
+}
+
+fn test_merge_patch_names_and_text() {
+    _t_mp(0, "{\"a\":1,\"b\":null,\"c\":{\"d\":null}}", "{\"a\":1,\"c\":{}}",
+      "merge patch: no target, nulls dropped all the way down");
+    _t_mp(0, " 5 ", "5", "merge patch: no target, a scalar patch is itself");
+    _t_mp("{\"a\":1,\"b\":2}", "{\"\\u0061\":null}", "{\"b\":2}", "merge patch: \\u0061 names member a");
+    _t_mp("{\"\\u00e9\":1}", "{\"\xc3\xa9\":2}", "{\"\\u00e9\":2}",
+      "merge patch: an escaped and a UTF-8 e-acute are one name, the target's spelling kept");
+    _t_mp("{\"\\ud83d\\ude00\":1,\"k\":0}", "{\"\xf0\x9f\x98\x80\":null}", "{\"k\":0}",
+      "merge patch: a surrogate pair and its UTF-8 are one name");
+    _t_mp("{\"a\\\"b\":1}", "{\"a\\u0022b\":null}", "{}", "merge patch: so are \\\" and \\u0022");
+    _t_mp("{\"ab\":1}", "{\"a\":null}", "{\"ab\":1}", "merge patch: a prefix is another name");
+    _t_mp(" { \"a\" : 1 , \"b\" : [ 1 , 2 ] } ", " { \"a\" : 2 } ", "{\"a\":2,\"b\":[ 1 , 2 ]}",
+      "merge patch: built objects compact, copied values as written");
+    _t_mp("{\"n\":-0.5e+10,\"t\":true}", "{\"f\":false}", "{\"n\":-0.5e+10,\"t\":true,\"f\":false}",
+      "merge patch: numbers and literals copied");
+    _t_mp("{\"x\":{\"a\":1,\"a\":2}}", "{\"b\":1}", "{\"x\":{\"a\":1,\"a\":2},\"b\":1}",
+      "merge patch: a repeated name in a subtree copied whole is kept");
+    return 0;
+}
+
+# Mutation: dropping the grammar check fails the first malformed rows and then
+# faults (the walk relies on checked text); dropping `_sandhi_json_mp_dups`
+# fails the three repeated-name rows.
+fn test_merge_patch_refused() {
+    var good = "{\"a\":1}";
+    _t_mp(good, 0, 0, "merge patch: no patch is refused");
+    _t_mp(good, "", 0, "merge patch: an empty patch");
+    _t_mp(good, "{\"a\":1}x", 0, "merge patch: bytes after the value");
+    _t_mp(good, "1 2", 0, "merge patch: two values");
+    _t_mp(good, "{\"a\":1", 0, "merge patch: an unclosed object");
+    _t_mp(good, "{\"a\":1,}", 0, "merge patch: a trailing comma");
+    _t_mp(good, "{\"a\" 1}", 0, "merge patch: a missing colon");
+    _t_mp(good, "{a:1}", 0, "merge patch: an unquoted name");
+    _t_mp(good, "{\"a\":\"\\x\"}", 0, "merge patch: an unknown escape");
+    _t_mp(good, "{\"a\":\"\\u12g4\"}", 0, "merge patch: a short \\u escape");
+    _t_mp(good, "{\"a\":\"\x01\"}", 0, "merge patch: a control byte in a string");
+    _t_mp(good, "{\"a\":01}", 0, "merge patch: a leading zero");
+    _t_mp(good, "{\"a\":1.}", 0, "merge patch: a fraction with no digits");
+    _t_mp(good, "{\"a\":1e}", 0, "merge patch: an exponent with no digits");
+    _t_mp(good, "{\"a\":nul}", 0, "merge patch: a cut literal");
+    _t_mp(good, "[1,]", 0, "merge patch: a trailing comma in an array");
+    _t_mp(good, "[1}", 0, "merge patch: mismatched brackets");
+    _t_mp("{\"a\":", "{}", 0, "merge patch: a malformed target");
+    _t_mp("{\"a\":", "5", 0, "merge patch: even when the patch replaces it");
+    _t_mp(good, "{\"a\":1,\"a\":2}", 0, "merge patch: a name the patch repeats");
+    _t_mp("{\"a\":1,\"a\":2}", "{\"b\":1}", 0, "merge patch: a name a walked target object repeats");
+    _t_mp(good, "{\"a\":1,\"\\u0061\":2}", 0, "merge patch: repeated through an escape");
+    # Nesting: 256 levels are taken, 257 are not, 100,000 are refused at once.
+    var deep = alloc(200016);
+    var d = 0;
+    while (d < 256) { store8(deep + d, 91); store8(deep + 256 + d, 93); d = d + 1; }
+    store8(deep + 512, 0);
+    var r = sandhi_json_merge_patch_a(arena_allocator(4096), 0, deep);
+    assert_neq(r, 0, "merge patch: 256 nested arrays are taken");
+    if (r != 0) { assert_eq(strlen(r), 512, "merge patch: and copied whole"); }
+    d = 0;
+    while (d < 257) { store8(deep + d, 91); store8(deep + 257 + d, 93); d = d + 1; }
+    store8(deep + 514, 0);
+    _t_mp(0, deep, 0, "merge patch: 257 are refused");
+    d = 0;
+    while (d < 100000) { store8(deep + d, 91); store8(deep + 100000 + d, 93); d = d + 1; }
+    store8(deep + 200000, 0);
+    _t_mp(0, deep, 0, "merge patch: so are 100,000, without recursing");
+    # 256 nested objects merge recursively.
+    var objs = alloc(256 * 6 + 260);
+    var w = 0;
+    d = 0;
+    while (d < 256) { memcpy(objs + w, "{\"a\":", 5); w = w + 5; d = d + 1; }
+    store8(objs + w, 49);
+    w = w + 1;
+    d = 0;
+    while (d < 256) { store8(objs + w, 125); w = w + 1; d = d + 1; }
+    store8(objs + w, 0);
+    _t_mp(objs, objs, objs, "merge patch: 256 nested objects merge level by level");
+    return 0;
+}
+
+# The result, and every allocation it makes, comes from `a`; an allocator
+# that runs out answers 0, never a partial document.
+fn test_merge_patch_alloc() {
+    var t = "{\"a\":1,\"b\":{\"c\":2}}";
+    var p = "{\"b\":{\"c\":null,\"d\":3},\"e\":4}";
+    assert_eq(sandhi_json_merge_patch_a(fail_after_n_allocs(0), t, p), 0, "merge patch: an allocator that gives nothing");
+    assert_eq(sandhi_json_merge_patch_a(arena_allocator(8), t, p), 0, "merge patch: an arena too small for the result");
+    var a = arena_allocator(4096);
+    var g0 = alloc_used();
+    var r = sandhi_json_merge_patch_a(a, t, p);
+    _t_streq(r, "{\"a\":1,\"b\":{\"d\":3},\"e\":4}", "merge patch: with room, the result");
+    assert_eq(alloc_used() - g0, 0, "merge patch: nothing from the global heap");
+    assert(arena_used(allocator_state(a)) <= strlen(t) + strlen(p) + 3 + 16, "merge patch: one result-sized block from the arena");
+    return 0;
+}
+
 fn main() {
     test_group("rpc/json/build_flat");
     test_json_build_flat();
@@ -1940,6 +2077,15 @@ fn main() {
     test_rpc_catch_all_scheme_case_timeout();
     test_group("rpc/registry/ip_literals");
     test_rpc_policy_ip_literals();
+
+    test_group("rpc/1143/merge_patch_rfc_examples");
+    test_merge_patch_rfc_examples();
+    test_group("rpc/1143/merge_patch_names_and_text");
+    test_merge_patch_names_and_text();
+    test_group("rpc/1143/merge_patch_refused");
+    test_merge_patch_refused();
+    test_group("rpc/1143/merge_patch_alloc");
+    test_merge_patch_alloc();
 
     return assert_summary();
 }

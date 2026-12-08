@@ -15,7 +15,8 @@ append-only. Proposals moved here from `docs/proposals/` (the shipped ones, now 
 - **New proposal** → a dated file here: the ask, the file(s) it would touch, the
   smallest shape that serves the known use, and the design risks to settle first.
 - **Scheduled** → the roadmap names the release line it ships on, and the file's
-  **Status** line says so. Every open proposal below is scheduled.
+  **Status** line says so. Every open proposal below is scheduled, or held for a consumer
+  ask with the reason in its file.
 - **Shipped** → set **Status** to shipped with the release, and move the file to
   [`archive/`](archive/).
 - **Turns out to be a bug or a producer/consumer contract** → move it to
@@ -25,8 +26,8 @@ append-only. Proposals moved here from `docs/proposals/` (the shipped ones, now 
 
 | Proposal | Touches | Scheduled |
 |----------|---------|-----------|
-| [`2026-06-23-json-merge-patch-and-rpc-batch.md`](2026-06-23-json-merge-patch-and-rpc-batch.md) | `src/rpc/` | **1.14.x** (batch first at 1.14.0, then merge patch) |
-| [`2026-06-23-tls-alpn-extensions.md`](2026-06-23-tls-alpn-extensions.md) | `src/http/conn.cyr` ALPN wire | **1.14.x** (after the 1.13 request-context slot) |
+| [`2026-06-23-json-merge-patch-and-rpc-batch.md`](2026-06-23-json-merge-patch-and-rpc-batch.md) | `src/rpc/` | Merge patch **shipped at 1.14.3**; batch **held for a consumer ask** (MCP removed batching; see the file) |
+| [`2026-06-23-tls-alpn-extensions.md`](2026-06-23-tls-alpn-extensions.md) | `src/http/conn.cyr` ALPN wire | **1.14.4** (after the 1.13 request-context slot) |
 | [`2026-06-23-connect-proxy-tunneling.md`](2026-06-23-connect-proxy-tunneling.md) | `src/http/conn.cyr` + client | **1.15.0** |
 | [`2026-06-23-cookie-jar.md`](2026-06-23-cookie-jar.md) | `src/http/` (new) | **1.15.x** |
 
