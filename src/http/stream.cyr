@@ -36,6 +36,15 @@ enum SandhiStreamOff {
 var SANDHI_STREAM_RESULT_SIZE = 32;
 const _SANDHI_STREAM_READ_CHUNK = 16384;
 const _SANDHI_STREAM_BUF_CAP    = 262144;
+# The largest cap a stream takes (2^62); a larger one is held to it.
+const _SANDHI_STREAM_CAP_MAX    = 0x4000000000000000;
+
+# Stream mode: every 2xx body is parsed as SSE.
+const _SANDHI_STREAM_SSE       = 0;
+# Stream mode: a 2xx application/json body is delivered as one event.
+const _SANDHI_STREAM_JSON_OK   = 1;
+# The response being read is a _SANDHI_STREAM_JSON_OK one-event body.
+const _SANDHI_STREAM_JSON_BODY = 2;
 
 fn _sandhi_stream_result_a(a, status, events, err, stopped): i64 {
     var r = alloc_via(a, SANDHI_STREAM_RESULT_SIZE);
@@ -206,29 +215,20 @@ fn _sandhi_stream_headers_end(sb): i64 {
 # The same, scanning from `from`. 1.14.1 — `\n\n` ends a block too, as the
 # buffered client has always accepted (S6-13: an LF-only server streamed to
 # PROTOCOL), and a caller resumes from 3 bytes before what it scanned last
-# (S6-15: every read rescanned the block from byte 0).
+# (S6-15: every read rescanned the block from byte 0). The rule is the
+# buffered client's (`_sandhi_resp_head_end_from`), so a bare-LF line closed
+# by a CRLF blank line (`\n\r\n`) ends a head too: it ended none, and the
+# stream or download waited until the cap or the peer's close.
 fn _sandhi_stream_headers_end_from(sb, from): i64 {
-    var p = _sandhi_sb_ptr(sb);
-    var n = _sandhi_sb_len(sb);
-    var i = from;
-    if (i < 0) { i = 0; }
-    while (i + 1 < n) {
-        var c = load8(p + i);
-        if (c == 10 && load8(p + i + 1) == 10) { return i + 2; }
-        if (c == 13 && i + 3 < n && load8(p + i + 1) == 10
-          && load8(p + i + 2) == 13 && load8(p + i + 3) == 10) {
-            return i + 4;
-        }
-        i = i + 1;
-    }
-    return 0 - 1;
+    return _sandhi_resp_head_end_from(_sandhi_sb_ptr(sb), from, _sandhi_sb_len(sb));
 }
 
 # Read a response head into `buf`, which may already hold bytes, skipping
 # interim 1xx heads (101 is final): the final head's length, its bytes at
 # the front of `buf`, or `0 - SANDHI_ERR_*`. A head longer than `cap` is
-# PROTOCOL; each read is bounded as the stream's are. `buf` must have room
-# for `cap` bytes and one read. Shared by the stream and download. 1.14.1
+# PROTOCOL; each read is bounded and its failure named as the stream's are
+# (`_sandhi_conn_recv_err_kind`). `buf` must have room for `cap` bytes and
+# one read. Shared by the stream and download. 1.14.1
 fn _sandhi_stream_read_head(conn, buf, scratch, cap, read_ms, deadline_ms): i64 {
     var scan = 0;
     loop {
@@ -248,8 +248,7 @@ fn _sandhi_stream_read_head(conn, buf, scratch, cap, read_ms, deadline_ms): i64 
         scan = len - 3;
         if (scan < 0) { scan = 0; }
         var n = _sandhi_conn_recv_dl(conn, scratch, _SANDHI_STREAM_READ_CHUNK, read_ms, deadline_ms);
-        if (n == 0 - _SANDHI_EAGAIN) { return 0 - SANDHI_ERR_TIMEOUT; }
-        if (n < 0) { return 0 - SANDHI_ERR_CONNECT; }
+        if (n < 0) { return 0 - _sandhi_conn_recv_err_kind(n); }
         if (n == 0) { return 0 - SANDHI_ERR_PROTOCOL; }
         var ap = _sandhi_sb_append(buf, scratch, n);
         if (ap == 0 - 2) { return 0 - SANDHI_ERR_INTERNAL; }
@@ -262,6 +261,14 @@ fn _sandhi_stream_read_head(conn, buf, scratch, cap, read_ms, deadline_ms): i64 
 # headers (parsed into `a`), 1 when the body is chunked, and the declared
 # Content-Length (-1 when absent) to the three words at `out`. A malformed
 # Content-Length is PROTOCOL. 1.14.1
+#
+# 1.14.1 — a head that repeats Content-Length, Transfer-Encoding or Host, or
+# carries Transfer-Encoding with Content-Length, is PROTOCOL, as the buffered
+# client refuses it (`_sandhi_resp_frame_nb_a`, RFC 9112 §6.3). Through 1.14.0
+# the download framed such a body by the first field (`Content-Length: 5`
+# then `Content-Length: 100` wrote 5 bytes and reported OK) and decoded a
+# chunked body whatever Content-Length said; the stream, framing by
+# Content-Length since 1.14.1, took the first field too (STREAM-4).
 fn _sandhi_stream_parse_head_a(a, hp, he, out): i64 {
     var status = _sandhi_resp_status(hp, he);
     if (status == 0) { return 0 - SANDHI_ERR_PROTOCOL; }
@@ -273,9 +280,22 @@ fn _sandhi_stream_parse_head_a(a, hp, he, out): i64 {
     if (hend < hstart) { hend = hstart; }
     # 1.9.12 P1 — OOM here answers 0, and `_sandhi_resp_is_chunked(0)` is
     # `vec_len(0)` → SIGSEGV. `src/http/h2/response.cyr` has carried this
-    # guard since 1.2.8.
-    var headers = sandhi_headers_parse_a(a, hp + hstart, hend - hstart);
+    # guard since 1.2.8. 1.14.1 — 0 too when `a` could not hold a field of
+    # the head; the fields before it came back as the whole head, so a
+    # Transfer-Encoding, Content-Length or Content-Type after it was lost and
+    # the body framed without it (raw chunk framing sunk, a JSON answer
+    # dropped) under SANDHI_OK. The stream and every download hop parse here.
+    var bad[8];
+    var headers = _sandhi_headers_parse_x_a(a, hp + hstart, hend - hstart, &bad);
     if (headers == 0) { return 0 - SANDHI_ERR_INTERNAL; }
+    # 1.14.1 — a header section opening with an obs-fold line is PROTOCOL, as
+    # the buffered client refuses it.
+    if (load64(&bad) == 1) { return 0 - SANDHI_ERR_PROTOCOL; }
+    if (sandhi_headers_smuggle_dup(headers) == 1) { return 0 - SANDHI_ERR_PROTOCOL; }
+    if (sandhi_headers_has(headers, "Transfer-Encoding") == 1
+      && sandhi_headers_has(headers, "Content-Length") == 1) {
+        return 0 - SANDHI_ERR_PROTOCOL;
+    }
     var chunked = 0;
     if (_sandhi_resp_is_chunked(headers) == 1) { chunked = 1; }
     var clen = 0 - 1;
@@ -290,6 +310,22 @@ fn _sandhi_stream_parse_head_a(a, hp, he, out): i64 {
     store64(out + 8, chunked);
     store64(out + 16, clen);
     return status;
+}
+
+# 1 when `headers` say `Content-Type: application/json`, the type in any case,
+# parameters allowed (`application/json; charset=utf-8`). 1.14.1
+fn _sandhi_stream_is_json(headers): bool {
+    var ct = sandhi_headers_get(headers, "Content-Type");
+    if (ct == 0) { return false; }
+    var want = "application/json";
+    var i = 0;
+    while (i < 16) {
+        if (_sandhi_hdr_to_lower(load8(ct + i)) != load8(want + i)) { return false; }
+        i = i + 1;
+    }
+    var c = load8(ct + 16);
+    if (c == 0 || c == 59 || c == 32 || c == 9) { return true; }
+    return false;
 }
 
 # ================================================================
@@ -627,6 +663,15 @@ fn _sandhi_stream_open_a(a, u, method, req, headers, opts, deadline_ms, err_cell
 # handshake too, and an IPv6-only host is reached (S6-19). A method that is
 # not a token is PARSE before anything is opened (S7-18).
 fn sandhi_http_stream_opts_a(a, url, method, user_headers, body, body_len, cb, ctx, opts): i64 {
+    return _sandhi_stream_opts_mode_a(a, url, method, user_headers, body, body_len, cb, ctx, opts,
+      _SANDHI_STREAM_SSE);
+}
+
+# `sandhi_http_stream_opts_a` in stream mode `mode`: _SANDHI_STREAM_SSE, or
+# _SANDHI_STREAM_JSON_OK, in which a 2xx `application/json` answer is handed
+# to `cb` as one event (see `_sandhi_strm_json_event`). The MCP stream's
+# entry; the public verbs stay SSE. 1.14.1
+fn _sandhi_stream_opts_mode_a(a, url, method, user_headers, body, body_len, cb, ctx, opts, mode): i64 {
     var u = sandhi_url_parse_a(a, url);
     if (u == 0) { return _sandhi_stream_result_a(a, 0, 0, SANDHI_ERR_PARSE, 0); }
     if (_sandhi_hdr_is_token(method) == 0) { return _sandhi_stream_result_a(a, 0, 0, SANDHI_ERR_PARSE, 0); }
@@ -642,7 +687,7 @@ fn sandhi_http_stream_opts_a(a, url, method, user_headers, body, body_len, cb, c
     var conn = _sandhi_stream_open_a(a, u, method, req, user_headers, opts, deadline_ms, &oe);
     if (conn == 0) { return _sandhi_stream_result_a(a, 0, 0, load64(&oe), 0); }
     var cap = sandhi_http_options_bytes(opts);
-    return _sandhi_stream_run_a(a, conn, req, body, body_len, cb, ctx, cap, deadline_ms, opts);
+    return _sandhi_stream_run_mode_a(a, conn, req, body, body_len, cb, ctx, cap, deadline_ms, opts, mode);
 }
 
 fn sandhi_http_stream_opts(url, method, user_headers, body, body_len, cb, ctx, opts): i64 {
@@ -651,11 +696,18 @@ fn sandhi_http_stream_opts(url, method, user_headers, body, body_len, cb, ctx, o
 
 # Send the request + drive the read loop. Extracted so the caller
 # stays under the Cyrius local-count threshold. Maps timeout errno
-# (SO_RCVTIMEO / SO_SNDTIMEO) to SANDHI_ERR_TIMEOUT; any other I/O
-# fail maps to SANDHI_ERR_CONNECT. deadline_ms (0 = none) bounds the
-# overall stream lifetime. `opts` (0 = none) carries the idle-turn
-# options to the body loop. Closes `conn`.
+# (SO_RCVTIMEO / SO_SNDTIMEO) to SANDHI_ERR_TIMEOUT, a read the TLS layer
+# refused to SANDHI_ERR_TLS (1.14.1, `_sandhi_conn_recv_err_kind`; it was
+# CONNECT, R11-TLS-1); any other I/O fail maps to SANDHI_ERR_CONNECT.
+# deadline_ms (0 = none) bounds the overall stream lifetime. `opts` (0 =
+# none) carries the idle-turn options to the body loop. Closes `conn`.
 fn _sandhi_stream_run_a(a, conn, req, body, body_len, cb, ctx, cap, deadline_ms, opts): i64 {
+    return _sandhi_stream_run_mode_a(a, conn, req, body, body_len, cb, ctx, cap, deadline_ms, opts,
+      _SANDHI_STREAM_SSE);
+}
+
+# The same in stream mode `mode` (`_sandhi_stream_opts_mode_a`). 1.14.1
+fn _sandhi_stream_run_mode_a(a, conn, req, body, body_len, cb, ctx, cap, deadline_ms, opts, mode): i64 {
     var req_data = 0;
     if (req != 0) { req_data = str_data(req); }
     if (req_data == 0) {
@@ -687,7 +739,7 @@ fn _sandhi_stream_run_a(a, conn, req, body, body_len, cb, ctx, cap, deadline_ms,
             return _sandhi_stream_result_a(a, 0, 0, SANDHI_ERR_CONNECT, 0);
         }
     }
-    var out = _sandhi_stream_read_loop_a(a, conn, cb, ctx, cap, deadline_ms, opts);
+    var out = _sandhi_stream_read_loop_mode_a(a, conn, cb, ctx, cap, deadline_ms, opts, mode);
     sandhi_conn_close(conn);
     return out;
 }
@@ -771,9 +823,10 @@ enum _SandhiStrmOff {
     _SANDHI_STRM_CAP     = 80;
     _SANDHI_STRM_OWN     = 88;
     _SANDHI_STRM_CHUNK   = 96;
+    _SANDHI_STRM_MODE    = 112;
 }
 
-const _SANDHI_STRM_SIZE = 112;
+const _SANDHI_STRM_SIZE = 120;
 
 fn _sandhi_strm_free(st): i64 {
     if (st == 0) { return 0; }
@@ -790,7 +843,8 @@ fn _sandhi_strm_free(st): i64 {
 # _SANDHI_STRM_SIZE bytes: conn, raw body buffer, decoded buffer (0 unless
 # chunked), SSE state, read buffer, cb, cb ctx, events dispatched, 1 once cb
 # answered 0, Content-Length bytes still due (-1 when not length-framed),
-# cap, 1 when the raw buffer is the state's own, the 16-byte chunk state.
+# cap, 1 when the raw buffer is the state's own, the 16-byte chunk state, the
+# stream mode (_SANDHI_STREAM_SSE here; 1.14.1).
 fn _sandhi_strm_new(conn, cb, ctx, cap): i64 {
     var st = fl_alloc(_SANDHI_STRM_SIZE);
     if (st == 0) { return 0; }
@@ -838,10 +892,12 @@ fn _sandhi_strm_emit(st, ev): i64 {
 
 # Parse every complete line in `sb`, dispatching events, and drop them.
 # The bytes consumed, or `0 - SANDHI_ERR_*`: PROTOCOL when an event outgrows
-# the cap, INTERNAL when no memory.
+# the cap, INTERNAL when no memory. A one-event JSON body is not parsed: it
+# stays whole in `sb` until it ends (`_sandhi_strm_json_event`).
 fn _sandhi_strm_parse(st, sb): i64 {
     var n = _sandhi_sb_len(sb);
     if (n == 0) { return 0; }
+    if (load64(st + _SANDHI_STRM_MODE) == _SANDHI_STREAM_JSON_BODY) { return 0; }
     var used = _sandhi_sse_st_feed(load64(st + _SANDHI_STRM_SSE), _sandhi_sb_ptr(sb), n,
       &_sandhi_strm_emit, st);
     if (used == 0 - 1) { return 0 - SANDHI_ERR_PROTOCOL; }
@@ -858,6 +914,12 @@ fn _sandhi_strm_parse(st, sb): i64 {
 # when the decoded buffer filled, the raw bytes behind it (complete events,
 # the terminal chunk) waited for more network bytes and were dropped at EOF
 # with SANDHI_OK (S6-06).
+#
+# 1.14.1 — the events decoded ahead of malformed chunk framing are dispatched
+# before it ends the stream PROTOCOL, and a callback that stops at one of them
+# ends it OK, stopped, as when the framing arrives in a later read. Through
+# 1.14.0 what the same read decoded was dropped: whether a complete event
+# reached the callback depended on how the bytes were segmented (STREAM-3).
 fn _sandhi_strm_pump(st): i64 {
     var cap = load64(st + _SANDHI_STRM_CAP);
     var body = load64(st + _SANDHI_STRM_BODY);
@@ -872,11 +934,11 @@ fn _sandhi_strm_pump(st): i64 {
     loop {
         var b0 = _sandhi_sb_len(body);
         var d = _sandhi_stream_decode_chunked_into(body, chunk, dec);
-        if (d == 0 - 1) { return SANDHI_ERR_PROTOCOL; }
-        if (d < 0) { return SANDHI_ERR_INTERNAL; }
+        if (d == 0 - 2) { return SANDHI_ERR_INTERNAL; }
         var used = _sandhi_strm_parse(st, dec);
         if (used < 0) { return 0 - used; }
         if (load64(st + _SANDHI_STRM_STOP) == 1) { return SANDHI_OK; }
+        if (d < 0) { return SANDHI_ERR_PROTOCOL; }
         if (_sandhi_sb_len(body) == b0 && used == 0) { break; }
     }
     if (_sandhi_sb_len(dec) > cap) { return SANDHI_ERR_PROTOCOL; }
@@ -904,6 +966,31 @@ fn _sandhi_strm_eof(st): i64 {
     return SANDHI_OK;
 }
 
+# A one-event JSON body that has ended: lend it to the callback as one event
+# named "message" whose data is the body, with no id and retry unset, valid
+# until the callback returns like any event. The body is at most the cap (the
+# pump ends a longer one PROTOCOL, as it does an SSE event); an empty body is
+# no event. Nothing to do unless the mode is _SANDHI_STREAM_JSON_BODY and the
+# callback has not stopped the stream. SANDHI_OK. 1.14.1
+fn _sandhi_strm_json_event(st): i64 {
+    if (load64(st + _SANDHI_STRM_MODE) != _SANDHI_STREAM_JSON_BODY) { return SANDHI_OK; }
+    if (load64(st + _SANDHI_STRM_STOP) == 1) { return SANDHI_OK; }
+    var sb = load64(st + _SANDHI_STRM_DEC);
+    if (sb == 0) { sb = load64(st + _SANDHI_STRM_BODY); }
+    var n = _sandhi_sb_len(sb);
+    if (n == 0) { return SANDHI_OK; }
+    var p = _sandhi_sb_ptr(sb);
+    store8(p + n, 0);
+    var ev[40];
+    store64(&ev + SANDHI_SSE_OFF_EVENT, "message");
+    store64(&ev + SANDHI_SSE_OFF_DATA, p);
+    store64(&ev + SANDHI_SSE_OFF_ID, 0);
+    store64(&ev + SANDHI_SSE_OFF_RETRY, SANDHI_SSE_RETRY_UNSET);
+    store64(&ev + SANDHI_SSE_OFF_RES, 0);
+    _sandhi_strm_emit(st, &ev);
+    return SANDHI_OK;
+}
+
 # Append `n` body bytes and pump them. The raw buffer always has room for
 # one read after a pump, so an append over its cap is PROTOCOL.
 fn _sandhi_strm_push(st, src, n): i64 {
@@ -915,7 +1002,8 @@ fn _sandhi_strm_push(st, src, n): i64 {
 }
 
 # Read the head, set up the body framing: the status, or `0 - SANDHI_ERR_*`.
-# A 204 or 304 has no body.
+# A 204 or 304 has no body. In mode _SANDHI_STREAM_JSON_OK a 2xx
+# `application/json` head makes the body one event (1.14.1).
 fn _sandhi_strm_head_a(a, st, deadline_ms, opts): i64 {
     var body = load64(st + _SANDHI_STRM_BODY);
     var he = _sandhi_stream_read_head(load64(st + _SANDHI_STRM_CONN), body,
@@ -925,6 +1013,10 @@ fn _sandhi_strm_head_a(a, st, deadline_ms, opts): i64 {
     var hd[24];
     var status = _sandhi_stream_parse_head_a(a, _sandhi_sb_ptr(body), he, &hd);
     if (status < 0) { return status; }
+    if (load64(st + _SANDHI_STRM_MODE) == _SANDHI_STREAM_JSON_OK && status >= 200 && status < 300
+      && _sandhi_stream_is_json(load64(&hd)) == 1) {
+        store64(st + _SANDHI_STRM_MODE, _SANDHI_STREAM_JSON_BODY);
+    }
     _sandhi_sb_consume(body, he);
     if (load64(&hd + 8) == 1) {
         var e = _sandhi_strm_chunked(st);
@@ -945,7 +1037,7 @@ fn _sandhi_strm_head_a(a, st, deadline_ms, opts): i64 {
 }
 
 # The body loop: SANDHI_OK when the body ended or the callback stopped it, or
-# the error that ended it.
+# the error that ended it (a failed read's by `_sandhi_conn_recv_err_kind`).
 fn _sandhi_strm_loop(st, deadline_ms, opts): i64 {
     var conn = load64(st + _SANDHI_STRM_CONN);
     var scratch = load64(st + _SANDHI_STRM_SCRATCH);
@@ -960,8 +1052,7 @@ fn _sandhi_strm_loop(st, deadline_ms, opts): i64 {
         if (w == _SANDHI_STREAM_WAIT_TIMEOUT) { err = SANDHI_ERR_TIMEOUT; break; }
         if (w == _SANDHI_STREAM_WAIT_STOP) { store64(st + _SANDHI_STRM_STOP, 1); break; }
         var n = _sandhi_conn_recv_dl(conn, scratch, _SANDHI_STREAM_READ_CHUNK, read_ms, deadline_ms);
-        if (n == 0 - _SANDHI_EAGAIN) { err = SANDHI_ERR_TIMEOUT; break; }
-        if (n < 0) { err = SANDHI_ERR_CONNECT; break; }
+        if (n < 0) { err = _sandhi_conn_recv_err_kind(n); break; }
         if (n == 0) { err = _sandhi_strm_eof(st); break; }
         last_ms = clock_now_ms();
         var left = load64(st + _SANDHI_STRM_LEFT);
@@ -977,12 +1068,25 @@ fn _sandhi_strm_loop(st, deadline_ms, opts): i64 {
 # Read loop: drain headers, then feed body bytes through SSE parser.
 # Returns stream-result. Handles chunked, Content-Length and close-delimited
 # bodies. `cap` <= 0 is the buffered client's default, 256 KiB (1.14.1; it
-# failed on the first byte, S6-13).
+# failed on the first byte, S6-13). A cap over 2^62 is held to 2^62
+# (`_SANDHI_STREAM_CAP_MAX`), more than any stream can hold: 1.14.1 — a cap
+# within 16 KiB of 2^63 (the largest value, a "no limit") overflowed the
+# buffers' `cap + 16384` and the SSE parser's `max + 1`, so the first event
+# ended the stream PROTOCOL.
 fn _sandhi_stream_read_loop_a(a, conn, cb, ctx, cap, deadline_ms, opts): i64 {
+    return _sandhi_stream_read_loop_mode_a(a, conn, cb, ctx, cap, deadline_ms, opts, _SANDHI_STREAM_SSE);
+}
+
+# The same in stream mode `mode` (`_sandhi_stream_opts_mode_a`): with
+# _SANDHI_STREAM_JSON_OK a 2xx application/json body that ends cleanly is
+# handed to `cb` as one event once it has ended. 1.14.1
+fn _sandhi_stream_read_loop_mode_a(a, conn, cb, ctx, cap, deadline_ms, opts, mode): i64 {
     var c = cap;
     if (c <= 0) { c = _SANDHI_HTTP_RESP_BUF_SIZE; }
+    if (c > _SANDHI_STREAM_CAP_MAX) { c = _SANDHI_STREAM_CAP_MAX; }
     var st = _sandhi_strm_new(conn, cb, ctx, c);
     if (st == 0) { return _sandhi_stream_result_a(a, 0, 0, SANDHI_ERR_INTERNAL, 0); }
+    store64(st + _SANDHI_STRM_MODE, mode);
     var status = _sandhi_strm_head_a(a, st, deadline_ms, opts);
     var err = SANDHI_OK;
     if (status < 0) {
@@ -992,6 +1096,7 @@ fn _sandhi_stream_read_loop_a(a, conn, cb, ctx, cap, deadline_ms, opts): i64 {
         err = SANDHI_ERR_REMOTE;
     } else {
         err = _sandhi_strm_loop(st, deadline_ms, opts);
+        if (err == SANDHI_OK) { err = _sandhi_strm_json_event(st); }
     }
     var events = load64(st + _SANDHI_STRM_EVENTS);
     var stopped = 0;
@@ -1015,6 +1120,7 @@ fn _sandhi_stream_read_loop(conn, cb, ctx, cap, deadline_ms, opts): i64 {
 fn _sandhi_stream_body_loop_a(a, conn, body_sb, scratch, chunked, status, cb, ctx, cap, deadline_ms, opts): i64 {
     var c = cap;
     if (c <= 0) { c = _SANDHI_HTTP_RESP_BUF_SIZE; }
+    if (c > _SANDHI_STREAM_CAP_MAX) { c = _SANDHI_STREAM_CAP_MAX; }
     var st = _sandhi_strm_new(conn, cb, ctx, c);
     if (st == 0) { return _sandhi_stream_result_a(a, status, 0, SANDHI_ERR_INTERNAL, 0); }
     var err = SANDHI_OK;

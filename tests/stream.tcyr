@@ -1,10 +1,10 @@
 # sandhi stream / download / TLS-policy suite (1.14.1)
 #
 # The rows for the 1.14.1 repairs to src/http/stream.cyr, sse.cyr and
-# download.cyr and to src/tls_policy/: each one fails on the code before its
-# fix (the CHANGELOG entry names the finding). Loopback peers run on threads;
-# a row that needs loopback or concurrent threads skips without them, and the
-# crash sweeps skip where there is no fork (Windows).
+# download.cyr, to the MCP stream and to src/tls_policy/: each one fails on
+# the code before its fix (the CHANGELOG entry names the finding). Loopback
+# peers run on threads; a row that needs loopback or concurrent threads skips
+# without them, and the crash sweeps skip where there is no fork (Windows).
 # Stdlib auto-included via cyrius.cyml; sandhi modules below (module order).
 
 include "src/version_str.cyr"
@@ -76,6 +76,7 @@ var _ts_n1 = 0;
 var _ts_p2 = 0;
 var _ts_n2 = 0;
 var _ts_alt = 0;
+var _ts_route = 0;
 var _ts_pre_ms = 0;
 var _ts_gap_ms = 0;
 var _ts_hold_ms = 0;
@@ -91,15 +92,29 @@ fn _ts_wait(ms): i64 {
     return 0;
 }
 
-# The scripted peer. For each connection: read the request head, wait
+# 1 when the cstr `buf` holds a whole request: its head, and the body its
+# Content-Length declares (a POST's), so the peer never closes on unread bytes.
+fn _ts_req_done(buf, have): i64 {
+    var he = strstr(buf, "\r\n\r\n");
+    if (he < 0) { return 0; }
+    var ci = strstr(buf, "Content-Length: ");
+    if (ci < 0 || ci > he) { return 1; }
+    if (have >= he + 4 + atoi(buf + ci + 16)) { return 1; }
+    return 0;
+}
+
+# The scripted peer. For each connection: read the request (`_ts_req_done`), wait
 # `_ts_pre_ms`, write part 1 (`_ts_alt` instead from the second connection on,
-# when set), wait `_ts_gap_ms`, write part 2, hold the connection
+# when set; with `_ts_route` set, `_ts_alt` for a GET of /next and part 1 for
+# any other), wait `_ts_gap_ms`, write part 2, hold the connection
 # `_ts_hold_ms`, close. It serves `_ts_max_conns` connections, or until
-# `_ts_stop` (its listener has a 1 s accept timeout). It allocates nothing, so
-# a row may measure the global heap around a request.
+# `_ts_stop` (it waits for each 50 ms at a time with fd_wait_ready: an accept
+# timeout does not wake a blocked accept on macOS or Windows). It allocates
+# nothing, so a row may measure the global heap around a request.
 fn _ts_peer(arg) {
     var buf[4096];
     while (_ts_served < _ts_max_conns && _ts_stop == 0) {
+        if (fd_wait_ready(_ts_lfd, 0, 50) != 1) { continue; }
         var at, cfd = sock_accept(_ts_lfd);
         if (is_err_result(at) == 1) { continue; }
         sock_set_recv_timeout(cfd, 3, 0);
@@ -110,13 +125,15 @@ fn _ts_peer(arg) {
             if (is_err_result(rt) == 1 || n <= 0) { done = 1; } else {
                 have = have + n;
                 store8(&buf + have, 0);
-                if (strstr(&buf, "\r\n\r\n") >= 0) { done = 1; }
+                if (_ts_req_done(&buf, have) == 1) { done = 1; }
             }
         }
         store8(&buf + have, 0);
         if (strstr(&buf, "Accept: text/event-stream\r\n") >= 0) { _ts_saw_accept = _ts_saw_accept + 1; }
         if (_ts_pre_ms > 0) { sleep_ms(_ts_pre_ms); }
-        if (_ts_alt != 0 && _ts_served >= 1) {
+        if (_ts_route == 1 && memeq(&buf, "GET /next ", 10) == 1) {
+            sock_send_all(cfd, _ts_alt, strlen(_ts_alt));
+        } elif (_ts_route == 0 && _ts_alt != 0 && _ts_served >= 1) {
             sock_send_all(cfd, _ts_alt, strlen(_ts_alt));
         } elif (_ts_n1 > 0) {
             sock_send_all(cfd, _ts_p1, _ts_n1);
@@ -136,6 +153,7 @@ fn _ts_reset(): i64 {
     _ts_hold_ms = 0;
     _ts_max_conns = 1;
     _ts_alt = 0;
+    _ts_route = 0;
     return 0;
 }
 
@@ -169,6 +187,9 @@ fn _ts_finish(t): i64 {
 # A peer that accepts one connection and says nothing for `_ts_hold_ms`
 # (or until `_ts_stop`).
 fn _ts_silent(arg) {
+    while (fd_wait_ready(_ts_lfd, 0, 50) != 1) {
+        if (_ts_stop != 0) { return 0; }
+    }
     var at, cfd = sock_accept(_ts_lfd);
     if (is_err_result(at) == 1) { return 0; }
     _ts_wait(_ts_hold_ms);
@@ -206,7 +227,26 @@ fn _ts_ev_reset(): i64 {
     _ts_events = 0;
     _ts_null_events = 0;
     _ts_last_len = 0;
+    if (_ts_last_data != 0) { store8(_ts_last_data, 0); }
     return 0;
+}
+
+var _ts_j_name_ok = 0;
+var _ts_j_id = 0;
+var _ts_j_retry = 0;
+var _ts_cb_stop = 0;
+
+# `_ts_on_event`, also noting whether the event is named "message", its id
+# and its retry; it answers 0 (stop) when `_ts_cb_stop` is set.
+fn _ts_on_json(ctx, ev): i64 {
+    _ts_on_event(ctx, ev);
+    var nm = sandhi_sse_event_name(ev);
+    _ts_j_name_ok = 0;
+    if (nm != 0 && streq(nm, "message") == 1) { _ts_j_name_ok = 1; }
+    _ts_j_id = sandhi_sse_event_id(ev);
+    _ts_j_retry = sandhi_sse_event_retry(ev);
+    if (_ts_cb_stop == 1) { return 0; }
+    return 1;
 }
 
 var _ts_sink_buf = 0;
@@ -230,6 +270,12 @@ fn _ts_sink(ctx, buf, len): i64 {
 fn _ts_sink_count(ctx, buf, len): i64 {
     _ts_sink_take(buf, len);
     return len;
+}
+
+# A sink that takes the bytes and stops the download.
+fn _ts_sink_stop(ctx, buf, len): i64 {
+    _ts_sink_take(buf, len);
+    return 0;
 }
 
 fn _ts_sink_reset(): i64 {
@@ -296,10 +342,14 @@ fn _ts_w_set(buf, len, split, gap, hold): i64 {
 }
 
 var _ts_elapsed = 0;
+var _ts_loop_mode = 0;
+var _ts_loop_cb = 0;
 
 # Run `_sandhi_stream_read_loop_a(a, ...)` on a plaintext conn over a loopback
 # pair whose far end `_ts_writer` drives. The result (its elapsed time in
-# `_ts_elapsed`), or 0 when the pair cannot be set up.
+# `_ts_elapsed`), or 0 when the pair cannot be set up. With `_ts_loop_mode`
+# set it runs `_sandhi_stream_read_loop_mode_a` in that mode, and with
+# `_ts_loop_cb` set calls that, not `_ts_on_event`.
 fn _ts_loop_run(port, a, cap, deadline_ms, opts): i64 {
     if (_ts_threads() == 0) { return 0; }
     var lfd = _ts_listen(port);
@@ -321,8 +371,15 @@ fn _ts_loop_run(port, a, cap, deadline_ms, opts): i64 {
     store64(conn + SANDHI_CONN_OFF_0RTT_STATUS, 0);
     var t = thread_create(&_ts_writer, 0);
     if (t == 0) { sock_close(sfd); sock_close(cfd); sock_close(lfd); return 0; }
+    var cb = _ts_loop_cb;
+    if (cb == 0) { cb = &_ts_on_event; }
     var t0 = clock_now_ms();
-    var r = _sandhi_stream_read_loop_a(a, conn, &_ts_on_event, 0, cap, deadline_ms, opts);
+    var r = 0;
+    if (_ts_loop_mode == 0) {
+        r = _sandhi_stream_read_loop_a(a, conn, cb, 0, cap, deadline_ms, opts);
+    } else {
+        r = _sandhi_stream_read_loop_mode_a(a, conn, cb, 0, cap, deadline_ms, opts, _ts_loop_mode);
+    }
     _ts_elapsed = clock_now_ms() - t0;
     # Close our end first: a writer still sending then fails rather than blocks.
     _ts_stop = 1;
@@ -365,10 +422,10 @@ fn _ts_sweep_case(): i64 {
     }
     var err = 0;
     if (_ts_sw_mode == 0 || _ts_sw_mode == 2) {
-        err = sandhi_stream_err(sandhi_http_stream_opts_a(a, "http://127.0.0.1:43108/x", "GET",
+        err = sandhi_stream_err(sandhi_http_stream_opts_a(a, "http://127.0.0.1:23108/x", "GET",
             0, 0, 0, &_ts_on_event, 0, 0));
     } else {
-        err = sandhi_download_err(sandhi_http_download_sink_a(a, "http://127.0.0.1:43108/x",
+        err = sandhi_download_err(sandhi_http_download_sink_a(a, "http://127.0.0.1:23108/x",
             &_ts_sink, 0, 0));
     }
     if (_ts_fd_count() != before) { return 3; }
@@ -426,14 +483,14 @@ fn _ts_tls_opts(): i64 {
 # Mutation: opening through the raw read_ms again fails both rows.
 fn test_tls_handshake_bounded_silent_peer() {
     if (_ts_threads() == 0) { assert_eq(1, 1, "tls bound: no concurrent threads — skipped"); return 0; }
-    var lfd = _ts_listen(43101);
+    var lfd = _ts_listen(23101);
     if (lfd < 0) { assert_eq(1, 1, "tls bound: loopback unavailable — skipped"); return 0; }
     _ts_lfd = lfd;
     _ts_hold_ms = 3000;
     _ts_stop = 0;
     var t = thread_create(&_ts_silent, 0);
     var t0 = clock_now_ms();
-    var r = sandhi_http_stream_opts("https://127.0.0.1:43101/", "GET", 0, 0, 0, &_ts_on_event, 0, _ts_tls_opts());
+    var r = sandhi_http_stream_opts("https://127.0.0.1:23101/", "GET", 0, 0, 0, &_ts_on_event, 0, _ts_tls_opts());
     var el = clock_now_ms() - t0;
     _ts_stop = 1;
     thread_join(t);
@@ -441,13 +498,13 @@ fn test_tls_handshake_bounded_silent_peer() {
     assert_eq(sandhi_stream_err(r), SANDHI_ERR_TIMEOUT, "tls bound: a silent TLS peer ends the stream TIMEOUT");
     assert_lt(el, 1500, "tls bound: at total_ms, not when the peer closes");
 
-    lfd = _ts_listen(43102);
+    lfd = _ts_listen(23102);
     if (lfd < 0) { assert_eq(1, 1, "tls bound: loopback unavailable — skipped"); return 0; }
     _ts_lfd = lfd;
     _ts_stop = 0;
     t = thread_create(&_ts_silent, 0);
     t0 = clock_now_ms();
-    var d = sandhi_http_download_sink("https://127.0.0.1:43102/", &_ts_sink, 0, _ts_tls_opts());
+    var d = sandhi_http_download_sink("https://127.0.0.1:23102/", &_ts_sink, 0, _ts_tls_opts());
     el = clock_now_ms() - t0;
     _ts_stop = 1;
     thread_join(t);
@@ -462,25 +519,25 @@ fn test_tls_handshake_bounded_silent_peer() {
 # row ends on the old code too.
 fn test_tls_handshake_bounded_unaccepted() {
     if (_ts_threads() == 0) { assert_eq(1, 1, "tls backlog: no concurrent threads — skipped"); return 0; }
-    var lfd = _ts_listen(43103);
+    var lfd = _ts_listen(23103);
     if (lfd < 0) { assert_eq(1, 1, "tls backlog: loopback unavailable — skipped"); return 0; }
     _ts_hold_ms = 3000;
     _ts_stop = 0;
     var t = thread_create(&_ts_close_later, lfd);
     var t0 = clock_now_ms();
-    var r = sandhi_http_stream_opts("https://127.0.0.1:43103/", "GET", 0, 0, 0, &_ts_on_event, 0, _ts_tls_opts());
+    var r = sandhi_http_stream_opts("https://127.0.0.1:23103/", "GET", 0, 0, 0, &_ts_on_event, 0, _ts_tls_opts());
     var el = clock_now_ms() - t0;
     _ts_stop = 1;
     thread_join(t);
     assert_eq(sandhi_stream_err(r), SANDHI_ERR_TIMEOUT, "tls backlog: a never-accepted stream ends TIMEOUT");
     assert_lt(el, 1500, "tls backlog: at total_ms");
 
-    lfd = _ts_listen(43104);
+    lfd = _ts_listen(23104);
     if (lfd < 0) { assert_eq(1, 1, "tls backlog: loopback unavailable — skipped"); return 0; }
     _ts_stop = 0;
     t = thread_create(&_ts_close_later, lfd);
     t0 = clock_now_ms();
-    var d = sandhi_http_download_sink("https://127.0.0.1:43104/", &_ts_sink, 0, _ts_tls_opts());
+    var d = sandhi_http_download_sink("https://127.0.0.1:23104/", &_ts_sink, 0, _ts_tls_opts());
     el = clock_now_ms() - t0;
     _ts_stop = 1;
     thread_join(t);
@@ -501,13 +558,13 @@ fn test_stream_leaves_caller_headers_alone() {
     _ts_reset();
     _ts_max_conns = 2;
     var resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: x\n\n";
-    var t = _ts_serve(43105, resp, strlen(resp), 0, 0);
+    var t = _ts_serve(23105, resp, strlen(resp), 0, 0);
     if (t == 0) { assert_eq(1, 1, "stream headers: loopback or concurrent threads unavailable — skipped"); return 0; }
     var hs = sandhi_headers_new();
     sandhi_headers_add(hs, "Authorization", "Bearer x");
     var a = arena_allocator_growable(4096);
     _ts_ev_reset();
-    var r1 = sandhi_http_stream_a(a, "http://127.0.0.1:43105/x", "GET", hs, 0, 0, &_ts_on_event, 0);
+    var r1 = sandhi_http_stream_a(a, "http://127.0.0.1:23105/x", "GET", hs, 0, 0, &_ts_on_event, 0);
     var e1 = sandhi_stream_err(r1);
     var n1 = sandhi_stream_events(r1);
     var c1 = sandhi_headers_count(hs);
@@ -519,7 +576,7 @@ fn test_stream_leaves_caller_headers_alone() {
     reset_via(a);
     var junk = alloc_via(a, 2048);
     memset(junk, 0x41, 2048);
-    var r2 = sandhi_http_stream_a(a, "http://127.0.0.1:43105/x", "GET", hs, 0, 0, &_ts_on_event, 0);
+    var r2 = sandhi_http_stream_a(a, "http://127.0.0.1:23105/x", "GET", hs, 0, 0, &_ts_on_event, 0);
     assert_eq(sandhi_stream_err(r2), SANDHI_OK, "stream headers: a second stream after the arena reset is OK");
     assert_eq(sandhi_stream_events(r2), 1, "stream headers: and gets its event");
     assert_eq(sandhi_headers_count(hs), 1, "stream headers: the block is still untouched");
@@ -574,7 +631,7 @@ fn test_stream_long_stream_fixed_arena() {
     var all = _ts_cat(head, body);
     _ts_w_set(all, strlen(all), 0, 0, 0);
     var a = arena_allocator(131072);
-    var r = _ts_loop_run(43106, a, 16384, 0, 0);
+    var r = _ts_loop_run(23106, a, 16384, 0, 0);
     if (r == 0 && _ts_threads() == 0) { assert_eq(1, 1, "long stream: no concurrent threads — skipped"); return 0; }
     assert_neq(r, 0, "long stream: a result comes back");
     assert_eq(_ts_null_events, 0, "long stream: the callback never gets a NULL event");
@@ -629,7 +686,7 @@ fn test_stream_open_event_parsed_once() {
     var all = _ts_cat(_ts_cat(head, lines), "\n");
     _ts_w_set(all, strlen(all), 8192, 5, 0);
     var a = arena_allocator_growable(65536);
-    var r = _ts_loop_run(43107, a, 262144, 0, 0);
+    var r = _ts_loop_run(23107, a, 262144, 0, 0);
     if (r == 0) { assert_eq(1, 1, "stream once: loopback or concurrent threads unavailable — skipped"); return 0; }
     assert_eq(sandhi_stream_err(r), SANDHI_OK, "stream once: OK");
     assert_eq(sandhi_stream_events(r), 1, "stream once: the one event");
@@ -652,7 +709,7 @@ fn test_tight_allocator_sweep() {
     _ts_reset();
     _ts_max_conns = 100000;
     var resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 9\r\n\r\ndata: x\n\n";
-    var t = _ts_serve(43108, resp, strlen(resp), 0, 0);
+    var t = _ts_serve(23108, resp, strlen(resp), 0, 0);
     if (t == 0) { assert_eq(1, 1, "tight alloc: loopback or concurrent threads unavailable — skipped"); return 0; }
     _ts_sw_signals = 0;
     _ts_sw_leaks = 0;
@@ -694,7 +751,7 @@ fn test_stream_chunked_full_buffer_loses_nothing() {
     var all = _ts_chunked_two_events();
     var head_len = strlen("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n");
     _ts_w_set(all, strlen(all), head_len + 6 + 5000 + 2, 100, 0);
-    var r = _ts_loop_run(43110, default_alloc(), 8192, 0, 0);
+    var r = _ts_loop_run(23110, default_alloc(), 8192, 0, 0);
     if (r == 0) { assert_eq(1, 1, "chunk full: loopback or concurrent threads unavailable — skipped"); return 0; }
     assert_eq(sandhi_stream_err(r), SANDHI_OK, "chunk full: OK");
     assert_eq(sandhi_stream_events(r), 2, "chunk full: both events arrive");
@@ -708,7 +765,7 @@ fn test_stream_chunked_ends_at_terminal_chunk() {
     var all = _ts_chunked_two_events();
     var head_len = strlen("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n");
     _ts_w_set(all, strlen(all), head_len + 6 + 5000 + 2, 100, 2000);
-    var r = _ts_loop_run(43111, default_alloc(), 8192, 0, 0);
+    var r = _ts_loop_run(23111, default_alloc(), 8192, 0, 0);
     if (r == 0) { assert_eq(1, 1, "chunk end: loopback or concurrent threads unavailable — skipped"); return 0; }
     assert_eq(sandhi_stream_events(r), 2, "chunk end: both events");
     assert_lt(_ts_elapsed, 1000, "chunk end: the stream ends at the terminal chunk, not at FIN");
@@ -723,9 +780,9 @@ fn test_download_stops_at_content_length() {
     _ts_reset();
     _ts_sink_reset();
     var resp = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhelloEXTRA-NOT-BODY";
-    var t = _ts_serve(43112, resp, strlen(resp), 0, 0);
+    var t = _ts_serve(23112, resp, strlen(resp), 0, 0);
     if (t == 0) { assert_eq(1, 1, "dl clen: loopback or concurrent threads unavailable — skipped"); return 0; }
-    var d = sandhi_http_download_sink("http://127.0.0.1:43112/x", &_ts_sink, 0, 0);
+    var d = sandhi_http_download_sink("http://127.0.0.1:23112/x", &_ts_sink, 0, 0);
     _ts_finish(t);
     assert_eq(sandhi_download_err(d), SANDHI_OK, "dl clen: OK");
     assert_eq(sandhi_download_bytes(d), 5, "dl clen: bytes_written is the Content-Length");
@@ -737,9 +794,9 @@ fn test_download_stops_at_content_length() {
     _ts_gap_ms = 100;
     var h = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n";
     var b = "helloEXTRA-NOT-BODY";
-    t = _ts_serve(43113, h, strlen(h), b, strlen(b));
+    t = _ts_serve(23113, h, strlen(h), b, strlen(b));
     if (t == 0) { assert_eq(1, 1, "dl clen: loopback unavailable — skipped"); return 0; }
-    d = sandhi_http_download_sink("http://127.0.0.1:43113/x", &_ts_sink, 0, 0);
+    d = sandhi_http_download_sink("http://127.0.0.1:23113/x", &_ts_sink, 0, 0);
     _ts_finish(t);
     assert_eq(sandhi_download_bytes(d), 5, "dl clen: the read past the body is clipped too");
     assert_streq(_ts_sink_buf, "hello", "dl clen: the sink got exactly the body (read)");
@@ -760,12 +817,12 @@ fn test_download_one_deadline_per_hop() {
     _ts_gap_ms = 600;
     var h = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n";
     var b = "0123456789";
-    var t = _ts_serve(43114, h, strlen(h), b, strlen(b));
+    var t = _ts_serve(23114, h, strlen(h), b, strlen(b));
     if (t == 0) { assert_eq(1, 1, "dl deadline: loopback or concurrent threads unavailable — skipped"); return 0; }
     var o = sandhi_http_options_new();
     sandhi_http_options_total_ms(o, 1000);
     var t0 = clock_now_ms();
-    var d = sandhi_http_download_sink("http://127.0.0.1:43114/x", &_ts_sink, 0, o);
+    var d = sandhi_http_download_sink("http://127.0.0.1:23114/x", &_ts_sink, 0, o);
     var el = clock_now_ms() - t0;
     _ts_finish(t);
     assert_eq(sandhi_download_err(d), SANDHI_ERR_TIMEOUT, "dl deadline: total_ms ends the body too");
@@ -783,13 +840,13 @@ fn test_download_one_deadline_per_hop() {
 fn test_stream_and_download_heap_bounded() {
     _ts_reset();
     var resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: hello\n\n";
-    var t = _ts_serve(43115, resp, strlen(resp), 0, 0);
+    var t = _ts_serve(23115, resp, strlen(resp), 0, 0);
     if (t == 0) { assert_eq(1, 1, "heap: loopback or concurrent threads unavailable — skipped"); return 0; }
     var o = sandhi_http_options_new();
     sandhi_http_options_max_response_bytes(o, 16777216);
     _ts_ev_reset();
     var u0 = alloc_used();
-    var r = sandhi_http_stream_opts("http://127.0.0.1:43115/x", "GET", 0, 0, 0, &_ts_on_event, 0, o);
+    var r = sandhi_http_stream_opts("http://127.0.0.1:23115/x", "GET", 0, 0, 0, &_ts_on_event, 0, o);
     var grew = alloc_used() - u0;
     _ts_finish(t);
     assert_eq(sandhi_stream_err(r), SANDHI_OK, "heap: the stream is OK");
@@ -799,10 +856,10 @@ fn test_stream_and_download_heap_bounded() {
     _ts_reset();
     _ts_sink_reset();
     var dresp = "HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\nhello world!";
-    t = _ts_serve(43116, dresp, strlen(dresp), 0, 0);
+    t = _ts_serve(23116, dresp, strlen(dresp), 0, 0);
     if (t == 0) { assert_eq(1, 1, "heap: loopback unavailable — skipped"); return 0; }
     u0 = alloc_used();
-    var d = sandhi_http_download_sink("http://127.0.0.1:43116/x", &_ts_sink, 0, 0);
+    var d = sandhi_http_download_sink("http://127.0.0.1:23116/x", &_ts_sink, 0, 0);
     grew = alloc_used() - u0;
     _ts_finish(t);
     assert_eq(sandhi_download_err(d), SANDHI_OK, "heap: the download is OK");
@@ -845,7 +902,7 @@ fn test_stream_truncated_chunked_is_protocol() {
     _ts_ev_reset();
     var all = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n9\r\ndata: 1\n\n\r\n20\r\ndata: cut sho";
     _ts_w_set(all, strlen(all), 0, 0, 0);
-    var r = _ts_loop_run(43117, default_alloc(), 65536, 0, 0);
+    var r = _ts_loop_run(23117, default_alloc(), 65536, 0, 0);
     if (r == 0) { assert_eq(1, 1, "chunk trunc: loopback or concurrent threads unavailable — skipped"); return 0; }
     assert_eq(sandhi_stream_err(r), SANDHI_ERR_PROTOCOL, "chunk trunc: FIN before the terminal chunk is PROTOCOL");
     assert_eq(sandhi_stream_events(r), 1, "chunk trunc: the complete event before it was delivered");
@@ -863,7 +920,7 @@ fn test_stream_small_cap_and_heads() {
     var head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
     var all = _ts_cat(head, _ts_repeat("data: abcd\n\n", 500));
     _ts_w_set(all, strlen(all), 0, 0, 0);
-    var r = _ts_loop_run(43118, default_alloc(), 4096, 0, 0);
+    var r = _ts_loop_run(23118, default_alloc(), 4096, 0, 0);
     if (r == 0) { assert_eq(1, 1, "small cap: loopback or concurrent threads unavailable — skipped"); return 0; }
     assert_eq(sandhi_stream_err(r), SANDHI_OK, "small cap: OK at cap 4096");
     assert_eq(sandhi_stream_events(r), 500, "small cap: all 500 events");
@@ -872,7 +929,8 @@ fn test_stream_small_cap_and_heads() {
     _ts_ev_reset();
     var lf = "HTTP/1.1 200 OK\nContent-Type: text/event-stream\n\ndata: x\n\n";
     _ts_w_set(lf, strlen(lf), 0, 0, 0);
-    r = _ts_loop_run(43119, default_alloc(), 65536, 0, 0);
+    r = _ts_loop_run(23119, default_alloc(), 65536, 0, 0);
+    if (r == 0) { assert_eq(1, 1, "lf head: loopback unavailable — skipped"); return 0; }
     assert_eq(sandhi_stream_status(r), 200, "lf head: status 200");
     assert_eq(sandhi_stream_events(r), 1, "lf head: the event");
 
@@ -880,7 +938,8 @@ fn test_stream_small_cap_and_heads() {
     _ts_ev_reset();
     var z = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: x\n\n";
     _ts_w_set(z, strlen(z), 0, 0, 0);
-    r = _ts_loop_run(43120, default_alloc(), 0, 0, 0);
+    r = _ts_loop_run(23120, default_alloc(), 0, 0, 0);
+    if (r == 0) { assert_eq(1, 1, "cap 0: loopback unavailable — skipped"); return 0; }
     assert_eq(sandhi_stream_err(r), SANDHI_OK, "cap 0: OK");
     assert_eq(sandhi_stream_events(r), 1, "cap 0: the event");
     return 0;
@@ -891,9 +950,43 @@ fn test_stream_head_over_cap() {
     _ts_ev_reset();
     var head = _ts_cat(_ts_cat("HTTP/1.1 200 OK\r\nX-Pad: ", _ts_repeat("p", 6000)), "\r\n\r\ndata: x\n\n");
     _ts_w_set(head, strlen(head), 0, 0, 0);
-    var r = _ts_loop_run(43129, default_alloc(), 4096, 0, 0);
+    var r = _ts_loop_run(23129, default_alloc(), 4096, 0, 0);
     if (r == 0) { assert_eq(1, 1, "head cap: loopback or concurrent threads unavailable — skipped"); return 0; }
     assert_eq(sandhi_stream_err(r), SANDHI_ERR_PROTOCOL, "head cap: a header block over the cap is PROTOCOL");
+    return 0;
+}
+
+# A cap of the largest value (a "no limit") streams as any large cap does. A
+# cap within 16 KiB of 2^63 overflowed the stream buffers' `cap + 16384` and
+# the SSE parser's `max + 1`, so the first event ended the stream PROTOCOL.
+# Mutation: dropping the clamp in `_sandhi_stream_read_loop_mode_a` fails both.
+fn test_stream_cap_near_max() {
+    _ts_ev_reset();
+    var big = 0x7FFFFFFFFFFFFFFF;
+    var plain = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: x\n\ndata: y\n\n";
+    _ts_w_set(plain, strlen(plain), 0, 0, 0);
+    var r = _ts_loop_run(23180, default_alloc(), big, 0, 0);
+    if (r == 0) { assert_eq(1, 1, "cap max: loopback or concurrent threads unavailable — skipped"); return 0; }
+    assert_eq(sandhi_stream_err(r), SANDHI_OK, "cap max: OK");
+    assert_eq(sandhi_stream_events(r), 2, "cap max: both events");
+
+    _ts_ev_reset();
+    var all = _ts_chunked_two_events();
+    _ts_w_set(all, strlen(all), 0, 0, 0);
+    r = _ts_loop_run(23181, default_alloc(), big, 0, 0);
+    if (r == 0) { assert_eq(1, 1, "cap max chunked: loopback unavailable — skipped"); return 0; }
+    assert_eq(sandhi_stream_err(r), SANDHI_OK, "cap max chunked: OK");
+    assert_eq(sandhi_stream_events(r), 2, "cap max chunked: both events");
+
+    # An event over the 256 KiB default cap: the held cap is still that large.
+    _ts_ev_reset();
+    var wide_head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: ";
+    var wide = _ts_cat(_ts_cat(wide_head, _ts_repeat("w", 300000)), "\n\n");
+    _ts_w_set(wide, strlen(wide), 0, 0, 0);
+    r = _ts_loop_run(23182, default_alloc(), big, 0, 0);
+    if (r == 0) { assert_eq(1, 1, "cap max wide: loopback unavailable — skipped"); return 0; }
+    assert_eq(sandhi_stream_err(r), SANDHI_OK, "cap max wide: a 300,000-byte event is OK");
+    assert_eq(sandhi_stream_events(r), 1, "cap max wide: the event");
     return 0;
 }
 
@@ -1039,9 +1132,9 @@ fn test_download_sink_returning_len() {
     _ts_reset();
     _ts_sink_reset();
     var resp = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
-    var t = _ts_serve(43121, resp, strlen(resp), 0, 0);
+    var t = _ts_serve(23121, resp, strlen(resp), 0, 0);
     if (t == 0) { assert_eq(1, 1, "dl sink len: loopback or concurrent threads unavailable — skipped"); return 0; }
-    var d = sandhi_http_download_sink("http://127.0.0.1:43121/x", &_ts_sink_count, 0, 0);
+    var d = sandhi_http_download_sink("http://127.0.0.1:23121/x", &_ts_sink_count, 0, 0);
     _ts_finish(t);
     assert_eq(sandhi_download_err(d), SANDHI_OK, "dl sink len: OK");
     assert_eq(sandhi_download_bytes(d), 5, "dl sink len: the bytes count");
@@ -1104,9 +1197,9 @@ fn test_interim_heads_skipped() {
     _ts_reset();
     _ts_ev_reset();
     var resp = "HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: real\n\n";
-    var t = _ts_serve(43122, resp, strlen(resp), 0, 0);
+    var t = _ts_serve(23122, resp, strlen(resp), 0, 0);
     if (t == 0) { assert_eq(1, 1, "1xx: loopback or concurrent threads unavailable — skipped"); return 0; }
-    var r = sandhi_http_stream_opts("http://127.0.0.1:43122/x", "GET", 0, 0, 0, &_ts_on_event, 0, 0);
+    var r = sandhi_http_stream_opts("http://127.0.0.1:23122/x", "GET", 0, 0, 0, &_ts_on_event, 0, 0);
     _ts_finish(t);
     assert_eq(sandhi_stream_status(r), 200, "1xx: the stream's status is the final 200");
     assert_eq(sandhi_stream_events(r), 1, "1xx: and its event, not the interim head as SSE");
@@ -1114,9 +1207,9 @@ fn test_interim_heads_skipped() {
     _ts_reset();
     _ts_sink_reset();
     var dresp = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody";
-    t = _ts_serve(43123, dresp, strlen(dresp), 0, 0);
+    t = _ts_serve(23123, dresp, strlen(dresp), 0, 0);
     if (t == 0) { assert_eq(1, 1, "1xx: loopback unavailable — skipped"); return 0; }
-    var d = sandhi_http_download_sink("http://127.0.0.1:43123/x", &_ts_sink, 0, 0);
+    var d = sandhi_http_download_sink("http://127.0.0.1:23123/x", &_ts_sink, 0, 0);
     _ts_finish(t);
     assert_eq(sandhi_download_err(d), SANDHI_OK, "1xx: the download is OK");
     assert_streq(_ts_sink_buf, "body", "1xx: with the final body");
@@ -1130,10 +1223,10 @@ fn test_stream_content_length_ends() {
     _ts_ev_reset();
     _ts_hold_ms = 2000;
     var resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 9\r\n\r\ndata: x\n\n";
-    var t = _ts_serve(43124, resp, strlen(resp), 0, 0);
+    var t = _ts_serve(23124, resp, strlen(resp), 0, 0);
     if (t == 0) { assert_eq(1, 1, "stream clen: loopback or concurrent threads unavailable — skipped"); return 0; }
     var t0 = clock_now_ms();
-    var r = sandhi_http_stream_opts("http://127.0.0.1:43124/x", "GET", 0, 0, 0, &_ts_on_event, 0, 0);
+    var r = sandhi_http_stream_opts("http://127.0.0.1:23124/x", "GET", 0, 0, 0, &_ts_on_event, 0, 0);
     var el = clock_now_ms() - t0;
     _ts_finish(t);
     assert_eq(sandhi_stream_err(r), SANDHI_OK, "stream clen: OK");
@@ -1147,9 +1240,9 @@ fn test_stream_non_2xx_is_remote() {
     _ts_reset();
     _ts_ev_reset();
     var resp = "HTTP/1.1 404 Not Found\r\nContent-Type: text/event-stream\r\n\r\ndata: not an event\n\n";
-    var t = _ts_serve(43125, resp, strlen(resp), 0, 0);
+    var t = _ts_serve(23125, resp, strlen(resp), 0, 0);
     if (t == 0) { assert_eq(1, 1, "stream 404: loopback or concurrent threads unavailable — skipped"); return 0; }
-    var r = sandhi_http_stream_opts("http://127.0.0.1:43125/x", "GET", 0, 0, 0, &_ts_on_event, 0, 0);
+    var r = sandhi_http_stream_opts("http://127.0.0.1:23125/x", "GET", 0, 0, 0, &_ts_on_event, 0, 0);
     _ts_finish(t);
     assert_eq(sandhi_stream_err(r), SANDHI_ERR_REMOTE, "stream 404: REMOTE");
     assert_eq(sandhi_stream_status(r), 404, "stream 404: with the status");
@@ -1161,13 +1254,13 @@ fn test_stream_non_2xx_is_remote() {
 fn test_download_max_hops_zero() {
     _ts_reset();
     var resp = "HTTP/1.1 302 Found\r\nLocation: /y\r\nContent-Length: 0\r\n\r\n";
-    var t = _ts_serve(43126, resp, strlen(resp), 0, 0);
+    var t = _ts_serve(23126, resp, strlen(resp), 0, 0);
     if (t == 0) { assert_eq(1, 1, "dl hops: loopback or concurrent threads unavailable — skipped"); return 0; }
     var o = sandhi_http_options_new();
     sandhi_http_options_follow_redirects(o, 1);
     sandhi_http_options_max_hops(o, 0);
     sandhi_http_options_read_ms(o, 2000);
-    var d = sandhi_http_download_sink("http://127.0.0.1:43126/x", &_ts_sink, 0, o);
+    var d = sandhi_http_download_sink("http://127.0.0.1:23126/x", &_ts_sink, 0, o);
     _ts_finish(t);
     assert_eq(sandhi_download_status(d), 302, "dl hops: max_hops 0 follows no redirect");
     assert_eq(sandhi_download_err(d), SANDHI_ERR_REMOTE, "dl hops: the 302 is the final status");
@@ -1183,13 +1276,13 @@ fn test_download_redirect_heap() {
     _ts_max_conns = 2;
     _ts_alt = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
     var resp = "HTTP/1.1 302 Found\r\nLocation: /y\r\nContent-Length: 0\r\n\r\n";
-    var t = _ts_serve(43127, resp, strlen(resp), 0, 0);
+    var t = _ts_serve(23127, resp, strlen(resp), 0, 0);
     if (t == 0) { assert_eq(1, 1, "dl redirect heap: loopback or concurrent threads unavailable — skipped"); return 0; }
     var o = sandhi_http_options_new();
     sandhi_http_options_follow_redirects(o, 1);
     var a = arena_allocator_growable(65536);
     var u0 = alloc_used();
-    var d = sandhi_http_download_sink_a(a, "http://127.0.0.1:43127/x", &_ts_sink, 0, o);
+    var d = sandhi_http_download_sink_a(a, "http://127.0.0.1:23127/x", &_ts_sink, 0, o);
     var grew = alloc_used() - u0;
     _ts_finish(t);
     _ts_alt = 0;
@@ -1205,9 +1298,9 @@ fn test_download_malformed_content_length() {
     _ts_reset();
     _ts_sink_reset();
     var resp = "HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\n0123456789";
-    var t = _ts_serve(43130, resp, strlen(resp), 0, 0);
+    var t = _ts_serve(23130, resp, strlen(resp), 0, 0);
     if (t == 0) { assert_eq(1, 1, "dl bad clen: loopback or concurrent threads unavailable — skipped"); return 0; }
-    var d = sandhi_http_download_sink("http://127.0.0.1:43130/x", &_ts_sink, 0, 0);
+    var d = sandhi_http_download_sink("http://127.0.0.1:23130/x", &_ts_sink, 0, 0);
     _ts_finish(t);
     assert_eq(sandhi_download_err(d), SANDHI_ERR_PROTOCOL, "dl bad clen: PROTOCOL");
     assert_eq(_ts_sink_len, 0, "dl bad clen: nothing reaches the sink");
@@ -1217,10 +1310,10 @@ fn test_download_malformed_content_length() {
     _ts_sink_reset();
     _ts_hold_ms = 2000;
     var z = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
-    t = _ts_serve(43131, z, strlen(z), 0, 0);
+    t = _ts_serve(23131, z, strlen(z), 0, 0);
     if (t == 0) { assert_eq(1, 1, "dl clen 0: loopback unavailable — skipped"); return 0; }
     var t0 = clock_now_ms();
-    d = sandhi_http_download_sink("http://127.0.0.1:43131/x", &_ts_sink, 0, 0);
+    d = sandhi_http_download_sink("http://127.0.0.1:23131/x", &_ts_sink, 0, 0);
     var el = clock_now_ms() - t0;
     _ts_finish(t);
     assert_eq(sandhi_download_err(d), SANDHI_OK, "dl clen 0: OK");
@@ -1256,12 +1349,12 @@ fn test_tls_policy_stream_download() {
         var so = sandhi_server_options_new();
         sandhi_server_options_tls(so, cert, cert_len, key, key_len);
         sandhi_server_options_max_conns(so, 2);
-        sandhi_server_run_pooled_tls(INADDR_LOOPBACK(), 43140, &sandhi_server_router_handler_c, router, so);
+        sandhi_server_run_pooled_tls(INADDR_LOOPBACK(), 23140, &sandhi_server_router_handler_c, router, so);
         sys_exit(0);
     }
     sleep_ms(500);
     var trust = sandhi_tls_policy_new_trust_store("programs/_tls_fixtures/cert.pem");
-    var c0 = sandhi_conn_open_with_policy(INADDR_LOOPBACK(), 43140, 1, "127.0.0.1", trust);
+    var c0 = sandhi_conn_open_with_policy(INADDR_LOOPBACK(), 23140, 1, "127.0.0.1", trust);
     if (c0 == 0) {
         sys_kill(pid, 9);
         sys_waitpid(pid, 0, 0);
@@ -1279,22 +1372,22 @@ fn test_tls_policy_stream_download() {
     sandhi_http_options_tls_policy(o, good);
     sandhi_http_options_total_ms(o, 5000);
     _ts_ev_reset();
-    var r = sandhi_http_stream_opts("https://127.0.0.1:43140/s", "GET", 0, 0, 0, &_ts_on_event, 0, o);
+    var r = sandhi_http_stream_opts("https://127.0.0.1:23140/s", "GET", 0, 0, 0, &_ts_on_event, 0, o);
     assert_eq(sandhi_stream_err(r), SANDHI_OK, "tls e2e: a pinned https stream is OK");
     assert_eq(sandhi_stream_events(r), 1, "tls e2e: with its event");
     _ts_sink_reset();
-    var d = sandhi_http_download_sink("https://127.0.0.1:43140/s", &_ts_sink, 0, o);
+    var d = sandhi_http_download_sink("https://127.0.0.1:23140/s", &_ts_sink, 0, o);
     assert_eq(sandhi_download_err(d), SANDHI_OK, "tls e2e: a pinned https download is OK");
     assert_eq(sandhi_download_bytes(d), 11, "tls e2e: with its body");
     var bad = sandhi_tls_policy_combine(trust,
       sandhi_tls_policy_new_pinned("0000000000000000000000000000000000000000000000000000000000000000"));
     var ob = sandhi_http_options_new();
     sandhi_http_options_tls_policy(ob, bad);
-    var rb = sandhi_http_stream_opts("https://127.0.0.1:43140/s", "GET", 0, 0, 0, &_ts_on_event, 0, ob);
+    var rb = sandhi_http_stream_opts("https://127.0.0.1:23140/s", "GET", 0, 0, 0, &_ts_on_event, 0, ob);
     assert_eq(sandhi_stream_err(rb), SANDHI_ERR_TLS, "tls e2e: a wrong pin refuses the stream (TLS)");
-    var db = sandhi_http_download_sink("https://127.0.0.1:43140/s", &_ts_sink, 0, ob);
+    var db = sandhi_http_download_sink("https://127.0.0.1:23140/s", &_ts_sink, 0, ob);
     assert_eq(sandhi_download_err(db), SANDHI_ERR_TLS, "tls e2e: and the download (TLS)");
-    var r0 = sandhi_http_stream_opts("https://127.0.0.1:43140/s", "GET", 0, 0, 0, &_ts_on_event, 0, 0);
+    var r0 = sandhi_http_stream_opts("https://127.0.0.1:23140/s", "GET", 0, 0, 0, &_ts_on_event, 0, 0);
     assert_eq(sandhi_stream_err(r0), SANDHI_ERR_TLS, "tls e2e: the default policy refuses the self-signed peer");
     sys_kill(pid, 9);
     sys_waitpid(pid, 0, 0);
@@ -1316,7 +1409,7 @@ fn test_stream_download_v6_fallback() {
     var fd = sys_socket(AF_INET6, 1, 0);
     if (fd < 0) { assert_eq(1, 1, "v6: no IPv6 sockets — skipped"); return 0; }
     sock_reuse(fd);
-    var sa = sockaddr_in6(_ts_v6, 43128);
+    var sa = sockaddr_in6(_ts_v6, 23128);
     if (sa == 0 || sys_bind(fd, sa, 28) < 0 || sys_listen(fd, 16) < 0) {
         sock_close(fd);
         assert_eq(1, 1, "v6: no IPv6 loopback — skipped");
@@ -1335,13 +1428,656 @@ fn test_stream_download_v6_fallback() {
     _ts_stop = 0;
     var t = thread_create(&_ts_peer, 0);
     sandhi_client_set_resolver(&_ts_v6_resolver, 0);
-    var r = sandhi_http_stream_opts("http://v6only.test:43128/x", "GET", 0, 0, 0, &_ts_on_event, 0, 0);
+    var r = sandhi_http_stream_opts("http://v6only.test:23128/x", "GET", 0, 0, 0, &_ts_on_event, 0, 0);
     sandhi_client_clear_resolver();
     _ts_stop = 1;
     thread_join(t);
     sock_close(fd);
     assert_eq(sandhi_stream_err(r), SANDHI_OK, "v6: a host with no IPv4 streams over IPv6");
     assert_eq(sandhi_stream_events(r), 1, "v6: its event");
+    return 0;
+}
+
+# ================================================================
+# STREAM-3 — what decoded ahead of malformed chunk framing is delivered
+# ================================================================
+
+# A complete event, then malformed chunk framing, in one read: the stream
+# ended PROTOCOL with the event never dispatched, while the same bytes split
+# before the framing delivered it. Mutation: answering PROTOCOL before the
+# decoded bytes are parsed fails the one-read rows.
+fn test_stream_events_before_bad_framing() {
+    var head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+    var good = "d\r\ndata: hello\n\n\r\n";
+    var all = _ts_cat(_ts_cat(head, good), "zz\r\n");
+    _ts_ev_reset();
+    _ts_w_set(all, strlen(all), 0, 0, 0);
+    var r = _ts_loop_run(23150, default_alloc(), 65536, 0, 0);
+    if (r == 0) { assert_eq(1, 1, "bad framing: loopback or concurrent threads unavailable — skipped"); return 0; }
+    assert_eq(sandhi_stream_err(r), SANDHI_ERR_PROTOCOL, "bad framing: one read: PROTOCOL");
+    assert_eq(sandhi_stream_events(r), 1, "bad framing: one read: the event ahead of it is dispatched");
+    assert_streq(_ts_last_data, "hello", "bad framing: one read: with its data");
+
+    # The framing in a second read: the same outcome.
+    _ts_ev_reset();
+    _ts_w_set(all, strlen(all), strlen(head) + strlen(good), 100, 0);
+    r = _ts_loop_run(23151, default_alloc(), 65536, 0, 0);
+    assert_eq(sandhi_stream_err(r), SANDHI_ERR_PROTOCOL, "bad framing: split: PROTOCOL");
+    assert_eq(sandhi_stream_events(r), 1, "bad framing: split: the event");
+
+    # Chunk data not followed by CRLF, after a complete event, in one read.
+    _ts_ev_reset();
+    var nocrlf = _ts_cat(_ts_cat(head, good), "5\r\nabcdeXX");
+    _ts_w_set(nocrlf, strlen(nocrlf), 0, 0, 0);
+    r = _ts_loop_run(23152, default_alloc(), 65536, 0, 0);
+    assert_eq(sandhi_stream_err(r), SANDHI_ERR_PROTOCOL, "bad framing: data without its CRLF: PROTOCOL");
+    assert_eq(sandhi_stream_events(r), 1, "bad framing: data without its CRLF: the event ahead of it");
+
+    # A callback that stops at that event ends the stream OK and stopped, as
+    # it does when the framing has not arrived yet.
+    _ts_ev_reset();
+    _ts_cb_stop = 1;
+    _ts_loop_cb = &_ts_on_json;
+    _ts_w_set(all, strlen(all), 0, 0, 0);
+    r = _ts_loop_run(23153, default_alloc(), 65536, 0, 0);
+    _ts_cb_stop = 0;
+    _ts_loop_cb = 0;
+    assert_eq(sandhi_stream_err(r), SANDHI_OK, "bad framing: a callback stopping at the event: OK");
+    assert_eq(sandhi_stream_stopped(r), 1, "bad framing: stopped by the callback");
+    assert_eq(sandhi_stream_events(r), 1, "bad framing: after the one event");
+    return 0;
+}
+
+# The download: what decoded ahead of malformed framing reached the sink only
+# when the framing came in a later read. Mutation: answering PROTOCOL before
+# the decoded bytes are emitted fails the one-read row.
+fn test_download_bytes_before_bad_framing() {
+    _ts_reset();
+    _ts_sink_reset();
+    var resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\nzz\r\n";
+    var t = _ts_serve(23154, resp, strlen(resp), 0, 0);
+    if (t == 0) { assert_eq(1, 1, "dl bad framing: loopback or concurrent threads unavailable — skipped"); return 0; }
+    var d = sandhi_http_download_sink("http://127.0.0.1:23154/x", &_ts_sink, 0, 0);
+    _ts_finish(t);
+    assert_eq(sandhi_download_err(d), SANDHI_ERR_PROTOCOL, "dl bad framing: one read: PROTOCOL");
+    assert_eq(sandhi_download_bytes(d), 5, "dl bad framing: one read: the decoded bytes are written");
+    assert_streq(_ts_sink_buf, "hello", "dl bad framing: one read: to the sink");
+
+    _ts_reset();
+    _ts_sink_reset();
+    _ts_gap_ms = 100;
+    var h = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n";
+    t = _ts_serve(23155, h, strlen(h), "zz\r\n", 4);
+    if (t == 0) { assert_eq(1, 1, "dl bad framing: loopback unavailable — skipped"); return 0; }
+    d = sandhi_http_download_sink("http://127.0.0.1:23155/x", &_ts_sink, 0, 0);
+    _ts_finish(t);
+    assert_eq(sandhi_download_err(d), SANDHI_ERR_PROTOCOL, "dl bad framing: split: PROTOCOL");
+    assert_eq(sandhi_download_bytes(d), 5, "dl bad framing: split: the same bytes");
+
+    # A sink that stops at those bytes ends the download OK and stopped, as it
+    # does when the framing has not arrived yet.
+    _ts_reset();
+    _ts_sink_reset();
+    t = _ts_serve(23171, resp, strlen(resp), 0, 0);
+    if (t == 0) { assert_eq(1, 1, "dl bad framing: loopback unavailable — skipped"); return 0; }
+    d = sandhi_http_download_sink("http://127.0.0.1:23171/x", &_ts_sink_stop, 0, 0);
+    _ts_finish(t);
+    assert_eq(sandhi_download_err(d), SANDHI_OK, "dl bad framing: a sink stopping at the bytes: OK");
+    assert_eq(sandhi_download_stopped(d), 1, "dl bad framing: stopped by the sink");
+    assert_streq(_ts_sink_buf, "hello", "dl bad framing: after taking them");
+    return 0;
+}
+
+# ================================================================
+# STREAM-4 — a head repeating or mixing the framing fields is PROTOCOL
+# ================================================================
+
+# Run the read loop over `resp` written in one go, cap 65536.
+fn _ts_stream_case(port, resp): i64 {
+    _ts_ev_reset();
+    _ts_w_set(resp, strlen(resp), 0, 0, 0);
+    return _ts_loop_run(port, default_alloc(), 65536, 0, 0);
+}
+
+# Each of these the buffered client refuses as PROTOCOL; the stream framed
+# them by the first field and dispatched the event, OK. Mutation: dropping
+# the duplicate check fails the first two, the Transfer-Encoding with
+# Content-Length check the last two.
+fn test_stream_head_framing_fields() {
+    var ct = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n";
+    var chunks = "9\r\ndata: a\n\n\r\n0\r\n\r\n";
+    var r = _ts_stream_case(23156, _ts_cat(ct, "Content-Length: 9\r\nContent-Length: 100\r\n\r\ndata: a\n\n"));
+    if (r == 0) { assert_eq(1, 1, "head fields: loopback or concurrent threads unavailable — skipped"); return 0; }
+    assert_eq(sandhi_stream_err(r), SANDHI_ERR_PROTOCOL, "head fields: two Content-Lengths: PROTOCOL");
+    assert_eq(_ts_events, 0, "head fields: two Content-Lengths: no event");
+    r = _ts_stream_case(23157,
+      _ts_cat(_ts_cat(ct, "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n"), chunks));
+    assert_eq(sandhi_stream_err(r), SANDHI_ERR_PROTOCOL, "head fields: two Transfer-Encodings: PROTOCOL");
+    assert_eq(_ts_events, 0, "head fields: two Transfer-Encodings: no event");
+    r = _ts_stream_case(23158,
+      _ts_cat(_ts_cat(ct, "Transfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n"), chunks));
+    assert_eq(sandhi_stream_err(r), SANDHI_ERR_PROTOCOL, "head fields: chunked with a Content-Length: PROTOCOL");
+    assert_eq(_ts_events, 0, "head fields: chunked with a Content-Length: no event");
+    r = _ts_stream_case(23159, _ts_cat(ct, "Content-Length: 9\r\nTransfer-Encoding: gzip\r\n\r\ndata: a\n\n"));
+    assert_eq(sandhi_stream_err(r), SANDHI_ERR_PROTOCOL, "head fields: any coding with a Content-Length: PROTOCOL");
+    assert_eq(_ts_events, 0, "head fields: any coding with a Content-Length: no event");
+    return 0;
+}
+
+# The download wrote the first Content-Length's bytes, or decoded chunked
+# over a Content-Length, and reported OK. Mutation as above.
+fn test_download_head_framing_fields() {
+    _ts_reset();
+    _ts_sink_reset();
+    var resp = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 100\r\n\r\nhelloEXTRA";
+    var t = _ts_serve(23160, resp, strlen(resp), 0, 0);
+    if (t == 0) { assert_eq(1, 1, "dl head fields: loopback or concurrent threads unavailable — skipped"); return 0; }
+    var d = sandhi_http_download_sink("http://127.0.0.1:23160/x", &_ts_sink, 0, 0);
+    _ts_finish(t);
+    assert_eq(sandhi_download_err(d), SANDHI_ERR_PROTOCOL, "dl head fields: two Content-Lengths: PROTOCOL");
+    assert_eq(_ts_sink_len, 0, "dl head fields: two Content-Lengths: nothing written");
+
+    _ts_reset();
+    _ts_sink_reset();
+    var te = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+    t = _ts_serve(23161, te, strlen(te), 0, 0);
+    if (t == 0) { assert_eq(1, 1, "dl head fields: loopback unavailable — skipped"); return 0; }
+    d = sandhi_http_download_sink("http://127.0.0.1:23161/x", &_ts_sink, 0, 0);
+    _ts_finish(t);
+    assert_eq(sandhi_download_err(d), SANDHI_ERR_PROTOCOL, "dl head fields: chunked with a Content-Length: PROTOCOL");
+    assert_eq(_ts_sink_len, 0, "dl head fields: chunked with a Content-Length: nothing written");
+    return 0;
+}
+
+# ================================================================
+# RPC-2 — an MCP stream answered with one application/json body
+# ================================================================
+
+# "HTTP/1.1 <status>", Content-Type `ctype`, Content-Length, then `body`.
+fn _ts_resp_cl(status, ctype, body): i64 {
+    var nb = alloc(24);
+    fmt_int_buf(strlen(body), nb);
+    var h = _ts_cat(_ts_cat(_ts_cat("HTTP/1.1 ", status), "\r\nContent-Type: "), ctype);
+    h = _ts_cat(_ts_cat(_ts_cat(h, "\r\nContent-Length: "), nb), "\r\n\r\n");
+    return _ts_cat(h, body);
+}
+
+# `part` as one chunk: its size in hex, CRLF, its bytes, CRLF.
+fn _ts_chunk(part): i64 {
+    var hb = alloc(24);
+    fmt_hex_buf(strlen(part), hb);
+    return _ts_cat(_ts_cat(_ts_cat(hb, "\r\n"), part), "\r\n");
+}
+
+# A JSON-RPC answer whose lines and blank line an SSE parse would consume.
+var _ts_mcp_json = "{\"jsonrpc\":\"2.0\",\"id\":1,\n\n\"result\":{\"content\":[{\"text\":\"ok\"}]}}\n";
+
+# A Streamable-HTTP server in JSON-response mode answers the MCP stream's
+# POST with one application/json body. The stream fed it to the SSE parser
+# and dropped it: OK, no event, the result lost. Mutation: the MCP stream in
+# the SSE mode, or no delivery once the body has ended, fails these.
+fn test_mcp_stream_json_answer() {
+    _ts_reset();
+    _ts_ev_reset();
+    var resp = _ts_resp_cl("200 OK", "application/json", _ts_mcp_json);
+    var t = _ts_serve(23162, resp, strlen(resp), 0, 0);
+    if (t == 0) { assert_eq(1, 1, "mcp json: loopback or concurrent threads unavailable — skipped"); return 0; }
+    _ts_j_name_ok = 0;
+    _ts_j_id = 1;
+    _ts_j_retry = 0;
+    var r = sandhi_rpc_mcp_stream("http://127.0.0.1:23162/mcp", "tools/call", "{\"name\":\"echo\"}", &_ts_on_json, 0);
+    _ts_finish(t);
+    assert_eq(sandhi_stream_err(r), SANDHI_OK, "mcp json: OK");
+    assert_eq(sandhi_stream_status(r), 200, "mcp json: status 200");
+    assert_eq(sandhi_stream_events(r), 1, "mcp json: exactly one event");
+    assert_eq(_ts_events, 1, "mcp json: through the callback");
+    assert_streq(_ts_last_data, _ts_mcp_json, "mcp json: its data is the whole body");
+    assert_eq(_ts_j_name_ok, 1, "mcp json: named message");
+    assert_eq(_ts_j_id, 0, "mcp json: with no id");
+    assert_eq(_ts_j_retry, 0 - 1, "mcp json: and retry unset");
+
+    # Chunked, the media type in another case and with a parameter.
+    _ts_reset();
+    _ts_ev_reset();
+    var p1 = "{\"jsonrpc\":\"2.0\",";
+    var p2 = "\"id\":2,\"result\":{\"tools\":[]}}";
+    var body = _ts_cat(p1, p2);
+    var ch = _ts_cat(_ts_cat(_ts_chunk(p1), _ts_chunk(p2)), "0\r\n\r\n");
+    var cresp = _ts_cat(
+      "HTTP/1.1 200 OK\r\nContent-Type: Application/JSON; charset=utf-8\r\nTransfer-Encoding: chunked\r\n\r\n", ch);
+    t = _ts_serve(23163, cresp, strlen(cresp), 0, 0);
+    if (t == 0) { assert_eq(1, 1, "mcp json: loopback unavailable — skipped"); return 0; }
+    r = sandhi_rpc_mcp_stream("http://127.0.0.1:23163/mcp", "tools/list", 0, &_ts_on_json, 0);
+    _ts_finish(t);
+    assert_eq(sandhi_stream_err(r), SANDHI_OK, "mcp json chunked: OK");
+    assert_eq(sandhi_stream_events(r), 1, "mcp json chunked: one event");
+    assert_streq(_ts_last_data, body, "mcp json chunked: the decoded body");
+    return 0;
+}
+
+# An event stream through the MCP stream, and an application/json answer
+# through the general stream: both as before.
+fn test_mcp_stream_sse_unchanged() {
+    _ts_reset();
+    _ts_ev_reset();
+    var sse = _ts_resp_cl("200 OK", "text/event-stream", "data: {\"a\":1}\n\ndata: {\"b\":2}\n\n");
+    var t = _ts_serve(23164, sse, strlen(sse), 0, 0);
+    if (t == 0) { assert_eq(1, 1, "mcp sse: loopback or concurrent threads unavailable — skipped"); return 0; }
+    var r = sandhi_rpc_mcp_stream("http://127.0.0.1:23164/mcp", "tools/call", "{}", &_ts_on_json, 0);
+    _ts_finish(t);
+    assert_eq(sandhi_stream_err(r), SANDHI_OK, "mcp sse: OK");
+    assert_eq(sandhi_stream_events(r), 2, "mcp sse: an event stream is still its events");
+    assert_streq(_ts_last_data, "{\"b\":2}", "mcp sse: each one's data");
+
+    _ts_reset();
+    _ts_ev_reset();
+    var json = _ts_resp_cl("200 OK", "application/json", _ts_mcp_json);
+    t = _ts_serve(23165, json, strlen(json), 0, 0);
+    if (t == 0) { assert_eq(1, 1, "mcp sse: loopback unavailable — skipped"); return 0; }
+    var req = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"x\"}";
+    r = sandhi_http_stream_opts("http://127.0.0.1:23165/mcp", "POST", 0, req, strlen(req), &_ts_on_event, 0, 0);
+    _ts_finish(t);
+    assert_eq(sandhi_stream_err(r), SANDHI_OK, "general stream: an application/json answer is OK");
+    assert_eq(sandhi_stream_events(r), 0, "general stream: parsed as SSE, as before: no event");
+    return 0;
+}
+
+# Run the read loop in the JSON mode at cap 256, `_ts_on_json` the callback,
+# over `resp` written as `_ts_w_set` says: `split`-byte writes `gap` ms apart,
+# the connection then held `hold` ms.
+fn _ts_json_case_w(port, resp, split, gap, hold, opts): i64 {
+    _ts_ev_reset();
+    _ts_loop_mode = _SANDHI_STREAM_JSON_OK;
+    _ts_loop_cb = &_ts_on_json;
+    _ts_w_set(resp, strlen(resp), split, gap, hold);
+    var r = _ts_loop_run(port, default_alloc(), 256, 0, opts);
+    _ts_loop_mode = 0;
+    _ts_loop_cb = 0;
+    return r;
+}
+
+# The same over `resp` written in one go.
+fn _ts_json_case(port, resp): i64 {
+    return _ts_json_case_w(port, resp, 0, 0, 0, 0);
+}
+
+# An idle callback that ends the stream at its first turn.
+fn _ts_idle_stop(ctx, silent_ms): i64 {
+    return 0;
+}
+
+# The JSON mode itself, over a loopback pair at cap 256: the body is bounded
+# like an event's data, delivered once, only when it has ended cleanly, and
+# only for a 2xx application/json head. Mutation: dropping the bound, the
+# empty-body check, the stopped check or the media-type match fails these.
+fn test_stream_json_mode_bounds() {
+    var at = _ts_repeat("j", 256);
+    var r = _ts_json_case(23166, _ts_resp_cl("200 OK", "application/json", at));
+    if (r == 0) { assert_eq(1, 1, "json mode: loopback or concurrent threads unavailable — skipped"); return 0; }
+    assert_eq(sandhi_stream_err(r), SANDHI_OK, "json mode: a body of exactly the cap is OK");
+    assert_eq(sandhi_stream_events(r), 1, "json mode: as one event");
+    assert_eq(_ts_last_len, 256, "json mode: holding all of it");
+    var over = _ts_repeat("j", 257);
+    r = _ts_json_case(23167, _ts_resp_cl("200 OK", "application/json", over));
+    assert_eq(sandhi_stream_err(r), SANDHI_ERR_PROTOCOL, "json mode: one byte over the cap is PROTOCOL");
+    assert_eq(_ts_events, 0, "json mode: over the cap: no event");
+    var chead = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n";
+    r = _ts_json_case(23168, _ts_cat(_ts_cat(chead, _ts_chunk(over)), "0\r\n\r\n"));
+    assert_eq(sandhi_stream_err(r), SANDHI_ERR_PROTOCOL, "json mode: chunked over the cap is PROTOCOL");
+    assert_eq(_ts_events, 0, "json mode: chunked over the cap: no event");
+
+    # Many reads: still one event, once the body has ended.
+    var big = _ts_repeat("{\"k\":1}", 30);
+    r = _ts_json_case_w(23170, _ts_resp_cl("200 OK", "application/json", big), 40, 20, 0, 0);
+    assert_eq(sandhi_stream_err(r), SANDHI_OK, "json mode: a body over many reads: OK");
+    assert_eq(_ts_events, 1, "json mode: a body over many reads: one event");
+    assert_streq(_ts_last_data, big, "json mode: a body over many reads: all of it");
+
+    # Close-delimited: delivered at EOF. Cut short of its Content-Length: none.
+    var jhead = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n";
+    r = _ts_json_case(23169, _ts_cat(jhead, "\r\n{\"id\":3}"));
+    assert_eq(sandhi_stream_err(r), SANDHI_OK, "json mode: close-delimited: OK");
+    assert_streq(_ts_last_data, "{\"id\":3}", "json mode: close-delimited: the body at EOF");
+    r = _ts_json_case(23175, _ts_cat(jhead, "Content-Length: 100\r\n\r\n{\"id\":"));
+    assert_eq(sandhi_stream_err(r), SANDHI_ERR_PROTOCOL, "json mode: a body cut short is PROTOCOL");
+    assert_eq(_ts_events, 0, "json mode: cut short: no partial event");
+    r = _ts_json_case(23176, _ts_cat(jhead, "Content-Length: 0\r\n\r\n"));
+    assert_eq(sandhi_stream_err(r), SANDHI_OK, "json mode: an empty body is OK");
+    assert_eq(_ts_events, 0, "json mode: an empty body is no event");
+
+    # An idle callback that stops the stream before the body has ended: OK,
+    # stopped, and no event made of the part that arrived.
+    var o = sandhi_http_options_new();
+    sandhi_http_options_idle_ms(o, 50);
+    sandhi_http_options_idle_cb(o, &_ts_idle_stop);
+    r = _ts_json_case_w(23174, _ts_cat(jhead, "Content-Length: 100\r\n\r\n{\"id\":"), 0, 0, 2000, o);
+    assert_eq(sandhi_stream_err(r), SANDHI_OK, "json mode: stopped while idle: OK");
+    assert_eq(sandhi_stream_stopped(r), 1, "json mode: stopped while idle: stopped");
+    assert_eq(_ts_events, 0, "json mode: stopped while idle: no partial event");
+    assert_lt(_ts_elapsed, 1500, "json mode: stopped while idle: at the idle turn");
+
+    # Only a 2xx application/json head: another type is SSE, an error is REMOTE.
+    r = _ts_json_case(23177, _ts_resp_cl("200 OK", "application/json-seq", "data: x\n\n"));
+    assert_eq(sandhi_stream_events(r), 1, "json mode: application/json-seq is parsed as SSE");
+    assert_streq(_ts_last_data, "x", "json mode: application/json-seq: the SSE event's data");
+    r = _ts_json_case(23178, _ts_resp_cl("400 Bad Request", "application/json", "{\"error\":1}"));
+    assert_eq(sandhi_stream_err(r), SANDHI_ERR_REMOTE, "json mode: a 400 is REMOTE");
+    assert_eq(_ts_events, 0, "json mode: a 400 body is no event");
+
+    # A callback answering 0 to the event stops the stream, OK.
+    _ts_cb_stop = 1;
+    r = _ts_json_case(23179, _ts_resp_cl("200 OK", "application/json", "{}"));
+    _ts_cb_stop = 0;
+    assert_eq(sandhi_stream_err(r), SANDHI_OK, "json mode: a stopping callback: OK");
+    assert_eq(sandhi_stream_stopped(r), 1, "json mode: stopped by the callback");
+    return 0;
+}
+
+# ================================================================
+# 1.14.1, round 4: head ends, an event's data at the cap, folds
+# ================================================================
+
+# R3-CLIENT-1, the stream's half: its head search took the earliest LFLF or
+# CRLFCRLF, so bare-LF lines closed by a CRLF blank line (`\n\r\n`) ended no
+# head there: the stream ended its head at the event's own blank line (OK,
+# no event), the download at the body's CRLFCRLF (PROTOCOL, the body's start
+# lost). Mutation: restoring the two-pattern search in
+# `_sandhi_resp_head_end_from` fails these.
+fn test_stream_head_lf_then_crlf_blank() {
+    _ts_ev_reset();
+    var resp = "HTTP/1.1 200 OK\nContent-Type: text/event-stream\n\r\ndata: x\n\n";
+    _ts_w_set(resp, strlen(resp), 0, 0, 0);
+    var r = _ts_loop_run(25101, default_alloc(), 65536, 0, 0);
+    if (r == 0) { assert_eq(1, 1, "lf crlf head: loopback or concurrent threads unavailable — skipped"); return 0; }
+    assert_eq(sandhi_stream_err(r), SANDHI_OK, "lf crlf head: the stream is OK");
+    assert_eq(sandhi_stream_events(r), 1, "lf crlf head: with its event");
+    _ts_reset();
+    _ts_sink_reset();
+    var d = "HTTP/1.1 200 OK\nContent-Length: 10\n\r\nab\r\n\r\ncdef";
+    var t = _ts_serve(25102, d, strlen(d), 0, 0);
+    if (t == 0) { assert_eq(1, 1, "lf crlf head: loopback unavailable — skipped"); return 0; }
+    var dr = sandhi_http_download_sink("http://127.0.0.1:25102/x", &_ts_sink, 0, 0);
+    _ts_finish(t);
+    assert_eq(sandhi_download_err(dr), SANDHI_OK, "lf crlf head: the download is OK");
+    assert_eq(sandhi_download_bytes(dr), 10, "lf crlf head: all 10 body bytes");
+    assert_eq(_ts_sink_len == 10 && memeq(_ts_sink_buf, "ab\r\n\r\ncdef", 10) == 1, 1,
+      "lf crlf head: from the body's first byte");
+    return 0;
+}
+
+# An SSE body of one event, its data two lines: `n1` bytes of 'y', a LF,
+# `n2` bytes of 'z'.
+fn _ts_two_lines(n1, n2): i64 {
+    var l1 = _ts_cat(_ts_cat("data: ", _ts_repeat("y", n1)), "\n");
+    var l2 = _ts_cat(_ts_cat("data: ", _ts_repeat("z", n2)), "\n\n");
+    return _ts_cat(l1, l2);
+}
+
+# R3-STREAM-1: the parser's data buffer holds each line's data and a LF, and
+# was bounded by the cap itself, so an event whose data was exactly the cap
+# (here two lines, each under it) ended the stream PROTOCOL: a bound of cap
+# - 1, where the stream documents the cap and its JSON mode allows a body of
+# exactly the cap. Mutation: bounding the data buffer by `max` again in
+# `_sandhi_sse_st_field` fails the at-the-cap rows.
+fn test_sse_data_at_cap() {
+    var at = _ts_two_lines(100, 155);
+    var over = _ts_two_lines(100, 156);
+    var out = alloc(512);
+    var st = _sandhi_sse_st_new(256);
+    _ts_ip_events = 0;
+    var u = _sandhi_sse_st_feed(st, at, strlen(at), &_ts_ip_emit, out);
+    _sandhi_sse_st_free(st);
+    assert_eq(u, strlen(at), "sse cap: data of exactly max is consumed");
+    assert_eq(_ts_ip_events, 1, "sse cap: as one event");
+    assert_eq(strlen(out), 256, "sse cap: holding all 256 bytes");
+    st = _sandhi_sse_st_new(256);
+    _ts_ip_events = 0;
+    u = _sandhi_sse_st_feed(st, over, strlen(over), &_ts_ip_emit, out);
+    _sandhi_sse_st_free(st);
+    assert_eq(u, 0 - 1, "sse cap: one byte more is refused");
+    assert_eq(_ts_ip_events, 0, "sse cap: with no event");
+    st = _sandhi_sse_st_new(256);
+    var nm = _ts_cat(_ts_cat("event: ", _ts_repeat("n", 257)), "\ndata: x\n\n");
+    u = _sandhi_sse_st_feed(st, nm, strlen(nm), &_ts_ip_emit, out);
+    _sandhi_sse_st_free(st);
+    assert_eq(u, 0 - 1, "sse cap: an event type over max is still refused");
+
+    var head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
+    _ts_ev_reset();
+    var resp = _ts_cat(head, at);
+    _ts_w_set(resp, strlen(resp), 0, 0, 0);
+    var r = _ts_loop_run(25103, default_alloc(), 256, 0, 0);
+    if (r == 0) { assert_eq(1, 1, "sse cap: loopback or concurrent threads unavailable — skipped"); return 0; }
+    assert_eq(sandhi_stream_err(r), SANDHI_OK, "sse cap: the stream at cap 256 is OK");
+    assert_eq(sandhi_stream_events(r), 1, "sse cap: the event is delivered");
+    assert_eq(_ts_last_len, 256, "sse cap: whole");
+    _ts_ev_reset();
+    resp = _ts_cat(head, over);
+    _ts_w_set(resp, strlen(resp), 0, 0, 0);
+    r = _ts_loop_run(25104, default_alloc(), 256, 0, 0);
+    assert_eq(sandhi_stream_err(r), SANDHI_ERR_PROTOCOL, "sse cap: data of cap + 1 is PROTOCOL");
+    assert_eq(sandhi_stream_events(r), 0, "sse cap: with no event");
+
+    # The public verb at max_response_bytes 256.
+    _ts_reset();
+    _ts_ev_reset();
+    var vresp = _ts_resp_cl("200 OK", "text/event-stream", at);
+    var t = _ts_serve(25105, vresp, strlen(vresp), 0, 0);
+    if (t == 0) { assert_eq(1, 1, "sse cap: loopback unavailable — skipped"); return 0; }
+    var o = sandhi_http_options_new();
+    sandhi_http_options_max_response_bytes(o, 256);
+    r = sandhi_http_stream_opts("http://127.0.0.1:25105/x", "GET", 0, 0, 0, &_ts_on_event, 0, o);
+    _ts_finish(t);
+    assert_eq(sandhi_stream_err(r), SANDHI_OK, "sse cap: sandhi_http_stream_opts at 256: OK");
+    assert_eq(_ts_last_len, 256, "sse cap: sandhi_http_stream_opts: the whole event");
+
+    # The MCP stream at its default cap, 256 KiB: data of exactly 262144.
+    _ts_reset();
+    _ts_ev_reset();
+    var mcp = _ts_resp_cl("200 OK", "text/event-stream", _ts_two_lines(131072, 131071));
+    t = _ts_serve(25106, mcp, strlen(mcp), 0, 0);
+    if (t == 0) { assert_eq(1, 1, "sse cap: loopback unavailable — skipped"); return 0; }
+    r = sandhi_rpc_mcp_stream("http://127.0.0.1:25106/mcp", "tools/call", "{}", &_ts_on_event, 0);
+    _ts_finish(t);
+    assert_eq(sandhi_stream_err(r), SANDHI_OK, "sse cap: the MCP stream at its default cap: OK");
+    assert_eq(sandhi_stream_events(r), 1, "sse cap: the MCP stream: one event");
+    assert_eq(_ts_last_len, 262144, "sse cap: the MCP stream: all 262144 bytes");
+    return 0;
+}
+
+# C6, the stream's and download's head: an obs-fold line was a field of its
+# own (its name led by a space), so a head opening with one streamed, and a
+# folded Content-Length framed by its first line. Both are PROTOCOL now, as
+# the buffered client refuses them. Mutation: taking fold lines as field lines
+# in `_sandhi_headers_parse_x_a` fails these.
+fn test_stream_head_obs_fold() {
+    _ts_ev_reset();
+    var f1 = "HTTP/1.1 200 OK\r\n X: y\r\nContent-Type: text/event-stream\r\n\r\ndata: x\n\n";
+    _ts_w_set(f1, strlen(f1), 0, 0, 0);
+    var r = _ts_loop_run(25107, default_alloc(), 65536, 0, 0);
+    if (r == 0) { assert_eq(1, 1, "fold head: loopback or concurrent threads unavailable — skipped"); return 0; }
+    assert_eq(sandhi_stream_err(r), SANDHI_ERR_PROTOCOL, "fold head: a head opening with a fold is PROTOCOL");
+    assert_eq(sandhi_stream_events(r), 0, "fold head: no event");
+    _ts_ev_reset();
+    var f2 = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 9\r\n 9\r\n\r\ndata: x\n\n";
+    _ts_w_set(f2, strlen(f2), 0, 0, 0);
+    r = _ts_loop_run(25108, default_alloc(), 65536, 0, 0);
+    assert_eq(sandhi_stream_err(r), SANDHI_ERR_PROTOCOL, "fold head: a folded Content-Length is PROTOCOL");
+    _ts_reset();
+    _ts_sink_reset();
+    var d = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n 0\r\n\r\nhello";
+    var t = _ts_serve(25109, d, strlen(d), 0, 0);
+    if (t == 0) { assert_eq(1, 1, "fold head: loopback unavailable — skipped"); return 0; }
+    var dr = sandhi_http_download_sink("http://127.0.0.1:25109/x", &_ts_sink, 0, 0);
+    _ts_finish(t);
+    assert_eq(sandhi_download_err(dr), SANDHI_ERR_PROTOCOL, "fold head: the download refuses it too");
+    assert_eq(_ts_sink_len, 0, "fold head: and writes nothing");
+    return 0;
+}
+
+# ================================================================
+# Round 5 — obs-fold cost; a head `a` cannot hold
+# ================================================================
+
+# "HTTP/1.1 200 OK", "X: a" and `n` fold lines " b", then `tail`, as one cstr.
+fn _ts_fold_resp(n, tail): i64 {
+    return _ts_cat(_ts_cat("HTTP/1.1 200 OK\r\nX: a\r\n", _ts_repeat(" b\r\n", n)), tail);
+}
+
+# R5 C1: each obs-fold line allocated the joined value again and copied it, so
+# N folds on one field cost ~N^2 bytes of the bump heap (a 256 KB head through
+# a download or stream ~4 GB), and in an arena they ran it out and the
+# Transfer-Encoding after them was lost: the download sank the raw chunk
+# framing. A field's folds are joined in one allocation now. Mutation:
+# allocating and copying the value again for each fold line fails the heap
+# rows and the arena rows.
+fn test_stream_download_obs_fold_linear() {
+    var hl = strlen(_ts_fold_resp(8000, ""));
+    var sse_head = "Content-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+    var sresp = _ts_fold_resp(8000, _ts_cat(sse_head, "9\r\ndata: hel\r\n4\r\nlo\n\n\r\n0\r\n\r\n"));
+    var dresp = _ts_fold_resp(8000, "Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
+    var k = 0;
+    while (k < 2) {
+        # k 0: the default heap, measured; k 1: a 1 MiB arena.
+        _ts_reset();
+        _ts_ev_reset();
+        var t = _ts_serve(25110, sresp, strlen(sresp), 0, 0);
+        if (t == 0) { assert_eq(1, 1, "fold cost: loopback or concurrent threads unavailable — skipped"); return 0; }
+        var a = default_alloc();
+        if (k == 1) { a = arena_allocator(1048576); }
+        var u0 = alloc_used();
+        var r = sandhi_http_stream_a(a, "http://127.0.0.1:25110/x", "GET", 0, 0, 0, &_ts_on_event, 0);
+        var grew = alloc_used() - u0;
+        _ts_finish(t);
+        assert_eq(sandhi_stream_err(r), SANDHI_OK, "fold cost: the stream is OK (default heap, then a 1 MiB arena)");
+        assert_eq(sandhi_stream_events(r), 1, "fold cost: one event");
+        assert_streq(_ts_last_data, "hello", "fold cost: its data, the chunks decoded");
+        if (k == 0) { assert_lt(grew, 6 * hl, "fold cost: a 32 KB folded head takes the stream memory linear"); }
+
+        _ts_reset();
+        _ts_sink_reset();
+        t = _ts_serve(25111, dresp, strlen(dresp), 0, 0);
+        if (t == 0) { assert_eq(1, 1, "fold cost: loopback unavailable — skipped"); return 0; }
+        if (k == 1) { a = arena_allocator(1048576); }
+        u0 = alloc_used();
+        var d = sandhi_http_download_sink_a(a, "http://127.0.0.1:25111/x", &_ts_sink, 0, 0);
+        grew = alloc_used() - u0;
+        _ts_finish(t);
+        assert_eq(sandhi_download_err(d), SANDHI_OK, "fold cost: the download is OK (default heap, then 1 MiB arena)");
+        assert_eq(_ts_sink_len, 5, "fold cost: five bytes sunk");
+        assert_streq(_ts_sink_buf, "hello", "fold cost: the decoded body, not its chunk framing");
+        if (k == 0) { assert_lt(grew, 6 * hl, "fold cost: and the download memory linear in its head"); }
+        k = k + 1;
+    }
+    return 0;
+}
+
+var _ts_oom_mode = 0;
+var _ts_oom_c = 0;
+var _ts_oom_follow = 0;
+
+# One call of the round-5 OOM sweep in a fixed arena of `sz` bytes on `url`:
+# `_ts_oom_mode` 0 the download, 1 the SSE stream, 2 the MCP stream, 3 the
+# download following redirects. Counts into `_ts_oom_c`: +0 OK with exactly
+# what was sent, +8 OK with anything else, +16 INTERNAL (or PARSE, an arena
+# too small for the URL; or in mode 3 REMOTE, the 302 itself when its
+# Location could not be resolved in `a`, which the buffered client leaves
+# unfollowed too), +24 any other answer.
+fn _ts_oom_one(url, sz): i64 {
+    var a = arena_allocator(sz);
+    var err = 0;
+    var right = 0;
+    _ts_sink_reset();
+    _ts_ev_reset();
+    if (_ts_oom_mode == 0 || _ts_oom_mode == 3) {
+        var o = 0;
+        if (_ts_oom_mode == 3) { o = _ts_oom_follow; }
+        err = sandhi_download_err(sandhi_http_download_sink_a(a, url, &_ts_sink, 0, o));
+        if (_ts_sink_len == 5 && streq(_ts_sink_buf, "hello") == 1) { right = 1; }
+    } elif (_ts_oom_mode == 1) {
+        var r = sandhi_http_stream_a(a, url, "GET", 0, 0, 0, &_ts_on_event, 0);
+        err = sandhi_stream_err(r);
+        if (sandhi_stream_events(r) == 1 && streq(_ts_last_data, "hello") == 1) { right = 1; }
+    } else {
+        var m = sandhi_rpc_mcp_stream_a(a, url, "tools/call", "{}", &_ts_on_event, 0);
+        err = sandhi_stream_err(m);
+        if (sandhi_stream_events(m) == 1 && streq(_ts_last_data, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}") == 1) {
+            right = 1;
+        }
+    }
+    var slot = 24;
+    if (err == SANDHI_OK && right == 1) { slot = 0; }
+    elif (err == SANDHI_OK) { slot = 8; }
+    elif (err == SANDHI_ERR_INTERNAL || err == SANDHI_ERR_PARSE) { slot = 16; }
+    elif (_ts_oom_mode == 3 && err == SANDHI_ERR_REMOTE) { slot = 16; }
+    store64(_ts_oom_c + slot, load64(_ts_oom_c + slot) + 1);
+    return 0;
+}
+
+# Serve `resp` on `port` (and `alt` for a GET of /next, when not 0) and run
+# `_ts_oom_one` in `mode` on `url` (the port's) over arenas of 512, 544, ...
+# `hi` bytes. 0, or -1 when the peer could not start.
+fn _ts_oom_sweep(port, url, mode, resp, alt, hi): i64 {
+    _ts_reset();
+    _ts_max_conns = 100000;
+    if (alt != 0) {
+        _ts_alt = alt;
+        _ts_route = 1;
+    }
+    var t = _ts_serve(port, resp, strlen(resp), 0, 0);
+    if (t == 0) { return 0 - 1; }
+    var i = 0;
+    while (i < 32) { store64(_ts_oom_c + i, 0); i = i + 8; }
+    _ts_oom_mode = mode;
+    var sz = 512;
+    while (sz <= hi) {
+        _ts_oom_one(url, sz);
+        sz = sz + 32;
+    }
+    _ts_finish(t);
+    return 0;
+}
+
+# R5 C2: a fixed `_a` arena that ran out inside the response head (a
+# 3000-byte field before the framing fields) left the head parse with the
+# fields before it, so the body was framed without Transfer-Encoding or
+# Content-Type: the download sank the raw chunk framing, the SSE stream read
+# chunk-size lines as SSE lines, the MCP stream dropped its JSON answer, all
+# SANDHI_OK, after a redirect hop too. A head `a` cannot hold whole is
+# INTERNAL now. Mutation: returning the partial block at the field's early
+# return in `_sandhi_headers_parse_x_a` fails the four "never OK" rows.
+fn test_head_oom_never_ok_wrong() {
+    _ts_oom_c = alloc(32);
+    var xbig = _ts_cat("\r\nX-Big: ", _ts_repeat("v", 3000));
+    var big = _ts_cat("HTTP/1.1 200 OK", xbig);
+    var dl = _ts_cat(big, "\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
+    if (_ts_oom_sweep(25112, "http://127.0.0.1:25112/x", 0, dl, 0, 8000) < 0) {
+        assert_eq(1, 1, "head OOM: loopback or concurrent threads unavailable — skipped");
+        return 0;
+    }
+    assert_eq(load64(_ts_oom_c + 8), 0, "head OOM: the download is never OK with bytes other than the body");
+    assert_eq(load64(_ts_oom_c + 24), 0, "head OOM: the download ends OK, INTERNAL or PARSE");
+    assert_gt(load64(_ts_oom_c), 0, "head OOM: the larger arenas get the body");
+    assert_gt(load64(_ts_oom_c + 16), 0, "head OOM: the smaller run out");
+    var sse_head = "\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+    var sse = _ts_cat(big, _ts_cat(sse_head, "9\r\ndata: hel\r\n4\r\nlo\n\n\r\n0\r\n\r\n"));
+    if (_ts_oom_sweep(25113, "http://127.0.0.1:25113/x", 1, sse, 0, 8000) < 0) { return 0; }
+    assert_eq(load64(_ts_oom_c + 8), 0, "head OOM: the stream is never OK with an event other than the one sent");
+    assert_eq(load64(_ts_oom_c + 24), 0, "head OOM: the stream ends OK, INTERNAL or PARSE");
+    assert_gt(load64(_ts_oom_c), 0, "head OOM: the larger arenas get the event");
+    var js_head = "\r\nContent-Type: application/json\r\nContent-Length: 36\r\n\r\n";
+    var js = _ts_cat(big, _ts_cat(js_head, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}"));
+    if (_ts_oom_sweep(25114, "http://127.0.0.1:25114/mcp", 2, js, 0, 8000) < 0) { return 0; }
+    assert_eq(load64(_ts_oom_c + 8), 0, "head OOM: the MCP stream is never OK with its JSON answer dropped");
+    assert_eq(load64(_ts_oom_c + 24), 0, "head OOM: the MCP stream ends OK, INTERNAL or PARSE");
+    assert_gt(load64(_ts_oom_c), 0, "head OOM: the larger arenas get the answer");
+    _ts_oom_follow = sandhi_http_options_new();
+    sandhi_http_options_follow_redirects(_ts_oom_follow, 1);
+    var hop = "HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\n\r\n";
+    if (_ts_oom_sweep(25115, "http://127.0.0.1:25115/x", 3, hop, dl, 12000) < 0) { return 0; }
+    assert_eq(load64(_ts_oom_c + 8), 0, "head OOM: a download through a redirect is never OK with another body");
+    assert_eq(load64(_ts_oom_c + 24), 0, "head OOM: through a redirect, OK, INTERNAL, PARSE or the 302 unfollowed");
+    assert_gt(load64(_ts_oom_c), 0, "head OOM: the larger arenas follow it to the body");
     return 0;
 }
 
@@ -1388,6 +2124,7 @@ fn main() {
     test_group("stream/1141/small_cap_and_heads");
     test_stream_small_cap_and_heads();
     test_stream_head_over_cap();
+    test_stream_cap_near_max();
 
     test_group("sse/1141/whatwg_rules");
     test_sse_whatwg_rules();
@@ -1418,6 +2155,34 @@ fn main() {
 
     test_group("stream/1141/tls_policy_end_to_end");
     test_tls_policy_stream_download();
+
+    test_group("stream/1141/events_before_bad_framing");
+    test_stream_events_before_bad_framing();
+    test_download_bytes_before_bad_framing();
+
+    test_group("stream/1141/head_framing_fields");
+    test_stream_head_framing_fields();
+    test_download_head_framing_fields();
+
+    test_group("rpc/1141/mcp_stream_json_answer");
+    test_mcp_stream_json_answer();
+    test_mcp_stream_sse_unchanged();
+    test_stream_json_mode_bounds();
+
+    test_group("stream/1141/head_lf_then_crlf_blank");
+    test_stream_head_lf_then_crlf_blank();
+
+    test_group("sse/1141/data_at_cap");
+    test_sse_data_at_cap();
+
+    test_group("stream/1141/head_obs_fold");
+    test_stream_head_obs_fold();
+
+    test_group("stream/1141/obs_fold_linear");
+    test_stream_download_obs_fold_linear();
+
+    test_group("stream/1141/head_oom_never_ok_wrong");
+    test_head_oom_never_ok_wrong();
 
     return assert_summary();
 }

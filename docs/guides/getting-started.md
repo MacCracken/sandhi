@@ -47,7 +47,9 @@ syscall(60, exit_code);
 
 `sandhi_http_get(url, user_headers)` — pass `0` for `user_headers` when you have no
 custom headers. sandhi auto-emits `Host`, `User-Agent`, `Accept-Encoding: identity`,
-and `Connection: close` for you.
+`TE: trailers` and `Connection: close, TE` for you (`Connection: TE` on a pooled
+request; the TE option is there since 1.14.1, as RFC 9110 §10.1.4 asks of a sender of
+`TE`).
 
 ## Inspecting the response
 
@@ -70,8 +72,8 @@ Always check `sandhi_http_err_kind` first — on a transport failure (`CONNECT`,
 ```
 SANDHI_OK             # 0
 SANDHI_ERR_PARSE      # 1 — URL or response framing malformed
-SANDHI_ERR_CONNECT    # 2 — socket / TCP failure
-SANDHI_ERR_TLS        # 3 — TLS handshake / policy refusal
+SANDHI_ERR_CONNECT    # 2 — socket / TCP failure, in the TLS handshake too
+SANDHI_ERR_TLS        # 3 — TLS refusal: certificate, name, alert, protocol, policy
 SANDHI_ERR_TIMEOUT    # 4 — per-op deadline or total_ms fired
 SANDHI_ERR_REMOTE     # 5 — reserved for server-reported errors
 SANDHI_ERR_PROTOCOL   # 6 — HTTP framing / smuggling refusal
@@ -79,6 +81,17 @@ SANDHI_ERR_AUTH       # 7 — reserved
 SANDHI_ERR_DISCOVERY  # 8 — DNS / service-lookup miss
 SANDHI_ERR_INTERNAL   # 99
 ```
+
+A TLS handshake that fails because its connection did (the server closed or reset it, a
+signal interrupted it) is `CONNECT`, and one that times out is `TIMEOUT`, so the
+`_retry` verbs retry both. `TLS` is the TLS layer refusing, which they do not retry: a
+certificate, name or policy the client will not accept, or the server's alert. A TLS 1.3
+server that requires a client certificate sends its alert after the client's handshake
+has completed, so the client reads it in place of the response: that read is `TLS` too,
+as is any read the TLS layer refuses, while a read whose connection fails is `CONNECT`.
+(Since 1.14.1, on the native TLS backend, the default. Through 1.14.0, and still on the
+deprecated libssl backend, a failed handshake is `TLS` unless `total_ms` ran out, and a
+refused read is `CONNECT`.)
 
 Call `sandhi_err_kind_name(kind)` to get a printable string ("OK", "CONNECT",
 "TIMEOUT", etc.).

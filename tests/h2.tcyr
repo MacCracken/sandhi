@@ -1178,6 +1178,263 @@ fn test_h2_response_fields_validated() {
     return 0;
 }
 
+# The value of the first field named `name` in the block `hbuf[0..n)`,
+# decoded with a fresh table, or 0.
+fn _t_h2u_value(hbuf, n, name): i64 {
+    var t = sandhi_hpack_table_new(0);
+    var cells = alloc(24);
+    store64(cells, 0);
+    while (load64(cells) < n) {
+        var r = sandhi_hpack_decode_field(t, hbuf, n, cells, cells + 8, cells + 16);
+        if (r < 0) { return 0; }
+        if (r != _SANDHI_HPACK_TBL_UPDATE && streq(load64(cells + 8), name) == 1) { return load64(cells + 16); }
+    }
+    return 0;
+}
+
+# 1.14.1 (H2-5) — the sender's header block carries content-length: the
+# length of the body it sends, for a request with a body or a POST, PUT or
+# PATCH (the HTTP/1.1 builder's rule), in place of the caller's (still
+# dropped, S5-12); and the sizing counts it, in the block's reservation (a
+# block encoded into exactly the size `_h2_req_sizes` asks for fits) and in
+# the header list's size the peer's SETTINGS_MAX_HEADER_LIST_SIZE is held
+# to. Mutation: leaving it out of the header list's size fails the last row
+# (the reservation's slack would absorb it there).
+fn test_h2_request_content_length() {
+    assert_eq(_h2_req_clen("POST", 123456789), 123456789, "h2 clen: a body's length");
+    assert_eq(_h2_req_clen("PATCH", 0), 0, "h2 clen: a PATCH with no body declares 0");
+    assert_eq(_h2_req_clen("GET", 0), 0 - 1, "h2 clen: a GET with no body declares none");
+    assert_eq(_h2_req_clen("DELETE", 5), 5, "h2 clen: any method with a body declares it");
+    var h = sandhi_headers_new();
+    sandhi_headers_add(h, "Content-Length", "7");
+    var lc = alloc(8);
+    var need = _h2_req_sizes("POST", "https", "/u", "example.com", h, 123456789, lc);
+    var hbuf = alloc(need);
+    var n = _h2_encode_headers_clen_a(default_alloc(), 0, "POST", "https", "/u", "example.com", h,
+      123456789, hbuf, need);
+    assert(n > 0, "h2 clen: the block fits the size its sizing asks for");
+    assert_eq(_t_h2u_count(hbuf, n, "content-length"), 1, "h2 clen: one content-length");
+    assert_streq(_t_h2u_value(hbuf, n, "content-length"), "123456789", "h2 clen: the body's, not the caller's");
+    var lc0 = alloc(8);
+    _h2_req_sizes("POST", "https", "/u", "example.com", h, 0 - 1, lc0);
+    assert_eq(load64(lc) - load64(lc0), 14 + 9 + 32, "h2 clen: and counts in the header list's size");
+    return 0;
+}
+
+# 1.14.1 (R3 side-note) — RFC 9113 §8.2.1: a field value that starts or ends
+# with SP or HTAB makes the response malformed; through 1.14.0 it was kept,
+# whitespace and all. Whitespace inside a value is fine. The field's table
+# insert is made before the refusal, as for a CR or LF (the decoder's state
+# stays the peer's), and a trailer field that is dropped is held to it too.
+# Mutation: dropping the value check fails the first four rows.
+fn test_h2_field_value_whitespace() {
+    var h2c = sandhi_h2_conn_new(0);
+    var b = alloc(128);
+    var n = _t_h2u_field_block(b, "x-a", " v");
+    assert_eq(_h2_decode_response_headers(h2c, b, n, sandhi_headers_new()), 0,
+      "h2 ws: a value starting with SP is malformed");
+    n = _t_h2u_field_block(b, "x-a", "v ");
+    assert_eq(_h2_decode_response_headers(h2c, b, n, sandhi_headers_new()), 0,
+      "h2 ws: a value ending with SP is malformed");
+    n = _t_h2u_field_block(b, "x-a", "\tv");
+    assert_eq(_h2_decode_response_headers(h2c, b, n, sandhi_headers_new()), 0,
+      "h2 ws: a value starting with HTAB is malformed");
+    n = _t_h2u_field_block(b, "x-a", "v\t");
+    assert_eq(_h2_decode_response_headers(h2c, b, n, sandhi_headers_new()), 0,
+      "h2 ws: a value ending with HTAB is malformed");
+    n = _t_h2u_field_block(b, "x-a", "a b\tc");
+    var h = sandhi_headers_new();
+    assert_eq(_h2_decode_response_headers(h2c, b, n, h), 200, "h2 ws: whitespace inside a value is kept");
+    assert_streq(sandhi_headers_get(h, "x-a"), "a b\tc", "h2 ws: as it came");
+    n = _t_h2u_field_block(b, "x-a", "");
+    assert_eq(_h2_decode_response_headers(h2c, b, n, sandhi_headers_new()), 200, "h2 ws: an empty value is fine");
+    # Incremental indexing: the entry goes into the decode table before the
+    # block is refused.
+    n = _t_h2u_field_block(b, "x-i", "v ");
+    store8(b + 1, 0x40);
+    var dec = sandhi_h2_conn_dec_table(h2c);
+    var before = sandhi_hpack_table_count(dec);
+    assert_eq(_h2_decode_response_headers(h2c, b, n, sandhi_headers_new()), 0,
+      "h2 ws: an indexed field ending with SP is malformed");
+    assert_eq(sandhi_hpack_table_count(dec), before + 1, "h2 ws: its table insert is made all the same");
+    # A trailer block: a field kept out of trailers is held to the rule too.
+    store8(b, 0x00);
+    store8(b + 1, 14);
+    memcpy(b + 2, "content-length", 14);
+    store8(b + 16, 2);
+    memcpy(b + 17, "1 ", 2);
+    var list[8];
+    store64(&list, 0);
+    assert_eq(_h2_decode_block_a(default_alloc(), h2c, b, 19, sandhi_headers_new(), 1, &list), 0,
+      "h2 ws: a dropped trailer field ending with SP makes the trailers malformed");
+    return 0;
+}
+
+# 1.14.1 (R3 side-note) — a lowered field name the request's allocator cannot
+# hold fails the header block (`_SANDHI_H2_ERR_OOM`, INTERNAL to the
+# exchange), as the HTTP/1.1 builder answers whole or nothing (S4-07);
+# through 1.14.0 the field was left out and the block went on. Mutation:
+# keeping the old `return off` fails the first row.
+fn test_h2_header_name_oom() {
+    var h = sandhi_headers_new();
+    var name = alloc(301);
+    memset(name, 120, 300);
+    store8(name, 88);   # 'X', so the name is lowered into `a`
+    store8(name + 300, 0);
+    sandhi_headers_add(h, name, "v");
+    var cap = 2048;
+    var hbuf = alloc(cap);
+    var n = _h2_encode_headers_clen_a(arena_allocator(64), 0, "GET", "https", "/", "h.example", h,
+      0 - 1, hbuf, cap);
+    assert_eq(n, _SANDHI_H2_ERR_OOM, "h2 oom: a field name the arena cannot lower fails the block");
+    n = _h2_encode_headers_clen_a(arena_allocator(4096), 0, "GET", "https", "/", "h.example", h,
+      0 - 1, hbuf, cap);
+    assert(n > 0, "h2 oom: with room for it the block is built");
+    store8(name, 120);
+    assert(_t_h2u_value(hbuf, n, name) != 0, "h2 oom: carrying the field");
+    assert_eq(_h2_err_kind(_SANDHI_H2_ERR_OOM), SANDHI_ERR_INTERNAL, "h2 oom: which the exchange reports as INTERNAL");
+    return 0;
+}
+
+# 1.14.1 (R5 side-note) — `_h2_route_spares_room`, which a promotion's
+# install runs so that the pool's close keeps the route's conn as a spare
+# without taking memory (tests/h2_live.tcyr first_close_takes_nothing): it
+# makes the route's spare list, grows a list without the room asked for and
+# keeps its spares as they were, takes nothing when the room is there, and
+# when memory runs out says so and leaves the list as it was. The spares here
+# are stand-ins the list never reads. Mutations: not growing the list fails
+# the growth row and the out-of-memory one; not taking its pushes back fails
+# the growth row and the last.
+fn test_h2_route_spares_room() {
+    var ta = test_allocator();
+    var p = sandhi_http_pool_new_a(ta, 8, 90000);
+    var key = _h2_route_key_new(p, "h2.test:443:1");
+    assert(key != 0 && load64(key - 8) == 0, "h2 spares: a new route has no spare list");
+    if (key == 0) { return 0; }
+    assert_eq(_h2_route_spares_room(p, key, 2), 0, "h2 spares: room for two");
+    var v = load64(key - 8);
+    assert(v != 0 && vec_len(v) == 0 && vec_cap(v) >= 2, "h2 spares: makes the list, empty, with that room");
+    if (v == 0) { return 0; }
+    var i = 1;
+    while (vec_len(v) < vec_cap(v) - 1) {
+        _h2_route_keep_spare(p, key, i * 8);
+        i = i + 1;
+    }
+    var n = vec_len(v);
+    var cap = vec_cap(v);
+    assert_eq(_h2_route_spares_room(p, key, 2), 0, "h2 spares: room for two more in a list with one place left");
+    var kept = 0;
+    var j = 0;
+    while (j < vec_len(v)) {
+        if (vec_get(v, j) == (j + 1) * 8) { kept = kept + 1; }
+        j = j + 1;
+    }
+    assert(vec_len(v) == n && vec_cap(v) - n >= 2 && vec_cap(v) > cap, "h2 spares: grows the list, its length kept");
+    assert_eq(kept, n, "h2 spares: and its spares, in order");
+    var a0 = test_allocator_alloc_count(ta);
+    assert_eq(_h2_route_spares_room(p, key, 2), 0, "h2 spares: room already there");
+    assert_eq(test_allocator_alloc_count(ta) - a0, 0, "h2 spares: takes nothing");
+    while (vec_len(v) < vec_cap(v) - 1) {
+        _h2_route_keep_spare(p, key, i * 8);
+        i = i + 1;
+    }
+    n = vec_len(v);
+    cap = vec_cap(v);
+    test_allocator_fail_after(ta, test_allocator_alloc_count(ta));
+    assert_eq(_h2_route_spares_room(p, key, 2), 0 - 1, "h2 spares: no memory to grow the list: -1");
+    test_allocator_fail_after(ta, 0 - 1);
+    assert(vec_len(v) == n && vec_cap(v) == cap, "h2 spares: and the list as it was");
+    return 0;
+}
+
+# 1.14.1 (R7-H2-1) — one h2 conn stored in two pools for the same route: each
+# pool keys the route with its own record, from its own allocator. Through
+# the fourth cut of 1.14.1 the first pool's route took the second pool's
+# record (the conn had recorded it), so once that pool was closed and its
+# arena reset and reused, the first pool's take missed its live conn and its
+# close faulted. pa on the global heap, pb on an arena: put pa, put pb, a new
+# conn on pa, close pb, reset pb's arena and write over it; pa's take still
+# hands out its conn and pa's close retires it. Mutation: the fourth cut's
+# keying (a put recorded the storing pool's key on the conn, and a store
+# reused the key its replaced conn recorded) fails the take row (the close is
+# then skipped, as it would fault).
+fn test_h2_pool_two_pools_one_conn() {
+    var pa = sandhi_http_pool_new(8, 90000);
+    var ab = arena_allocator(65536);
+    var pb = sandhi_http_pool_new_a(ab, 8, 90000);
+    var h2c = sandhi_h2_conn_new(0);
+    var h2d = sandhi_h2_conn_new(0);
+    assert_eq(sandhi_http_pool_put_h2(pa, "h2.test", 443, 1, h2c), 0, "h2 two pools: pa stores the conn");
+    assert_eq(sandhi_http_pool_put_h2(pb, "h2.test", 443, 1, h2c), 0, "h2 two pools: pb stores it too");
+    assert_eq(sandhi_http_pool_put_h2(pa, "h2.test", 443, 1, h2d), 0, "h2 two pools: pa's route takes a new conn");
+    sandhi_http_pool_close(pb);
+    reset_via(ab);
+    var junk = alloc_via(ab, 60000);
+    assert(junk != 0, "h2 two pools: pb's arena is reused");
+    if (junk == 0) { return 0; }
+    memset(junk, 65, 60000);
+    var t = sandhi_http_pool_take_h2(pa, "h2.test", 443, 1);
+    assert_eq(t, h2d, "h2 two pools: after pb's arena is reset and reused, pa still hands out its conn");
+    if (t != h2d) { return 0; }
+    sandhi_http_pool_close(pa);
+    assert_eq(load64(h2d + SANDHI_H2_CONN_OFF_DEAD), 1, "h2 two pools: and pa's close retires it");
+    return 0;
+}
+
+# 1.14.1 (R7-H2-2) — a caller's header value goes out without its leading and
+# trailing SP and HTAB, which RFC 9113 §8.2.1 forbids in an h2 field value
+# (over HTTP/1.1 the server strips them as optional whitespace, RFC 9110
+# §5.5): whitespace inside a value stays, a value of only whitespace goes out
+# empty, and a TE of " Trailers " goes out as exactly "trailers". A value with
+# whitespace only in front is sent from inside the caller's string; one with
+# whitespace behind is copied into `a`, and when `a` cannot hold the copy the
+# block fails (`_SANDHI_H2_ERR_OOM`, INTERNAL to the exchange), as for a
+# lowered name. Through 1.14.0 each value went out as given, and an
+# nghttp2-based server dropped the field. Mutations: encoding the value as
+# given fails the first five value rows and the last two; sending the TE as
+# the caller spelled it fails the TE row.
+fn test_h2_request_value_trimmed() {
+    var h = sandhi_headers_new();
+    sandhi_headers_add(h, "Cookie", "a=b; c=d; ");
+    sandhi_headers_add(h, "Authorization", " Bearer abc");
+    sandhi_headers_add(h, "X-Trace", "t1\t");
+    sandhi_headers_add(h, "X-Inner", "\t a b\tc \t");
+    sandhi_headers_add(h, "X-Blank", " \t ");
+    sandhi_headers_add(h, "TE", " Trailers ");
+    var hbuf = alloc(8192);
+    var n = sandhi_h2_request_encode_headers(sandhi_h2_conn_new(0), "GET", "https", "/", "h.example", h, hbuf);
+    assert(n > 0, "h2 value ws: the block encodes");
+    assert_streq(_t_h2u_value(hbuf, n, "cookie"), "a=b; c=d;", "h2 value ws: a trailing SP is not sent");
+    assert_streq(_t_h2u_value(hbuf, n, "authorization"), "Bearer abc", "h2 value ws: nor a leading SP");
+    assert_streq(_t_h2u_value(hbuf, n, "x-trace"), "t1", "h2 value ws: nor a trailing HTAB");
+    assert_streq(_t_h2u_value(hbuf, n, "x-inner"), "a b\tc", "h2 value ws: whitespace inside a value is kept");
+    assert_streq(_t_h2u_value(hbuf, n, "x-blank"), "", "h2 value ws: a value of only whitespace goes out empty");
+    assert_streq(_t_h2u_value(hbuf, n, "te"), "trailers", "h2 value ws: a TE goes out as exactly trailers");
+    assert_eq(_t_h2u_count(hbuf, n, "te"), 1, "h2 value ws: once");
+
+    var v = alloc(202);
+    memset(v, 118, 200);
+    store8(v + 200, 32);
+    store8(v + 201, 0);
+    var ht = sandhi_headers_new();
+    sandhi_headers_add(ht, "X", v);
+    store8(v + 200, 0);
+    store8(v, 32);
+    var hl = sandhi_headers_new();
+    sandhi_headers_add(hl, "X", v);
+    var cap = 2048;
+    var hb = alloc(cap);
+    n = _h2_encode_headers_clen_a(arena_allocator(64), 0, "GET", "https", "/", "h.example", ht,
+      0 - 1, hb, cap);
+    assert_eq(n, _SANDHI_H2_ERR_OOM, "h2 value ws: a value the arena cannot hold trimmed fails the block");
+    n = _h2_encode_headers_clen_a(arena_allocator(64), 0, "GET", "https", "/", "h.example", hl,
+      0 - 1, hb, cap);
+    assert(n > 0, "h2 value ws: one with whitespace only in front takes no copy");
+    var got = _t_h2u_value(hb, n, "x");
+    assert(got != 0 && strlen(got) == 199 && load8(got) == 118, "h2 value ws: and goes out without it");
+    return 0;
+}
+
 fn main() {
     alloc_init();
 
@@ -1334,6 +1591,24 @@ fn main() {
 
     test_group("h2/1141/response_fields_validated");
     test_h2_response_fields_validated();
+
+    test_group("h2/1141/request_content_length");
+    test_h2_request_content_length();
+
+    test_group("h2/1141/field_value_whitespace");
+    test_h2_field_value_whitespace();
+
+    test_group("h2/1141/header_name_oom");
+    test_h2_header_name_oom();
+
+    test_group("h2/1141/route_spares_room");
+    test_h2_route_spares_room();
+
+    test_group("h2/1141/pool_two_pools_one_conn");
+    test_h2_pool_two_pools_one_conn();
+
+    test_group("h2/1141/request_value_trimmed");
+    test_h2_request_value_trimmed();
 
     return assert_summary();
 }

@@ -44,6 +44,7 @@ const _SANDHI_H2_REQ_IDX_METHOD_POST   = 3;
 const _SANDHI_H2_REQ_IDX_PATH_ROOT     = 4;
 const _SANDHI_H2_REQ_IDX_SCHEME_HTTP   = 6;
 const _SANDHI_H2_REQ_IDX_SCHEME_HTTPS  = 7;
+const _SANDHI_H2_REQ_IDX_CONTENT_LENGTH = 28;
 
 # The header-block buffer the public `sandhi_h2_request_encode_headers_a`
 # contract names. sandhi's own sender sizes its buffer per request.
@@ -88,11 +89,23 @@ fn _h2_emit_authority(h2c, authority, hbuf, off): i64 {
 # Emit one user header, allocating the lowercased-name copy from `a`.
 # The HPACK encoder only references the lowercased name during this
 # call (it never indexes), so the alloc is short-lived; arena callers
-# reset after the request is on the wire.
+# reset after the request is on the wire. The new offset, or
+# `_SANDHI_H2_ERR_OOM` when `a` cannot hold the copy.
+#
+# 1.14.1 — the request then fails whole, as the HTTP/1.1 builder's does
+# (S4-07): through 1.14.0 the header was left out without a word and the
+# request went out without it.
+#
+# 1.14.1 — the value goes out without its leading and trailing SP and HTAB
+# (`_h2_value_trimmed_a`; one of only those goes out empty): RFC 9113 §8.2.1
+# forbids them in an h2 field value, and over HTTP/1.1 they are optional
+# whitespace the server strips (RFC 9110 §5.5). Through 1.14.0 the value went
+# out as given, and an nghttp2-based server dropped the field (a Cookie or an
+# Authorization never arrived) or refused the stream (R7-H2-2).
 fn _h2_emit_user_header_a(a, h2c, name, value, hbuf, off): i64 {
     var nlen = strlen(name);
     var lower = alloc_via(a, nlen + 1);
-    if (lower == 0) { return off; }
+    if (lower == 0) { return _SANDHI_H2_ERR_OOM; }
     var i = 0;
     while (i < nlen) {
         var ch = load8(name + i);
@@ -101,7 +114,26 @@ fn _h2_emit_user_header_a(a, h2c, name, value, hbuf, off): i64 {
         i = i + 1;
     }
     store8(lower + nlen, 0);
-    return sandhi_hpack_encode_literal_no_index(hbuf, off, lower, value);
+    var v = _h2_value_trimmed_a(a, value);
+    if (v == 0) { return _SANDHI_H2_ERR_OOM; }
+    return sandhi_hpack_encode_literal_no_index(hbuf, off, lower, v);
+}
+
+# `value` without its leading and trailing SP and HTAB: a point inside
+# `value` when nothing trails, else a copy from `a` (0 when `a` cannot hold
+# it). Never longer than `value`, so the block's reservation still holds.
+fn _h2_value_trimmed_a(a, value): i64 {
+    var n = strlen(value);
+    var s = 0;
+    while (s < n && (load8(value + s) == 32 || load8(value + s) == 9)) { s = s + 1; }
+    var e = n;
+    while (e > s && (load8(value + e - 1) == 32 || load8(value + e - 1) == 9)) { e = e - 1; }
+    if (e == n) { return value + s; }
+    var out = alloc_via(a, e - s + 1);
+    if (out == 0) { return 0; }
+    memcpy(out, value + s, e - s);
+    store8(out + e - s, 0);
+    return out;
 }
 
 fn _h2_emit_user_header(h2c, name, value, hbuf, off): i64 {
@@ -113,8 +145,9 @@ fn _h2_emit_user_header(h2c, name, value, hbuf, off): i64 {
 # ================================================================
 #
 # Returns the byte length of the encoded block, or `_SANDHI_H2_ERR_MALFORMED`
-# if the block will not fit. Caller-allocated `hbuf` MUST hold
-# ≥ _SANDHI_H2_REQ_HBUF_CAP bytes. `user_headers` may be 0 for
+# if the block will not fit, or `_SANDHI_H2_ERR_OOM` when `a` cannot hold a
+# lowered field name or a trimmed value (1.14.1). Caller-allocated `hbuf`
+# MUST hold ≥ _SANDHI_H2_REQ_HBUF_CAP bytes. `user_headers` may be 0 for
 # "no extras." `:method`/`:scheme`/`:path`/`:authority` are emitted in
 # that exact order per RFC 7540 §8.1.2.1.
 #
@@ -154,6 +187,29 @@ fn sandhi_h2_request_encode_headers_a(a, h2c, method, scheme, path, authority,
 # clears the debt once the block is on the wire.
 fn _h2_encode_headers_cap_a(a, h2c, method, scheme, path, authority,
   user_headers, hbuf, cap): i64 {
+    return _h2_encode_headers_clen_a(a, h2c, method, scheme, path, authority,
+      user_headers, 0 - 1, hbuf, cap);
+}
+
+# The content-length sandhi sends with a request carrying `body_len` octets
+# of body: `body_len` when there is a body or the method is POST, PUT or
+# PATCH (the HTTP/1.1 builder's rule), else -1 for none.
+fn _h2_req_clen(method, body_len): i64 {
+    if (body_len > 0) { return body_len; }
+    if (streq(method, "POST") == 1 || streq(method, "PUT") == 1 || streq(method, "PATCH") == 1) { return 0; }
+    return 0 - 1;
+}
+
+# The encode with `content-length: clen` after the pseudo-headers (`clen`
+# >= 0), or none (`clen` < 0).
+#
+# 1.14.1 — the sender passes the length of the body it sends
+# (`_h2_req_clen`): S5-12 drops a caller's content-length, and through the
+# first cut of that change none was sent at all (H2-5), so an upload reached
+# an HTTP/1.1 origin behind an h2 front end with no declared length, where
+# the 1.1 path always declares one.
+fn _h2_encode_headers_clen_a(a, h2c, method, scheme, path, authority,
+  user_headers, clen, hbuf, cap): i64 {
     var off = 0;
     var owed = 0;
     if (h2c != 0) { owed = load64(h2c + SANDHI_H2_CONN_OFF_ENC_UPDATE); }
@@ -170,9 +226,18 @@ fn _h2_encode_headers_cap_a(a, h2c, method, scheme, path, authority,
     if (_h2_hbuf_fits(off, strlen(authority) + 16, cap) == 0) { return _SANDHI_H2_ERR_MALFORMED; }
     off = _h2_emit_authority(h2c, authority, hbuf, off);
 
+    if (clen >= 0) {
+        var digits[24];
+        var dlen = fmt_int_buf(clen, &digits);
+        store8(&digits + dlen, 0);
+        if (_h2_hbuf_fits(off, dlen + 16, cap) == 0) { return _SANDHI_H2_ERR_MALFORMED; }
+        off = _hpack_encode_literal_no_index_name(hbuf, off, _SANDHI_H2_REQ_IDX_CONTENT_LENGTH, &digits);
+    }
+
     if (_h2_needs_te(user_headers) == 1) {
         if (_h2_hbuf_fits(off, 26, cap) == 0) { return _SANDHI_H2_ERR_MALFORMED; }
         off = _h2_emit_user_header_a(a, h2c, "te", "trailers", hbuf, off);
+        if (off < 0) { return off; }
     }
 
     if (user_headers != 0) {
@@ -185,7 +250,12 @@ fn _h2_encode_headers_cap_a(a, h2c, method, scheme, path, authority,
                 if (_h2_hbuf_fits(off, strlen(name) + strlen(value) + 16, cap) == 0) {
                     return _SANDHI_H2_ERR_MALFORMED;
                 }
+                # A TE kept here reads "trailers" in any case, maybe with
+                # whitespace around it; it goes out as exactly that (RFC 9113
+                # §8.2.2), which strict servers compare byte for byte.
+                if (_h2_streq_ci(name, "te") == 1) { value = "trailers"; }
                 off = _h2_emit_user_header_a(a, h2c, name, value, hbuf, off);
+                if (off < 0) { return off; }
             }
             i = i + 1;
         }
@@ -201,14 +271,20 @@ fn _h2_needs_te(user_headers): bool {
 }
 
 # The worst-case encoded size of the request's header block (the buffer
-# `_h2_encode_headers_cap_a` needs: raw octets plus 16 a field, as
+# `_h2_encode_headers_clen_a` needs: raw octets plus 16 a field, as
 # `_h2_hbuf_fits` reserves), and into `list_out` its header-list size
 # (RFC 7540 §6.5.2: name + value + 32 octets a field), over every field the
-# encoder emits.
-fn _h2_req_sizes(method, scheme, path, authority, user_headers, list_out): i64 {
+# encoder emits, a content-length of `clen` (>= 0) among them.
+fn _h2_req_sizes(method, scheme, path, authority, user_headers, clen, list_out): i64 {
     var need = strlen(method) + strlen(scheme) + strlen(path) + strlen(authority) + 64;
     var list = 7 + strlen(method) + 7 + strlen(scheme) + 5 + strlen(path)
     + 10 + strlen(authority) + 4 * 32;
+    if (clen >= 0) {
+        var digits[24];
+        var dlen = fmt_int_buf(clen, &digits);
+        need = need + dlen + 16;
+        list = list + 14 + dlen + 32;
+    }
     if (_h2_needs_te(user_headers) == 1) {
         need = need + 26;
         list = list + 10 + 32;
@@ -318,13 +394,22 @@ fn _h2_streq_ci(a, b): bool {
 #
 # Returns the allocated stream-id on success (≥ 1), or a negative
 # `_SANDHI_H2_ERR_*` sentinel on failure. If the peer answers on the
-# stream before the body is all sent, the sender stops and leaves that
-# frame for `sandhi_h2_response_recv_a`.
+# stream before the body is all sent, or sends a GOAWAY that does not let
+# the stream finish, the sender stops and leaves that frame for
+# `sandhi_h2_response_recv_a`.
 
+# The send on its own, for a caller composing the exchange. 1.14.1 — the
+# socket's timeouts are first set back to the conn's own
+# (`_h2_conn_rw_restore`), as for `sandhi_h2_request_a`. The conn keeps them
+# as its frame timeouts until its next `sandhi_h2_request_a` or `_auto`
+# exchange, so this send, the `sandhi_h2_response_recv_a` after it and the
+# frame verbs count a TLS read or write that fails after the whole timeout
+# as a timeout.
 fn sandhi_h2_request_send_a(a, h2c, method, scheme, path, authority,
   user_headers, body, body_len): i64 {
     var st = alloc_via(a, 8);
-    if (st == 0) { return _SANDHI_H2_ERR_MALFORMED; }
+    if (st == 0) { return _SANDHI_H2_ERR_OOM; }
+    _h2_conn_rw_restore(h2c);
     return _sandhi_h2_request_send_ex_a(a, h2c, method, scheme, path, authority,
       user_headers, body, body_len, st);
 }
@@ -347,8 +432,10 @@ const _SANDHI_H2_IDLE_FRAME_CAP = 1000;
 # write failed); the request complete; or a write that failed inside the
 # header block, which the peer cannot have processed (the block never
 # completed). A frame that "carries nothing" (`_SANDHI_H2_IDLE_FRAME_CAP`)
-# is a PING, SETTINGS, PRIORITY, an unknown type, an empty DATA or
-# CONTINUATION, or a RST_STREAM for another stream.
+# is a PING, SETTINGS, PRIORITY, an unknown type, a DATA frame that carries
+# no data and does not end the stream, an empty CONTINUATION, a RST_STREAM or
+# WINDOW_UPDATE for another stream, a WINDOW_UPDATE that neither opens a
+# spent window nor returns body sent, or a GOAWAY after the first.
 #
 # 1.14.1:
 #   - The state leaves "nothing written" before the first frame write, so a
@@ -365,26 +452,50 @@ const _SANDHI_H2_IDLE_FRAME_CAP = 1000;
 #     new allocation from `a`, so a POST of N bytes cost N more.
 #   - A HEADERS or CONTINUATION frame carries at most 16,384 octets whatever
 #     the peer's MAX_FRAME_SIZE (`_SANDHI_H2_SEND_FRAME_MAX`).
+#   - A request with a body, or a POST, PUT or PATCH, carries
+#     `content-length` (H2-5; `_h2_req_clen`).
+#   - Memory running out for the request (its header block, a lowered field
+#     name or trimmed value, its frame buffer, the body's window wait) is
+#     `_SANDHI_H2_ERR_OOM`, which the exchange reports as INTERNAL; before the
+#     first frame write nothing is sent. Through 1.14.0 it was PROTOCOL, and a
+#     field name that could not be lowered was left out of a request that went
+#     out anyway.
 fn _sandhi_h2_request_send_ex_a(a, h2c, method, scheme, path, authority,
   user_headers, body, body_len, state_out): i64 {
+    return _h2_request_send_rs_a(a, h2c, method, scheme, path, authority,
+      user_headers, body, body_len, state_out, 0);
+}
+
+# The send for an exchange whose response reader has its state at `rs`
+# (`_h2_rx_init_a`; 0 for none): the stream id goes into it, and the frames
+# the body's window wait reads go to it (`_h2_await_window_sc`). 1.14.1
+fn _h2_request_send_rs_a(a, h2c, method, scheme, path, authority,
+  user_headers, body, body_len, state_out, rs): i64 {
     store64(state_out, _SANDHI_H2_SENT_NONE);
+    var has_body = 0;
+    var sent_len = 0;
+    if (body_len > 0 && body != 0) {
+        has_body = 1;
+        sent_len = body_len;
+    }
+    var clen = _h2_req_clen(method, sent_len);
     var lcell = alloc_via(a, 8);
-    if (lcell == 0) { return _SANDHI_H2_ERR_MALFORMED; }
-    var need = _h2_req_sizes(method, scheme, path, authority, user_headers, lcell) + 8;
+    if (lcell == 0) { return _SANDHI_H2_ERR_OOM; }
+    var need = _h2_req_sizes(method, scheme, path, authority, user_headers, clen, lcell) + 8;
     var limit = load64(h2c + SANDHI_H2_CONN_OFF_PEER_HDR_LIST);
     if (limit > 0 && load64(lcell) > limit) { return _SANDHI_H2_ERR_HDR_LIST; }
     if (load64(h2c + SANDHI_H2_CONN_OFF_NEXT_SID) > _SANDHI_H2_SID_MAX) { return _SANDHI_H2_ERR_BAD_STREAM; }
     var hbuf = alloc_via(a, need);
-    if (hbuf == 0) { return _SANDHI_H2_ERR_MALFORMED; }
-    var hlen = _h2_encode_headers_cap_a(a, h2c, method, scheme, path,
-      authority, user_headers, hbuf, need);
-    if (hlen <= 0) { return _SANDHI_H2_ERR_MALFORMED; }
+    if (hbuf == 0) { return _SANDHI_H2_ERR_OOM; }
+    var hlen = _h2_encode_headers_clen_a(a, h2c, method, scheme, path,
+      authority, user_headers, clen, hbuf, need);
+    if (hlen < 0) { return hlen; }
+    if (hlen == 0) { return _SANDHI_H2_ERR_MALFORMED; }
     var fbuf = alloc_via(a, _h2_tx_size(h2c, hlen, body, body_len));
-    if (fbuf == 0) { return _SANDHI_H2_ERR_MALFORMED; }
+    if (fbuf == 0) { return _SANDHI_H2_ERR_OOM; }
 
     var stream_id = sandhi_h2_conn_next_stream_id(h2c);
-    var has_body = 0;
-    if (body_len > 0 && body != 0) { has_body = 1; }
+    if (rs != 0) { _h2_rx_set_sid(rs, stream_id); }
 
     store64(state_out, _SANDHI_H2_SENT_BROKEN);
     var hr = _h2_send_header_block_sc(h2c, fbuf, stream_id, hbuf, hlen, has_body == 0);
@@ -393,7 +504,7 @@ fn _sandhi_h2_request_send_ex_a(a, h2c, method, scheme, path, authority,
     store64(state_out, _SANDHI_H2_SENT_ALL);
     if (has_body == 1) {
         store64(state_out, _SANDHI_H2_SENT_PARTIAL);
-        var br = _h2_send_body_sc(a, h2c, fbuf, stream_id, body, body_len);
+        var br = _h2_send_body_rs_a(a, h2c, fbuf, stream_id, body, body_len, rs);
         if (br < 0) { return br; }
         if (br == 1) { store64(state_out, _SANDHI_H2_SENT_ALL); }
     }
@@ -422,7 +533,7 @@ fn _h2_tx_size(h2c, hlen, body, body_len): i64 {
 # peer's MAX_FRAME_SIZE (RFC 7540 §6.10); END_HEADERS on the last.
 fn _h2_send_header_block_a(a, h2c, sid, hbuf, hlen, end_stream): i64 {
     var fbuf = alloc_via(a, _h2_tx_size(h2c, hlen, 0, 0));
-    if (fbuf == 0) { return _SANDHI_H2_ERR_TRUNCATED; }
+    if (fbuf == 0) { return _SANDHI_H2_ERR_OOM; }
     return _h2_send_header_block_sc(h2c, fbuf, sid, hbuf, hlen, end_stream);
 }
 
@@ -455,17 +566,33 @@ fn _h2_send_header_block_sc(h2c, fbuf, sid, hbuf, hlen, end_stream): i64 {
 # frame is left pending), or a negative sentinel.
 fn _h2_send_body_a(a, h2c, sid, body, body_len): i64 {
     var fbuf = alloc_via(a, _h2_tx_size(h2c, 0, body, body_len));
-    if (fbuf == 0) { return _SANDHI_H2_ERR_TRUNCATED; }
+    if (fbuf == 0) { return _SANDHI_H2_ERR_OOM; }
     return _h2_send_body_sc(a, h2c, fbuf, sid, body, body_len);
 }
 
-# The same through the frame buffer `fbuf`. The window wait reads into one
-# scratch buffer from `a`, allocated when the body first has to wait.
+# Offsets in the body's window-wait block, 24 bytes on the sender's stack.
+const _SANDHI_H2_WS_SWIN   = 0;
+const _SANDHI_H2_WS_IDLE   = 8;
+const _SANDHI_H2_WS_CREDIT = 16;
+
+# The same through the frame buffer `fbuf`, with no response reader.
 fn _h2_send_body_sc(a, h2c, fbuf, sid, body, body_len): i64 {
-    var swin[8];
-    store64(&swin, sandhi_h2_conn_peer_init_window(h2c));
-    var idle[8];
-    store64(&idle, 0);
+    return _h2_send_body_rs_a(a, h2c, fbuf, sid, body, body_len, 0);
+}
+
+# The same with the response reader's state `rs` (or 0), which the window
+# wait feeds the frames that are not its own (`_h2_await_window_sc`). The
+# wait reads into one scratch buffer from `a`, allocated when the body first
+# has to wait, and keeps its state in `ws` (24 bytes on the stack): the
+# stream's send window, the count of frames that carried nothing (with no
+# reader), and the window the peer may still return for the body sent
+# (twice its octets: the connection's and the stream's). What is left of
+# that goes to the reader once the body is sent.
+fn _h2_send_body_rs_a(a, h2c, fbuf, sid, body, body_len, rs): i64 {
+    var ws[24];
+    store64(&ws + _SANDHI_H2_WS_SWIN, sandhi_h2_conn_peer_init_window(h2c));
+    store64(&ws + _SANDHI_H2_WS_IDLE, 0);
+    store64(&ws + _SANDHI_H2_WS_CREDIT, 0);
     var rx[16];
     store64(&rx, 0);
     var res = 0;
@@ -476,13 +603,13 @@ fn _h2_send_body_sc(a, h2c, fbuf, sid, body, body_len): i64 {
         if (n > mf) { n = mf; }
         var cw = load64(h2c + SANDHI_H2_CONN_OFF_SEND_WINDOW);
         if (n > cw) { n = cw; }
-        if (n > load64(&swin)) { n = load64(&swin); }
+        if (n > load64(&ws + _SANDHI_H2_WS_SWIN)) { n = load64(&ws + _SANDHI_H2_WS_SWIN); }
         if (n <= 0) {
             if (res == 0) {
                 res = alloc_via(a, 16);
-                if (res == 0 || _h2_rx_scratch_a(a, &rx) < 0) { return _SANDHI_H2_ERR_TRUNCATED; }
+                if (res == 0 || _h2_rx_scratch_a(a, &rx) < 0) { return _SANDHI_H2_ERR_OOM; }
             }
-            var w = _h2_await_window_sc(a, h2c, sid, &swin, &rx, res, &idle);
+            var w = _h2_await_window_sc(a, h2c, sid, &ws, &rx, res, rs);
             if (w < 0) { return w; }
             if (w == 1) { return 0; }
         } else {
@@ -491,39 +618,64 @@ fn _h2_send_body_sc(a, h2c, fbuf, sid, body, body_len): i64 {
             var r = _h2_send_frame_buf(h2c, fbuf, SANDHI_H2_FRAME_DATA, flags, sid, body + sent, n);
             if (r < 0) { return r; }
             store64(h2c + SANDHI_H2_CONN_OFF_SEND_WINDOW, cw - n);
-            store64(&swin, load64(&swin) - n);
+            store64(&ws + _SANDHI_H2_WS_SWIN, load64(&ws + _SANDHI_H2_WS_SWIN) - n);
+            store64(&ws + _SANDHI_H2_WS_CREDIT, load64(&ws + _SANDHI_H2_WS_CREDIT) + 2 * n);
             sent = sent + n;
         }
     }
+    if (rs != 0) { _h2_rx_add_credit(rs, load64(&ws + _SANDHI_H2_WS_CREDIT)); }
     return 1;
 }
 
-# Read one frame while the body waits on a window. Returns 0 to try again,
-# 1 when the frame belongs to the response (an answer on `sid`, or a GOAWAY):
-# it is left in the conn's pending slot for the response reader. Applies
-# WINDOW_UPDATE, SETTINGS (a new INITIAL_WINDOW_SIZE moves the stream window
-# by the difference, §6.9.2) and PING; returns DATA on other streams to the
-# connection window. Negative on a read error.
+# Read one frame while the body waits on a window, with the stream window
+# at `swin` and no response reader: see `_h2_await_window_sc`.
 fn _h2_await_window_a(a, h2c, sid, swin): i64 {
     var rx = alloc_via(a, 16);
     var res = alloc_via(a, 16);
-    if (rx == 0 || res == 0 || _h2_rx_scratch_a(a, rx) < 0) { return _SANDHI_H2_ERR_TRUNCATED; }
-    var idle[8];
-    store64(&idle, 0);
-    return _h2_await_window_sc(a, h2c, sid, swin, rx, res, &idle);
+    if (rx == 0 || res == 0 || _h2_rx_scratch_a(a, rx) < 0) { return _SANDHI_H2_ERR_OOM; }
+    var ws[24];
+    store64(&ws + _SANDHI_H2_WS_SWIN, load64(swin));
+    store64(&ws + _SANDHI_H2_WS_IDLE, 0);
+    store64(&ws + _SANDHI_H2_WS_CREDIT, 0);
+    var w = _h2_await_window_sc(a, h2c, sid, &ws, rx, res, 0);
+    store64(swin, load64(&ws + _SANDHI_H2_WS_SWIN));
+    return w;
 }
 
-# The same, reading into the scratch `rx` (`_h2_rx_scratch_a`) with the
-# result cell `res` (both outlive the call: a frame left pending is read
-# from them), and counting frames that carry nothing at `idle_cell`.
+# Read one frame while the body waits on a window, into the scratch `rx`
+# (`_h2_rx_scratch_a`) with the result cell `res` (both outlive the call: a
+# frame left pending is read from them), the wait's state at `ws`, and the
+# response reader's state at `rs` (or 0). 0 to wait on; 1 when the body
+# stops; negative on a read error, or a frame the conn cannot survive.
+# Applies WINDOW_UPDATE and SETTINGS (a new INITIAL_WINDOW_SIZE moves the
+# stream window by the difference, §6.9.2) itself. Every other frame goes to
+# the reader, and the body stops only when that ends the response or fails
+# it: a 1xx, a final response that is still streaming, PING, PRIORITY and a
+# graceful GOAWAY that covers the stream let it go on. With no reader, a
+# frame on `sid` or any other GOAWAY is left in the conn's pending slot for
+# the one the caller runs next, and the body stops.
 #
-# 1.14.1 — DATA on a stream sandhi has no exchange on is a connection error
-# (RFC 9113 §5.1; the conn's every earlier stream is closed), refused as
-# `_SANDHI_H2_ERR_MALFORMED`; through 1.14.0 its window was granted back, so
-# a peer could stream DATA nothing ever read. And past
-# `_SANDHI_H2_IDLE_FRAME_CAP` frames that carry nothing the wait is refused
-# the same way (S5-05).
-fn _h2_await_window_sc(a, h2c, sid, swin, rx, res, idle_cell): i64 {
+# 1.14.1:
+#   - DATA on a stream sandhi has no exchange on is a connection error (RFC
+#     9113 §5.1; the conn's every earlier stream is closed): the reader fails
+#     the exchange, or with no reader the wait answers
+#     `_SANDHI_H2_ERR_MALFORMED`; through 1.14.0 its window was granted back,
+#     so a peer could stream DATA nothing ever read. And past
+#     `_SANDHI_H2_IDLE_FRAME_CAP` frames that carry nothing the wait is
+#     refused the same way (S5-05).
+#   - A graceful GOAWAY (NO_ERROR) whose last-stream-id covers the stream no
+#     longer stops the body (H2-1): the peer still takes the rest of it.
+#     Through the first cut of 1.14.1 (which let the reader finish such a
+#     stream) the body stopped there, and the reader waited for an answer
+#     the peer was waiting on the body to send, until a timeout; through
+#     1.14.0 the exchange failed as REMOTE. Nor do a 1xx or any other frame
+#     that leaves the response unfinished: through 1.14.0 each stopped the
+#     body, and the reader waited for a final response that could not come.
+#   - A WINDOW_UPDATE that opens no window the body waits on, and returns
+#     none of the body sent, counts toward `_SANDHI_H2_IDLE_FRAME_CAP`, and
+#     so do a WINDOW_UPDATE for another stream and a repeated GOAWAY (H2-2):
+#     through the first cut of 1.14.1 none was counted.
+fn _h2_await_window_sc(a, h2c, sid, ws, rx, res, rs): i64 {
     var n = _h2_recv_frame_sc(a, h2c, rx, res);
     if (n < 0) { return n; }
     var hdr = load64(res);
@@ -531,14 +683,25 @@ fn _h2_await_window_sc(a, h2c, sid, swin, rx, res, idle_cell): i64 {
     var ftype = sandhi_h2_hdr_type(hdr);
     var fsid = sandhi_h2_hdr_stream_id(hdr);
     var flen = sandhi_h2_hdr_length(hdr);
+    # §6.10: a header block in progress admits only its CONTINUATION frames.
+    if (rs != 0 && _h2_rx_in_block(rs) == 1) { return _h2_body_rx_a(a, h2c, rs, hdr, payload); }
     if (ftype == SANDHI_H2_FRAME_WINDOW_UPDATE) {
-        if (flen != 4) { return _SANDHI_H2_ERR_MALFORMED; }
-        var inc = sandhi_h2_window_update_decode(payload, flen, 0);
-        if (fsid == 0) { return _h2_conn_window_grant(h2c, inc); }
-        if (fsid == sid) {
-            if (inc <= 0 || load64(swin) + inc > _SANDHI_H2_MAX_WINDOW) { return _SANDHI_H2_ERR_FLOW; }
-            store64(swin, load64(swin) + inc);
-        }
+        return _h2_body_window_update(h2c, sid, ws, rs, fsid, payload, flen);
+    }
+    if (ftype == SANDHI_H2_FRAME_SETTINGS) {
+        if (fsid != 0) { return _SANDHI_H2_ERR_MALFORMED; }
+        var before = sandhi_h2_conn_peer_init_window(h2c);
+        var sr = _h2_handle_settings_a(a, h2c, hdr, payload);
+        if (sr < 0) { return sr; }
+        var sw = ws + _SANDHI_H2_WS_SWIN;
+        store64(sw, load64(sw) + sandhi_h2_conn_peer_init_window(h2c) - before);
+        return _h2_body_idle(ws, rs);
+    }
+    if (rs != 0) { return _h2_body_rx_a(a, h2c, rs, hdr, payload); }
+    if (ftype == SANDHI_H2_FRAME_GOAWAY && fsid == 0 && _h2_goaway_kind(payload, flen, sid) == SANDHI_OK) {
+        var seen = load64(h2c + SANDHI_H2_CONN_OFF_GOAWAY);
+        store64(h2c + SANDHI_H2_CONN_OFF_GOAWAY, 1);
+        if (seen != 0) { return _h2_body_idle(ws, rs); }
         return 0;
     }
     if (fsid == sid || (ftype == SANDHI_H2_FRAME_GOAWAY && fsid == 0)) {
@@ -546,16 +709,8 @@ fn _h2_await_window_sc(a, h2c, sid, swin, rx, res, idle_cell): i64 {
         return 1;
     }
     if (ftype == SANDHI_H2_FRAME_DATA) { return _SANDHI_H2_ERR_MALFORMED; }
-    store64(idle_cell, load64(idle_cell) + 1);
-    if (load64(idle_cell) > _SANDHI_H2_IDLE_FRAME_CAP) { return _SANDHI_H2_ERR_MALFORMED; }
-    if (ftype == SANDHI_H2_FRAME_SETTINGS) {
-        if (fsid != 0) { return _SANDHI_H2_ERR_MALFORMED; }
-        var before = sandhi_h2_conn_peer_init_window(h2c);
-        var sr = _h2_handle_settings_a(a, h2c, hdr, payload);
-        if (sr < 0) { return sr; }
-        store64(swin, load64(swin) + sandhi_h2_conn_peer_init_window(h2c) - before);
-        return 0;
-    }
+    var ir = _h2_body_idle(ws, rs);
+    if (ir != 0) { return ir; }
     if (ftype == SANDHI_H2_FRAME_PING) {
         if (fsid != 0) { return _SANDHI_H2_ERR_MALFORMED; }
         return _h2_handle_ping_a(a, h2c, hdr, payload);
@@ -565,6 +720,57 @@ fn _h2_await_window_sc(a, h2c, sid, swin, rx, res, idle_cell): i64 {
         return _SANDHI_H2_ERR_MALFORMED;
     }
     return 0;
+}
+
+# A frame for the response reader `rs` while the body waits: 0 to wait on,
+# 1 when it ended the response or failed it (the body stops).
+fn _h2_body_rx_a(a, h2c, rs, hdr, payload): i64 {
+    if (_h2_rx_frame_a(a, h2c, rs, hdr, payload) != 0) { return 1; }
+    return 0;
+}
+
+# Count a frame that carried nothing while the body waits: toward the
+# reader's cap when there is a reader (1 once it is past it: the reader has
+# failed, and the body stops), else toward the wait's own. 0 to wait on.
+fn _h2_body_idle(ws, rs): i64 {
+    if (rs != 0) {
+        if (_h2_rx_idle(rs) < 0) { return 1; }
+        return 0;
+    }
+    var n = load64(ws + _SANDHI_H2_WS_IDLE) + 1;
+    store64(ws + _SANDHI_H2_WS_IDLE, n);
+    if (n > _SANDHI_H2_IDLE_FRAME_CAP) { return _SANDHI_H2_ERR_MALFORMED; }
+    return 0;
+}
+
+# A WINDOW_UPDATE while the body waits: the connection's window or the
+# stream's grows. It carries nothing (`_h2_body_idle`) unless it opens a
+# window that was spent (<= 0) or returns body sent (at most the window the
+# wait still counts the peer as owing, which it then owes that much less);
+# one for another stream carries nothing. 0 to wait on, 1 when the body
+# stops, or `_SANDHI_H2_ERR_MALFORMED` / `_FLOW`.
+fn _h2_body_window_update(h2c, sid, ws, rs, fsid, payload, flen): i64 {
+    if (flen != 4) { return _SANDHI_H2_ERR_MALFORMED; }
+    var inc = sandhi_h2_window_update_decode(payload, flen, 0);
+    var was = 0;
+    if (fsid == 0) {
+        was = load64(h2c + SANDHI_H2_CONN_OFF_SEND_WINDOW);
+        var g = _h2_conn_window_grant(h2c, inc);
+        if (g < 0) { return g; }
+    } elif (fsid == sid) {
+        was = load64(ws + _SANDHI_H2_WS_SWIN);
+        if (inc <= 0 || was + inc > _SANDHI_H2_MAX_WINDOW) { return _SANDHI_H2_ERR_FLOW; }
+        store64(ws + _SANDHI_H2_WS_SWIN, was + inc);
+    } else {
+        return _h2_body_idle(ws, rs);
+    }
+    var owed = load64(ws + _SANDHI_H2_WS_CREDIT);
+    if (inc <= owed) {
+        store64(ws + _SANDHI_H2_WS_CREDIT, owed - inc);
+        return 0;
+    }
+    if (was <= 0 && was + inc > 0) { return 0; }
+    return _h2_body_idle(ws, rs);
 }
 
 fn sandhi_h2_request_send(h2c, method, scheme, path, authority,

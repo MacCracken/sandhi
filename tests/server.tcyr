@@ -7,8 +7,10 @@
 # is taken at accept (S2-06), the request arena reads safely on any thread
 # (S2-07), a stop is seen while the pool is saturated (S2-08), and the framing,
 # head, builder and contract fixes. Rows that run a server use ports
-# 40200-40299; rows that must survive a crash in the server run it in a forked
-# child. Stdlib auto-included via cyrius.cyml; sandhi modules below.
+# 20200-20299, and the review-round rows 26200-26299, below Linux's
+# ephemeral range, which the suite's own connections draw from; rows that must
+# survive a crash in the server run it in a forked child. Stdlib auto-included
+# via cyrius.cyml; sandhi modules below.
 
 include "src/version_str.cyr"
 include "src/error.cyr"
@@ -369,11 +371,11 @@ fn _sv207_child(): i64 {
     var op = sandhi_server_options_new();
     sandhi_server_options_max_conns(op, 2);
     sandhi_server_options_req_arena(op, 65536);
-    _sv_start(2, 40220, &_sv_ok_handler, 0, op);
+    _sv_start(2, 20220, &_sv_ok_handler, 0, op);
     var router = sandhi_router_new(0);
     sandhi_router_add(router, "GET", "/x", &_sv207_route);
     var o = sandhi_server_options_new();
-    sandhi_server_run_opts(INADDR_LOOPBACK(), 40221, &sandhi_server_router_handler, router, o);
+    sandhi_server_run_opts(INADDR_LOOPBACK(), 20221, &sandhi_server_router_handler, router, o);
     return 0;
 }
 
@@ -391,7 +393,7 @@ fn test_s207_request_arena_on_any_thread() {
     if (pid == 0) { _sv207_child(); _sv_child_park(); }
     sleep_ms(700);
     var buf = alloc(512);
-    _sv_ask_s(40221, "GET /x HTTP/1.1\r\nHost: a\r\n\r\n", buf);
+    _sv_ask_s(20221, "GET /x HTTP/1.1\r\nHost: a\r\n\r\n", buf);
     assert_eq(_sv_starts(buf, "HTTP/1.1 200"), 1,
       "S2-07: a routed request under run_opts on the main thread is answered");
     assert_eq(_sv_alive(pid), 1, "S2-07: and that server is alive");
@@ -405,13 +407,13 @@ fn _sv101_child(): i64 {
     var oa = sandhi_server_options_new();
     sandhi_server_options_max_request(oa, 4096);
     sandhi_server_options_max_conns(oa, 4);
-    _sv_start(1, 40222, &_sv_ok_handler, 0, oa);
+    _sv_start(1, 20222, &_sv_ok_handler, 0, oa);
     var ot = _sv_tls_opts();
-    if (ot != 0) { _sv_start(3, 40223, &_sv_ok_handler_c, 0, ot); }
+    if (ot != 0) { _sv_start(3, 20223, &_sv_ok_handler_c, 0, ot); }
     var ob = sandhi_server_options_new();
     sandhi_server_options_max_request(ob, 1048576);
     sandhi_server_options_max_conns(ob, 2);
-    _sv_start(2, 40224, &_sv_ok_handler, 0, ob);
+    _sv_start(2, 20224, &_sv_ok_handler, 0, ob);
     return 0;
 }
 
@@ -430,18 +432,18 @@ fn test_s101_cap_is_per_server() {
     sleep_ms(1000);
     var buf = alloc(1024);
     var big = _sv_req_body("POST /up HTTP/1.1\r\nHost: a\r\nContent-Length: 20000\r\n\r\n", 20000);
-    _sv_ask(40222, big, strlen(big), buf, 1024, 3000);
+    _sv_ask(20222, big, strlen(big), buf, 1024, 3000);
     assert_eq(_sv_starts(buf, "HTTP/1.1 413"), 1,
       "S1-01: run_async answers a body past its own 4096-byte cap 413, a 1 MiB server started after it");
-    _sv_ask_s(40222, "GET / HTTP/1.1\r\nHost: a\r\n\r\n", buf);
+    _sv_ask_s(20222, "GET / HTTP/1.1\r\nHost: a\r\n\r\n", buf);
     assert_eq(_sv_starts(buf, "HTTP/1.1 200"), 1, "S1-01: and run_async still serves");
     if (tls == 1) {
         var body = alloc(300000);
         memset(body, 65, 300000);
         var ho = sandhi_http_options_new();
         sandhi_http_options_tls_policy(ho, _sv_trust);
-        sandhi_http_post_opts("https://127.0.0.1:40223/up", 0, body, 300000, ho);
-        var g = sandhi_http_get_opts("https://127.0.0.1:40223/", 0, ho);
+        sandhi_http_post_opts("https://127.0.0.1:20223/up", 0, body, 300000, ho);
+        var g = sandhi_http_get_opts("https://127.0.0.1:20223/", 0, ho);
         assert_eq(sandhi_http_status(g), 200,
           "S1-01: run_tls still serves after a 300 KB POST past its own 64 KiB cap");
     }
@@ -458,13 +460,13 @@ fn test_s204_budget_is_per_server() {
     var oa = sandhi_server_options_new();
     sandhi_server_options_request_ms(oa, 1000);
     sandhi_server_options_idle_ms(oa, 5000);
-    var sa = _sv_start(0, 40225, &_sv_ok_handler, 0, oa);
+    var sa = _sv_start(0, 20225, &_sv_ok_handler, 0, oa);
     if (sa == 0) { assert_eq(1, 1, "S2-04: no concurrent threads — skipped"); return 0; }
     var ob = sandhi_server_options_new();
     sandhi_server_options_request_ms(ob, 0);
     sandhi_server_options_max_conns(ob, 2);
-    var sb = _sv_start(2, 40226, &_sv_ok_handler, 0, ob);
-    var c = _sv_connect(40225);
+    var sb = _sv_start(2, 20226, &_sv_ok_handler, 0, ob);
+    var c = _sv_connect(20225);
     if (c < 0) { _sv_stop(sa); _sv_stop(sb); assert_eq(1, 1, "S2-04: connect failed — skipped"); return 0; }
     _sv_send_s(c, "GET / HTTP/1.1\r\n");
     var fds[8];
@@ -504,14 +506,14 @@ fn _sv_line_handler(ctx, cfd, buf, blen): i64 {
 fn test_s102_buffers_are_per_server() {
     var oa = sandhi_server_options_new();
     var ob = sandhi_server_options_new();
-    var sa = _sv_start(0, 40227, &_sv_line_handler, 0, oa);
+    var sa = _sv_start(0, 20227, &_sv_line_handler, 0, oa);
     if (sa == 0) { assert_eq(1, 1, "S1-02: no concurrent threads — skipped"); return 0; }
-    var sb = _sv_start(0, 40228, &_sv_line_handler, 0, ob);
-    var a = _sv_connect(40227);
+    var sb = _sv_start(0, 20228, &_sv_line_handler, 0, ob);
+    var a = _sv_connect(20227);
     var ra = "GET /a-only HTTP/1.1\r\nHost: a\r\n\r\n";
     if (a >= 0) { sock_send_all(a, ra, strlen(ra)); }
     sleep_ms(100);
-    var b = _sv_connect(40228);
+    var b = _sv_connect(20228);
     var rb = "GET /b-only HTTP/1.1\r\nHost: b\r\n\r\n";
     if (b >= 0) { sock_send_all(b, rb, strlen(rb)); }
     var abuf = alloc(512);
@@ -572,9 +574,9 @@ fn test_s103_drain_frees_run_opts() {
     var o = sandhi_server_options_new();
     sandhi_server_options_request_ms(o, 1000);
     sandhi_server_options_idle_ms(o, 1000);
-    var s = _sv_start(0, 40229, &_sv_ok_handler, 0, o);
+    var s = _sv_start(0, 20229, &_sv_ok_handler, 0, o);
     if (s == 0) { assert_eq(1, 1, "S1-03 live: no concurrent threads — skipped"); return 0; }
-    var a = _sv_connect(40229);
+    var a = _sv_connect(20229);
     var head = "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 99999999999\r\n\r\n";
     if (a >= 0) { sock_send_all(a, head, strlen(head)); }
     var fds[8];
@@ -589,7 +591,7 @@ fn test_s103_drain_frees_run_opts() {
     sleep_ms(450);
     var buf = alloc(512);
     var t0 = clock_now_ms();
-    _sv_ask_ms(40229, "GET / HTTP/1.1\r\nHost: a\r\n\r\n", buf, 6000);
+    _sv_ask_ms(20229, "GET / HTTP/1.1\r\nHost: a\r\n\r\n", buf, 6000);
     var ms = clock_now_ms() - t0;
     _sv_drip_stop = 1;
     if (dt != 0) { thread_join(dt); }
@@ -608,13 +610,13 @@ fn test_s103_drain_frees_run_opts() {
 fn test_v01_tls_refusal_is_drained() {
     var o = _sv_tls_opts();
     if (o == 0) { assert_eq(1, 1, "V-server-01: TLS fixtures unavailable — skipped"); return 0; }
-    var s = _sv_start(3, 40230, &_sv_ok_handler_c, 0, o);
+    var s = _sv_start(3, 20230, &_sv_ok_handler_c, 0, o);
     if (s == 0) { assert_eq(1, 1, "V-server-01: no concurrent threads — skipped"); return 0; }
     var body = alloc(300000);
     memset(body, 65, 300000);
     var ho = sandhi_http_options_new();
     sandhi_http_options_tls_policy(ho, _sv_trust);
-    var r = sandhi_http_post_opts("https://127.0.0.1:40230/up", 0, body, 300000, ho);
+    var r = sandhi_http_post_opts("https://127.0.0.1:20230/up", 0, body, 300000, ho);
     var ek = sandhi_http_err_kind(r);
     var st = sandhi_http_status(r);
     _sv_stop(s);
@@ -724,20 +726,21 @@ fn test_s105_builders_send_whole_heads() {
 
 # S2-05: with a request budget, a TLS session's reads waited for all that was
 # left of it, which SO_RCVTIMEO (idle_ms) does not shorten, so a silent HTTPS
-# peer held a worker for request_ms. idle_ms bounds the handshake and each
-# request read now. Mutation: arming only the budget's deadline again holds
-# both peers to the client's own 4.5 s.
+# peer held a worker for request_ms. idle_ms now bounds the wait for the
+# handshake's first byte and the wait before each request read. Mutation:
+# dropping the wait before the handshake, or before a request read, holds that
+# peer to the client's own 4.5 s.
 fn test_s205_tls_idle_bounds_silence() {
     var o = _sv_tls_opts();
     if (o == 0) { assert_eq(1, 1, "S2-05: TLS fixtures unavailable — skipped"); return 0; }
     sandhi_server_options_max_conns(o, 2);
     sandhi_server_options_idle_ms(o, 1000);
     sandhi_server_options_request_ms(o, 6000);
-    var s = _sv_start(4, 40231, &_sv_ok_handler_c, 0, o);
+    var s = _sv_start(4, 20231, &_sv_ok_handler_c, 0, o);
     if (s == 0) { assert_eq(1, 1, "S2-05: no concurrent threads — skipped"); return 0; }
     var buf = alloc(64);
     var ms_a = 99999;
-    var c = _sv_connect(40231);
+    var c = _sv_connect(20231);
     if (c >= 0) {
         var t0 = clock_now_ms();
         _sv_peek_ms(c, buf, 64, 4500);
@@ -745,12 +748,13 @@ fn test_s205_tls_idle_bounds_silence() {
         sock_close(c);
     }
     var ms_b = 99999;
-    var conn = sandhi_conn_open_with_policy(INADDR_LOOPBACK(), 40231, 1, "127.0.0.1", _sv_trust);
+    var rb = 0 - 99;
+    var conn = sandhi_conn_open_with_policy(INADDR_LOOPBACK(), 20231, 1, "127.0.0.1", _sv_trust);
     if (conn != 0) {
         var ctx = sandhi_conn_tls_ctx(conn);
         tls_set_deadline(ctx, (clock_now_ms() + 4500) * 1000000);
         var t1 = clock_now_ms();
-        tls_read(ctx, buf, 64);
+        rb = tls_read(ctx, buf, 64);
         ms_b = clock_now_ms() - t1;
         sandhi_conn_close(conn);
     }
@@ -759,6 +763,9 @@ fn test_s205_tls_idle_bounds_silence() {
       "S2-05: a peer silent before its handshake is dropped at idle_ms (1 s), not request_ms (6 s)");
     assert_neq(conn, 0, "S2-05: a TLS client completes its handshake");
     assert_lt(ms_b, 2500, "S2-05: a peer silent after its handshake is dropped at idle_ms too");
+    # R5 side note (the guide's wording): a wait that timed out leaves the
+    # session sound, so the close sends close_notify, which tls_read answers 0.
+    assert_eq(rb, 0, "S2-05: and its session is sound: the close sends close_notify (tls_read 0)");
     return 0;
 }
 
@@ -782,19 +789,19 @@ fn test_s206_async_budget_from_accept() {
     sandhi_server_options_idle_ms(o, 1000);
     sandhi_server_options_request_ms(o, 2000);
     sandhi_server_options_max_conns(o, 8);
-    var s = _sv_start(1, 40232, &_sv206_handler, 0, o);
+    var s = _sv_start(1, 20232, &_sv206_handler, 0, o);
     if (s == 0) { assert_eq(1, 1, "S2-06: no concurrent threads — skipped"); return 0; }
-    var sl = _sv_connect(40232);
+    var sl = _sv_connect(20232);
     if (sl >= 0) { _sv_send_s(sl, "GET /sleep HTTP/1.1\r\nHost: a\r\n\r\n"); }
     sleep_ms(150);
-    var g = _sv_connect(40232);
+    var g = _sv_connect(20232);
     if (g >= 0) { _sv_send_s(g, "GET / HTTP/1.1\r\nHost: a\r\n\r\n"); }
     var t0 = clock_now_ms();
     sleep_ms(20);
     var fds[24];
     var i = 0;
     while (i < 3) {
-        var c = _sv_connect(40232);
+        var c = _sv_connect(20232);
         store64(&fds + i * 8, c);
         if (c >= 0) { _sv_send_s(c, "G"); }
         i = i + 1;
@@ -837,12 +844,12 @@ fn test_s208_stop_while_saturated() {
     var o = sandhi_server_options_new();
     sandhi_server_options_max_conns(o, 1);
     sandhi_server_options_backlog(o, 1);
-    var s = _sv_start(2, 40233, &_sv208_handler, 0, o);
+    var s = _sv_start(2, 20233, &_sv208_handler, 0, o);
     if (s == 0) { assert_eq(1, 1, "S2-08: no concurrent threads — skipped"); return 0; }
     var fds[24];
     var i = 0;
     while (i < 3) {
-        var c = _sv_connect(40233);
+        var c = _sv_connect(20233);
         store64(&fds + i * 8, c);
         if (c >= 0) { _sv_send_s(c, "GET / HTTP/1.1\r\nHost: a\r\n\r\n"); }
         sleep_ms(50);
@@ -1178,15 +1185,18 @@ fn _sv_noop_task(arg): i64 {
 
 # S2-11: run_async's batch arena budgeted a 32-byte task (TASK_SIZE is 64) and
 # no rounding, so a full batch of 127 or more connections shed its last one.
-# This replays the batch over the budget run_async uses. Mutation: the old
-# `max_conns * (max_req + 72) + 4096` spawns one short.
+# This replays the batch over the budget run_async uses, each request buffer
+# `max_req + 1` bytes (R3: the NUL after a request of exactly the cap).
+# Mutation: the old `max_conns * (max_req + 72) + 4096` spawns one short, and
+# budgeting `max_req` for the buffer leaves the 1024 batch short.
 fn test_s211_async_arena_budget() {
     var conns = 0;
     var all = 1;
-    while (conns < 3) {
+    while (conns < 4) {
         var mc = 127;
         if (conns == 1) { mc = 128; }
         if (conns == 2) { mc = 256; }
+        if (conns == 3) { mc = 1024; }
         var reqs = 0;
         while (reqs < 2) {
             var mr = 4096 + reqs;
@@ -1196,7 +1206,7 @@ fn test_s211_async_arena_budget() {
             var k = 0;
             while (k < mc) {
                 var arg = alloc_via(ar, _SANDHI_ASYNC_ARG_SIZE);
-                var b = alloc_via(ar, mr);
+                var b = alloc_via(ar, mr + 1);
                 var t = 0;
                 if (arg != 0 && b != 0) { t = async_spawn(rt, &_sv_noop_task, arg); }
                 if (t != 0) { ok = ok + 1; }
@@ -1208,7 +1218,7 @@ fn test_s211_async_arena_budget() {
         }
         conns = conns + 1;
     }
-    assert_eq(all, 1, "S2-11: a full batch of 127, 128 and 256 connections fits run_async's arena");
+    assert_eq(all, 1, "S2-11: a full batch of 127, 128, 256 and 1024 connections fits run_async's arena");
     return 0;
 }
 
@@ -1261,8 +1271,8 @@ fn _sv_backlog_of(kind, port): i64 {
 # Mutation: listen(16) again completes about 17-20.
 fn test_s212_backlog_option() {
     if (_sv_threads() == 0) { assert_eq(1, 1, "S2-12: no concurrent threads — skipped"); return 0; }
-    assert_gte(_sv_backlog_of(1, 40234), 35, "S2-12: run_async listens with the backlog option");
-    assert_gte(_sv_backlog_of(0, 40235), 35, "S2-12: run_opts too");
+    assert_gte(_sv_backlog_of(1, 20234), 35, "S2-12: run_async listens with the backlog option");
+    assert_gte(_sv_backlog_of(0, 20235), 35, "S2-12: run_opts too");
     return 0;
 }
 
@@ -1285,7 +1295,7 @@ fn test_s209_async_stop_closes_runtime() {
     var i = 0;
     while (i < 3) {
         var o = sandhi_server_options_new();
-        var s = _sv_start(1, 40237, &_sv_ok_handler, 0, o);
+        var s = _sv_start(1, 20237, &_sv_ok_handler, 0, o);
         _sv_stop(s);
         i = i + 1;
     }
@@ -1321,7 +1331,7 @@ fn test_s210_pool_workers_detached() {
     while (i < 3) {
         var o = sandhi_server_options_new();
         sandhi_server_options_max_conns(o, 32);
-        var s = _sv_start(2, 40238, &_sv_ok_handler, 0, o);
+        var s = _sv_start(2, 20238, &_sv_ok_handler, 0, o);
         _sv_stop(s);
         sleep_ms(300);
         i = i + 1;
@@ -1341,7 +1351,7 @@ fn _sv_close_stdin(arg) {
 fn _sv215_child(): i64 {
     var o = sandhi_server_options_new();
     sandhi_server_options_max_conns(o, 1);
-    _sv_start(2, 40239, &_sv_ok_handler, 0, o);
+    _sv_start(2, 20239, &_sv_ok_handler, 0, o);
     thread_create(&_sv_close_stdin, 0);
     return 0;
 }
@@ -1359,7 +1369,7 @@ fn test_s215_fd_zero_is_served() {
     var ok = 0;
     var i = 0;
     while (i < 3) {
-        _sv_ask_ms(40239, "GET / HTTP/1.1\r\nHost: a\r\n\r\n", buf, 2000);
+        _sv_ask_ms(20239, "GET / HTTP/1.1\r\nHost: a\r\n\r\n", buf, 2000);
         if (_sv_starts(buf, "HTTP/1.1 200") == 1) { ok = ok + 1; }
         i = i + 1;
     }
@@ -1389,11 +1399,11 @@ fn test_s213_idle_zero_is_blocking() {
     var o = sandhi_server_options_new();
     sandhi_server_options_idle_ms(o, 0);
     sandhi_server_options_request_ms(o, 0);
-    var s = _sv_start(0, 40236, &_sv213_handler, 0, o);
+    var s = _sv_start(0, 20236, &_sv213_handler, 0, o);
     if (s == 0) { assert_eq(1, 1, "S2-13: no concurrent threads — skipped"); return 0; }
     var buf = alloc(512);
     store8(buf, 0);
-    var c = _sv_connect(40236);
+    var c = _sv_connect(20236);
     if (c >= 0) {
         _sv_send_s(c, "GET / HTTP/1.1\r\n");
         sleep_ms(400);
@@ -1417,11 +1427,11 @@ fn test_s213_idle_zero_is_blocking() {
 fn test_s120_expect_continue() {
     var o = sandhi_server_options_new();
     sandhi_server_options_max_request(o, 8192);
-    var s = _sv_start(0, 40240, &_sv_echo_body_handler, 0, o);
+    var s = _sv_start(0, 20240, &_sv_echo_body_handler, 0, o);
     if (s == 0) { assert_eq(1, 1, "S1-20: no concurrent threads — skipped"); return 0; }
     var buf = alloc(512);
     store8(buf, 0);
-    var c = _sv_connect(40240);
+    var c = _sv_connect(20240);
     var got100 = 0;
     if (c >= 0) {
         _sv_send_s(c, "POST / HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n");
@@ -1436,18 +1446,1228 @@ fn test_s120_expect_continue() {
     assert_eq(_sv_starts(buf, "HTTP/1.1 200"), 1, "S1-20: and its body is then read and served");
     assert_eq(streq(_sv_body(buf), "hello"), 1, "S1-20: whole");
     store8(buf, 0);
-    var c2 = _sv_connect(40240);
+    var c2 = _sv_connect(20240);
     if (c2 >= 0) {
         _sv_send_s(c2, "POST / HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 100000\r\n\r\n");
         _sv_peek_ms(c2, buf, 512, 1000);
         sock_close(c2);
     }
     assert_eq(_sv_starts(buf, "HTTP/1.1 413"), 1, "S1-20: a body past the cap is refused at once, with no 100");
-    _sv_ask_ms(40240, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5x\r\n\r\nhello", buf, 3000);
+    _sv_ask_ms(20240, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5x\r\n\r\nhello", buf, 3000);
     assert_eq(_sv_starts(buf, "HTTP/1.1 400"), 1, "S1-06: a malformed Content-Length is answered 400");
-    _sv_ask_ms(40240, "GET / HTTP/1.1\r\n\r\n", buf, 3000);
+    _sv_ask_ms(20240, "GET / HTTP/1.1\r\n\r\n", buf, 3000);
     assert_eq(_sv_starts(buf, "HTTP/1.1 400"), 1, "S1-12: an HTTP/1.1 request with no Host is answered 400");
     _sv_stop(s);
+    return 0;
+}
+
+# ================================================================
+# Review round (R2): server-1, server-2, server-3
+# ================================================================
+
+# Run a server of `kind` (0 run_opts, 1 run_async, 3 run_tls) on this thread
+# with options `o`: what it returned.
+fn _sv_run_here(kind, port, o): i64 {
+    if (kind == 0) { return sandhi_server_run_opts(INADDR_LOOPBACK(), port, &_sv_ok_handler, 0, o); }
+    if (kind == 1) { return sandhi_server_run_async(INADDR_LOOPBACK(), port, &_sv_ok_handler, 0, o); }
+    return sandhi_server_run_tls(INADDR_LOOPBACK(), port, &_sv_ok_handler_c, 0, o);
+}
+
+# Options for `_sv_run_here(kind, ..)` whose stop flag `flag` is already set, so
+# a loop that starts returns before its first accept. run_tls gets placeholder
+# credentials: it returns before a handshake.
+fn _sv_stopped_opts(kind, flag): i64 {
+    var o = sandhi_server_options_new();
+    store64(flag, 1);
+    sandhi_server_options_stop_flag(o, flag);
+    if (kind == 3) { sandhi_server_options_tls(o, "c", 1, "k", 1); }
+    return o;
+}
+
+# SERVER-1: run_opts, run_tls and run_async took their request buffer and
+# arenas from the global heap before binding, so a start that failed to bind
+# kept them: 100 failed binds grew it by 6.9 MB, 6.5 MB and 422 KB. What is
+# left is lib/net.cyr's 16-byte sockaddr per bind. Mutation: taking them
+# before the bind again grows it by 4 KiB or more a start.
+fn test_r2s1_failed_bind_keeps_nothing() {
+    var lt, lfd = tcp_socket();
+    if (is_err_result(lt) == 1) { assert_eq(1, 1, "SERVER-1: no socket — skipped"); return 0; }
+    sock_reuse(lfd);
+    if (is_err_result(sock_bind(lfd, INADDR_LOOPBACK(), 20241)) == 1
+      || is_err_result(sock_listen(lfd, 4)) == 1) {
+        sock_close(lfd);
+        assert_eq(1, 1, "SERVER-1: port 20241 unavailable — skipped");
+        return 0;
+    }
+    var flag = alloc(8);
+    var k = 0;
+    while (k < 3) {
+        var kind = k;
+        if (k == 2) { kind = 3; }
+        var o = _sv_stopped_opts(kind, flag);
+        var before = alloc_used();
+        var steps = 1;
+        var i = 0;
+        while (i < 100) {
+            _sv_run_here(kind, 20241, o);
+            if (sandhi_server_last_failure(o, 0, 0) != SANDHI_SERVER_FAIL_BIND) { steps = 0; }
+            i = i + 1;
+        }
+        var grew = alloc_used() - before;
+        assert_eq(steps, 1, "SERVER-1: each start fails at the bind");
+        assert_lte(grew, 3200, "SERVER-1: 100 failed binds (run_opts, run_async, run_tls) keep no buffer");
+        k = k + 1;
+    }
+    sock_close(lfd);
+    return 0;
+}
+
+# Pages of address space this process maps (/proc/self/statm), or -1.
+fn _sv_vm_pages(): i64 {
+    var b[64];
+    var n = file_read_all("/proc/self/statm", &b, 63);
+    if (n <= 0) { return 0 - 1; }
+    var v = 0;
+    var i = 0;
+    while (i < n && load8(&b + i) >= 48 && load8(&b + i) <= 57) {
+        v = v * 10 + load8(&b + i) - 48;
+        i = i + 1;
+    }
+    if (i == 0) { return 0 - 1; }
+    return v;
+}
+
+# SERVER-1: each start of run_opts, run_async and run_tls kept its request
+# buffer and arenas when it stopped (run_opts: about 70 KB a cycle, run_async
+# about 8.4 MB). They are given back now and the next start takes them again;
+# the request buffer is unmapped. Mutation: not giving the arenas back grows
+# the heap by an arena or more a cycle, and not freeing the request buffer
+# maps 17 more pages a cycle (Linux).
+fn test_r2s1_restart_keeps_nothing() {
+    var flag = alloc(8);
+    var k = 0;
+    while (k < 3) {
+        var kind = k;
+        if (k == 2) { kind = 3; }
+        var o = _sv_stopped_opts(kind, flag);
+        var ok = 1;
+        if (_sv_run_here(kind, 0, o) != 0) { ok = 0; }   # the first start makes the arenas
+        var before = alloc_used();
+        var vm0 = _sv_vm_pages();
+        var i = 0;
+        while (i < 20) {
+            if (_sv_run_here(kind, 0, o) != 0) { ok = 0; }
+            i = i + 1;
+        }
+        var grew = alloc_used() - before;
+        var vm1 = _sv_vm_pages();
+        assert_eq(ok, 1, "SERVER-1: each start listens, sees the stop flag and returns 0");
+        assert_lte(grew, 640, "SERVER-1: 20 start/stop cycles (run_opts, run_async, run_tls) keep no buffer");
+        if (vm0 >= 0 && vm1 >= 0) {
+            assert_lt(vm1 - vm0, 64, "SERVER-1: and leave no request buffer mapped");
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
+# SERVER-1: a pooled worker kept its request buffer and arenas when its pool
+# stopped. It gives them back as it exits now; what is left a cycle is the
+# pool's threads, start-up records and channel (about 4.6 KB here). Mutation:
+# a worker that exits without giving them back keeps its reject arena (4 KiB;
+# a TLS worker's arena, 128 KiB) on the heap and its 1 MiB request buffer
+# mapped (Linux), each cycle.
+fn test_r2s1_pool_restart_gives_back() {
+    if (_sv_threads() == 0) { assert_eq(1, 1, "SERVER-1: no concurrent threads — skipped"); return 0; }
+    var kind = 2;
+    while (kind <= 4) {
+        var o = sandhi_server_options_new();
+        var fp = &_sv_ok_handler;
+        if (kind == 4) {
+            o = _sv_tls_opts();
+            fp = &_sv_ok_handler_c;
+        }
+        if (o != 0) {
+            sandhi_server_options_max_conns(o, 4);
+            sandhi_server_options_backlog(o, 4);
+            sandhi_server_options_max_request(o, 1048576);
+            var s0 = _sv_start(kind, 20243, fp, 0, o);
+            _sv_stop(s0);
+            sleep_ms(200);
+            var before = alloc_used();
+            var vm0 = _sv_vm_pages();
+            var i = 0;
+            while (i < 8) {
+                var s = _sv_start(kind, 20243, fp, 0, o);
+                _sv_stop(s);
+                sleep_ms(200);
+                i = i + 1;
+            }
+            var per = (alloc_used() - before) / 8;
+            var vm1 = _sv_vm_pages();
+            assert_lt(per, 16384, "SERVER-1: a 4-worker pool cycle (run_pooled, run_pooled_tls) keeps no worker arena");
+            if (vm0 >= 0 && vm1 >= 0) {
+                assert_lt(vm1 - vm0, 1024, "SERVER-1: nor a worker's request buffer mapped (was 8 x 4 x 257 pages)");
+            }
+        }
+        kind = kind + 2;
+    }
+    return 0;
+}
+
+# The reject-arena list: an arena given back is taken again by the next start
+# that wants its size, and by nothing else. Mutation: a take that does not
+# unlink hands one arena to two loops.
+fn test_r2s1_arena_list() {
+    var a = _sandhi_server_arena_take(12288);
+    var b = _sandhi_server_arena_take(12288);
+    assert_eq(a != 0 && b != 0 && a != b, 1, "SERVER-1: two takes are two arenas");
+    alloc_via(a, 100);
+    _sandhi_server_arena_give(a);
+    var c = _sandhi_server_arena_take(12296);
+    assert_eq(c != a, 1, "SERVER-1: a take of another size does not get it");
+    var d = _sandhi_server_arena_take(12288);
+    assert_eq(d, a, "SERVER-1: the next take of its size does");
+    var e = _sandhi_server_arena_take(12288);
+    assert_eq(e != a && e != b, 1, "SERVER-1: once");
+    var p = alloc_via(d, 12288);
+    assert_eq(p != 0, 1, "SERVER-1: and gets it rewound, whole");
+    _sandhi_server_give_back(0, b, c);
+    _sandhi_server_give_back(0, d, e);
+    return 0;
+}
+
+# SERVER-2: send_response and its conn form sent Content-Length (and the body)
+# on a 204 and a 304, which RFC 9110 §8.6 forbids; send_chunked_start sent
+# Transfer-Encoding on a 204 (RFC 9112 §6.1) and labelled every status "OK".
+# Mutation: adding Content-Length back on those codes, or " OK" for every
+# status, fails each.
+fn test_r2s2_no_content_responses() {
+    var sp[16];
+    if (_sv_pair(&sp) == 0) { assert_eq(1, 1, "SERVER-2: no loopback — skipped"); return 0; }
+    var srv = load64(&sp);
+    var cli = load64(&sp + 8);
+    sandhi_server_send_response(srv, 304, "Not Modified", "text/html", "abc", 3, "ETag: \"x\"\r\n");
+    sandhi_server_send_response(srv, 204, "No Content", "text/plain", "", 0, 0);
+    sandhi_server_send_response_c(sandhi_server_conn_plain(srv), 304, "Not Modified", "text/html", "abc", 3, 0);
+    sandhi_server_send_chunked_start(srv, 204, "text/plain", 0);
+    sandhi_server_send_chunked_start(srv, 404, "text/plain", 0);
+    sandhi_server_send_chunked_start(srv, 200, "text/plain", 0);
+    sandhi_server_send_chunked_start(srv, 299, "text/plain", 0);
+    sandhi_server_send_response(srv, 200, "OK", "text/plain", "ok", 2, 0);
+    sock_close(srv);
+    var buf = alloc(4096);
+    _sandhi_conn_set_timeout_ms(cli, 2000, _SANDHI_SO_RCVTIMEO);
+    _sv_read_all(cli, buf, 4096);
+    sock_close(cli);
+    assert_eq(_sv_has(buf, "HTTP/1.1 304 Not Modified\r\nContent-Type: text/html\r\nETag: \"x\"\r\nConnection: close\r\n\r\nHTTP/1.1 204"), 1,
+      "SERVER-2: a 304 from send_response carries no Content-Length and no body");
+    assert_eq(_sv_count(buf, "HTTP/1.1 204 No Content\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nHTTP/1.1 "), 2,
+      "SERVER-2: nor a 204, from send_response or send_chunked_start (no Transfer-Encoding)");
+    assert_eq(_sv_has(buf, "HTTP/1.1 304 Not Modified\r\nContent-Type: text/html\r\nConnection: close\r\n\r\nHTTP/1.1 204"), 1,
+      "SERVER-2: nor a 304 from the conn sender");
+    assert_eq(_sv_has(buf, "abc"), 0, "SERVER-2: the body given with a 304 is not sent");
+    assert_eq(_sv_count(buf, "Content-Length"), 1, "SERVER-2: the closing 200 alone carries Content-Length");
+    assert_eq(_sv_has(buf, "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n"), 1,
+      "SERVER-2: a chunked 404 is labelled Not Found, not OK");
+    assert_eq(_sv_has(buf, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n"), 1,
+      "SERVER-2: a chunked 200 is still OK");
+    assert_eq(_sv_has(buf, "HTTP/1.1 299 \r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n"), 1,
+      "SERVER-2: a status with no registered phrase gets an empty one");
+    assert_eq(_sv_count(buf, "Transfer-Encoding"), 3, "SERVER-2: the three content statuses alone are chunked");
+    assert_eq(_sv_has(buf, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"), 1,
+      "SERVER-2: a 200 keeps Content-Length and its body");
+    return 0;
+}
+
+# One framing step over `req` (copied), then what its Expect field asks of the
+# read under the cap `max` (see `_hsv_expect_continue`), or -9 when the step
+# did not leave the body to read.
+fn _sv_expect_of(req, max): i64 {
+    var n = strlen(req);
+    var b = alloc(n + 8);
+    memcpy(b, req, n);
+    var fr[32];
+    store64(&fr, 0 - 1);
+    if (_hsv_request_step(b, n, &fr) != 0) { return 0 - 9; }
+    return _hsv_expect_continue(b, n, &fr, max);
+}
+
+# SERVER-3: the request reads skipped only SP before a field value, where the
+# head validator accepts SP and HTAB (RFC 9110 §5.6.3 OWS): `Expect:\t100-continue`
+# got no 100 Continue, and a request framed by `Transfer-Encoding:\tchunked` was
+# read as head-only and answered 501. Mutation: skipping SP alone again fails
+# each HTAB case.
+fn test_r2s3_htab_before_value() {
+    var pre = "POST / HTTP/1.1\r\nHost: a\r\n";
+    assert_eq(_sv_expect_of("POST / HTTP/1.1\r\nHost: a\r\nExpect:\t100-continue\r\nContent-Length: 5\r\n\r\n", 8192), 1,
+      "SERVER-3: Expect:<HTAB>100-continue is answered 100 Continue");
+    assert_eq(_sv_expect_of("POST / HTTP/1.1\r\nHost: a\r\nExpect: \t100-continue \t\r\nContent-Length: 5\r\n\r\n", 8192), 1,
+      "SERVER-3: and with SP / HTAB on both sides");
+    assert_eq(_sv_expect_of("POST / HTTP/1.1\r\nHost: a\r\nExpect:\t100-continue\r\nContent-Length: 99999\r\n\r\n", 8192), 2,
+      "SERVER-3: or refused at once when the body is past the cap");
+    assert_eq(_sv_expect_of("POST / HTTP/1.1\r\nHost: a\r\nExpect:\t100-continuex\r\nContent-Length: 5\r\n\r\n", 8192), 0,
+      "SERVER-3: another expectation is still not one");
+    var shapes = alloc(32);
+    store64(shapes, "\tchunked");
+    store64(shapes + 8, " \tchunked\t ");
+    store64(shapes + 16, "\tCHUNKED");
+    var all = 1;
+    var i = 0;
+    while (i < 3) {
+        var v = load64(shapes + i * 8);
+        var req = alloc(256);
+        var w = 0;
+        memcpy(req, pre, strlen(pre)); w = strlen(pre);
+        memcpy(req + w, "Transfer-Encoding:", 18); w = w + 18;
+        memcpy(req + w, v, strlen(v)); w = w + strlen(v);
+        memcpy(req + w, "\r\n\r\n5\r\nhello\r\n0\r\n\r\n", 20); w = w + 20;
+        store8(req + w, 0);
+        var b = alloc(w + 8);
+        memcpy(b, req, w + 1);
+        var fr[32];
+        store64(&fr, 0 - 1);
+        var n = _hsv_request_step(b, w, &fr);
+        if (n <= 0) { all = 0; }
+        elif (sandhi_server_request_has_unsupported_te(b, n) != 0) { all = 0; }
+        elif (sandhi_server_content_length(b, n) != 5) { all = 0; }
+        elif (streq(_sv_body(b), "hello") == 0) { all = 0; }
+        i = i + 1;
+    }
+    assert_eq(all, 1, "SERVER-3: Transfer-Encoding:<HTAB>chunked (and OWS around it) is decoded, not refused 501");
+    return 0;
+}
+
+# ================================================================
+# Review round (R3): server-1, and the exact cap and chunked-not-last
+# ================================================================
+
+# 1 when a loopback TCP connection can be made here (see `_sv_pair`).
+fn _sv_loopback(): i64 {
+    var sp[16];
+    if (_sv_pair(&sp) == 0) { return 0; }
+    sock_close(load64(&sp));
+    sock_close(load64(&sp + 8));
+    return 1;
+}
+
+# A listening socket on 127.0.0.1:`port`, or -1.
+fn _sv_listen(port): i64 {
+    var lt, lfd = tcp_socket();
+    if (is_err_result(lt) == 1) { return 0 - 1; }
+    sock_reuse(lfd);
+    if (is_err_result(sock_bind(lfd, INADDR_LOOPBACK(), port)) == 1
+      || is_err_result(sock_listen(lfd, 4)) == 1) {
+        sock_close(lfd);
+        return 0 - 1;
+    }
+    return lfd;
+}
+
+# A relay for one client: { listen fd @0, upstream port @8, chunk @16,
+# period ms @24, bound ms @32, client bytes forwarded @40, thread @48, slow
+# bytes @56 }. It accepts on the listen fd (within 5 s), connects to the
+# upstream port, and forwards the client's first `slow` bytes (0 = all of
+# them) `chunk` at a time every `period` ms, the rest and the server's at once,
+# until the server closes or `bound` ms have passed.
+fn _sv_relay(r) {
+    var lfd = load64(r);
+    var t_end = clock_now_ms() + load64(r + 32);
+    var cfd = 0 - 1;
+    if (fd_wait_ready(lfd, 0, 5000) == 1) {
+        var at, c = sock_accept(lfd);
+        if (is_err_result(at) == 0) { cfd = c; }
+    }
+    sock_close(lfd);
+    if (cfd < 0) { return 0; }
+    var sfd = _sv_connect(load64(r + 8));
+    if (sfd < 0) { sock_close(cfd); return 0; }
+    var chunk = load64(r + 16);
+    var period = load64(r + 24);
+    var slow = load64(r + 56);
+    var buf = alloc(65536);
+    var fwd = 0;
+    var next_at = 0;
+    var c_open = 1;
+    var s_open = 1;
+    while (s_open == 1 && clock_now_ms() < t_end) {
+        var want = 65536;
+        if (slow == 0 || fwd < slow) {
+            want = chunk;
+            if (slow > 0 && slow - fwd < want) { want = slow - fwd; }
+        }
+        var due = 1;
+        if (want < 65536 && clock_now_ms() < next_at) { due = 0; }
+        if (c_open == 1 && due == 1 && fd_wait_ready(cfd, 0, 0) == 1) {
+            var ct, n = sock_recv(cfd, buf, want);
+            if (is_err_result(ct) == 1 || n <= 0) {
+                c_open = 0;
+                sock_shutdown(sfd, 1);
+            } elif (sock_send_all(sfd, buf, n) < 0) {
+                s_open = 0;
+            } else {
+                fwd = fwd + n;
+                next_at = clock_now_ms() + period;
+            }
+        }
+        if (s_open == 1 && fd_wait_ready(sfd, 0, 0) == 1) {
+            var st, m = sock_recv(sfd, buf, 65536);
+            if (is_err_result(st) == 1 || m <= 0) { s_open = 0; }
+            else { sock_send_all(cfd, buf, m); }
+        }
+        sleep_ms(2);
+    }
+    store64(r + 40, fwd);
+    sock_close(sfd);
+    sock_close(cfd);
+    return 0;
+}
+
+# Start a relay from `port` to `up` (see `_sv_relay`): the record, or 0.
+fn _sv_relay_start(port, up, chunk, period, bound_ms, slow): i64 {
+    var lfd = _sv_listen(port);
+    if (lfd < 0) { return 0; }
+    var r = alloc(64);
+    memset(r, 0, 64);
+    store64(r, lfd);
+    store64(r + 8, up);
+    store64(r + 16, chunk);
+    store64(r + 24, period);
+    store64(r + 32, bound_ms);
+    store64(r + 56, slow);
+    var t = thread_create(&_sv_relay, r);
+    if (t == 0) { sock_close(lfd); return 0; }
+    store64(r + 48, t);
+    return r;
+}
+
+fn _sv_relay_join(r): i64 {
+    if (r != 0) { thread_join(load64(r + 48)); }
+    return 0;
+}
+
+# Send `n` bytes (0 = a GET) to https://127.0.0.1:`port`/up (12 s at most):
+# the status, or 0; the error kind at `out @0`, the ms it took at `out @8`.
+fn _sv_https_req(port, n, out): i64 {
+    var url = alloc(48);
+    memcpy(url, "https://127.0.0.1:", 18);
+    var w = 18 + fmt_int_buf(port, url + 18);
+    memcpy(url + w, "/up", 3);
+    store8(url + w + 3, 0);
+    var ho = sandhi_http_options_new();
+    sandhi_http_options_tls_policy(ho, _sv_trust);
+    sandhi_http_options_total_ms(ho, 12000);
+    var t0 = clock_now_ms();
+    var r = 0;
+    if (n > 0) {
+        var body = alloc(n);
+        memset(body, 65, n);
+        r = sandhi_http_post_opts(url, 0, body, n, ho);
+    } else {
+        r = sandhi_http_get_opts(url, 0, ho);
+    }
+    store64(out + 8, clock_now_ms() - t0);
+    store64(out, sandhi_http_err_kind(r));
+    return sandhi_http_status(r);
+}
+
+# A TLS server of `kind` (3 run_tls, 4 run_pooled_tls) on `sport`, with
+# idle_ms `idle` and request_ms 15000, behind a relay on `rport` that forwards
+# the client's first `slow` bytes (0 = all) `chunk` at a time every `period`
+# ms: the status of a request of `n` bytes (0 = a GET) through it, its error
+# kind and ms at `out` (see `_sv_https_req`), or -2 when the relay could not
+# listen.
+fn _sv_relayed(kind, sport, rport, idle, chunk, period, slow, n, out): i64 {
+    var o = _sv_tls_opts();
+    sandhi_server_options_max_conns(o, 2);
+    sandhi_server_options_idle_ms(o, idle);
+    sandhi_server_options_request_ms(o, 15000);
+    var s = _sv_start(kind, sport, &_sv_ok_handler_c, 0, o);
+    var rl = _sv_relay_start(rport, sport, chunk, period, 15000, slow);
+    var st = 0 - 2;
+    if (s != 0 && rl != 0) { st = _sv_https_req(rport, n, out); }
+    _sv_relay_join(rl);
+    _sv_stop(s);
+    return st;
+}
+
+# R3-SERVER-1: over HTTPS with a request budget, idle_ms was armed as the
+# session's deadline before every read, and a native read takes a whole record
+# against it, so each record (up to 16 KiB) had to arrive within idle_ms: an
+# upload that never paused but took longer than that per record was closed
+# unanswered (CONNECT), where plaintext and 1.14.0 answered it. The server
+# waits for the socket with idle_ms now and arms only the budget for the read.
+# An 8000-byte POST, one record, through a relay at 200 bytes every 50 ms
+# (4 KB/s, about 2 s), idle_ms 1000. Mutation: arming now + idle_ms for the
+# read again fails both (status 0, CONNECT).
+fn test_r3s1_tls_slow_upload() {
+    if (_sv_threads() == 0) { assert_eq(1, 1, "R3-SERVER-1: no concurrent threads — skipped"); return 0; }
+    if (_sv_loopback() == 0) { assert_eq(1, 1, "R3-SERVER-1: no loopback — skipped"); return 0; }
+    if (_sv_tls_ready() == 0) { assert_eq(1, 1, "R3-SERVER-1: TLS fixtures unavailable — skipped"); return 0; }
+    var out[16];
+    store64(&out, 0 - 1);
+    store64(&out + 8, 0);
+    var st = _sv_relayed(4, 26201, 26211, 1000, 200, 50, 0, 8000, &out);
+    if (st == 0 - 2) { assert_eq(1, 1, "R3-SERVER-1: relay port 26211 unavailable — skipped"); return 0; }
+    assert_eq(st, 200,
+      "R3-SERVER-1: run_pooled_tls answers an upload whose 8 KB record takes 2 s, never 1 s silent, 200");
+    assert_eq(load64(&out), SANDHI_OK, "R3-SERVER-1: with no error");
+    assert_gte(load64(&out + 8), 1500, "R3-SERVER-1: the relay held it past idle_ms");
+    st = _sv_relayed(3, 26202, 26212, 1000, 200, 50, 0, 8000, &out);
+    if (st == 0 - 2) { assert_eq(1, 1, "R3-SERVER-1: relay port 26212 unavailable — skipped"); return 0; }
+    assert_eq(st, 200, "R3-SERVER-1: and run_tls");
+    return 0;
+}
+
+# R3-SERVER-1, the handshake: with a request budget idle_ms was armed as the
+# session's deadline for the whole handshake, so one whose ClientHello took
+# longer than idle_ms to arrive failed however steadily its bytes came. Now
+# idle_ms bounds only the wait for its first byte. The ClientHello trickles in
+# 10 bytes every 50 ms (~0.75 s), idle_ms 400. Mutation: arming now + idle_ms
+# for the handshake again fails it (status 0).
+fn test_r3s1_tls_slow_handshake() {
+    if (_sv_threads() == 0) { assert_eq(1, 1, "R3-SERVER-1 handshake: no concurrent threads — skipped"); return 0; }
+    if (_sv_loopback() == 0) { assert_eq(1, 1, "R3-SERVER-1 handshake: no loopback — skipped"); return 0; }
+    if (_sv_tls_ready() == 0) { assert_eq(1, 1, "R3-SERVER-1 handshake: TLS fixtures unavailable — skipped"); return 0; }
+    var out[16];
+    store64(&out, 0 - 1);
+    store64(&out + 8, 0);
+    var st = _sv_relayed(4, 26217, 26218, 400, 10, 50, 150, 0, &out);
+    if (st == 0 - 2) { assert_eq(1, 1, "R3-SERVER-1 handshake: relay port 26218 unavailable — skipped"); return 0; }
+    assert_eq(st, 200,
+      "R3-SERVER-1 handshake: run_pooled_tls completes a handshake whose ClientHello takes ~0.75 s, never 400 ms silent");
+    assert_gte(load64(&out + 8), 600, "R3-SERVER-1 handshake: the relay held it past idle_ms");
+    return 0;
+}
+
+# R3-SERVER-1: a peer that stops inside a TLS record is bounded by request_ms
+# (2 s here), as a plaintext peer dribbling a request is, not by idle_ms
+# (500 ms) and not left to hang. Mutation: arming now + idle_ms for the read
+# again drops it at ~0.5 s.
+fn test_r3s1_tls_mid_record_stall() {
+    if (_sv_loopback() == 0) { assert_eq(1, 1, "R3-SERVER-1 stall: no loopback — skipped"); return 0; }
+    var o = _sv_tls_opts();
+    if (o == 0) { assert_eq(1, 1, "R3-SERVER-1 stall: TLS fixtures unavailable — skipped"); return 0; }
+    sandhi_server_options_max_conns(o, 2);
+    sandhi_server_options_idle_ms(o, 500);
+    sandhi_server_options_request_ms(o, 2000);
+    var s = _sv_start(4, 26203, &_sv_ok_handler_c, 0, o);
+    if (s == 0) { assert_eq(1, 1, "R3-SERVER-1 stall: no concurrent threads — skipped"); return 0; }
+    var ms = 0 - 1;
+    var rb = 0 - 99;
+    var t0 = clock_now_ms();
+    var conn = sandhi_conn_open_with_policy(INADDR_LOOPBACK(), 26203, 1, "127.0.0.1", _sv_trust);
+    if (conn != 0) {
+        var fd = sandhi_conn_fd(conn);
+        # An application_data record header declaring 64 bytes, then 10 of them.
+        var rec[16];
+        memset(&rec, 120, 16);
+        store8(&rec, 23);
+        store8(&rec + 1, 3);
+        store8(&rec + 2, 3);
+        store8(&rec + 3, 0);
+        store8(&rec + 4, 64);
+        sock_send_all(fd, &rec, 15);
+        var buf = alloc(256);
+        var ctx = sandhi_conn_tls_ctx(conn);
+        tls_set_deadline(ctx, (clock_now_ms() + 6000) * 1000000);
+        rb = tls_read(ctx, buf, 256);
+        ms = clock_now_ms() - t0;
+        sandhi_conn_close(conn);
+    }
+    _sv_stop(s);
+    assert_neq(conn, 0, "R3-SERVER-1 stall: a TLS client completes its handshake");
+    assert_gte(ms, 1500, "R3-SERVER-1 stall: a peer stopped inside a record is not dropped at idle_ms (500 ms)");
+    assert_lt(ms, 4000, "R3-SERVER-1 stall: it is dropped at request_ms (2 s)");
+    # R5 side note (the guide's wording): the budget ran out inside a TLS read,
+    # which failed the session, so the close sends no close_notify: the client
+    # reads the end of the stream as truncation.
+    assert_eq(rb, TLS_ERR_IO, "R3-SERVER-1 stall: and closed with no close_notify (the read failed the session)");
+    return 0;
+}
+
+# The TLS drain rows' server: { bytes drained @0, ms it took @8, listen fd @16,
+# 1 to have the drain's readiness waits fail @24 }. It accepts one connection
+# (within 5 s), handshakes under a 5 s budget, waits (3 s at most) for the
+# client's first application bytes, then drains. A failing wait is had by
+# handing the drain fd -1 (the session reads its own socket): Linux, macOS and
+# Windows answer it an error, as agnos answers every wait (-38).
+fn _sv_drain_srv(r) {
+    var lfd = load64(r + 16);
+    var fd = 0 - 1;
+    if (fd_wait_ready(lfd, 0, 5000) == 1) {
+        var at, c = sock_accept(lfd);
+        if (is_err_result(at) == 0) { fd = c; }
+    }
+    sock_close(lfd);
+    if (fd < 0) { return 0; }
+    _sandhi_conn_set_timeout_ms(fd, 5000, _SANDHI_SO_RCVTIMEO);
+    var creds[32];
+    store64(&creds, _sv_cert);
+    store64(&creds + 8, _sv_cert_len);
+    store64(&creds + 16, _sv_key);
+    store64(&creds + 24, _sv_key_len);
+    var ar = arena_allocator(SANDHI_SERVER_TLS_ARENA_CAP);
+    var shim = _sandhi_server_tls_handshake_ci(ar, fd, &creds, clock_now_ms() + 5000, 0);
+    if (shim != 0) {
+        if (fd_wait_ready(fd, 0, 3000) == 1) {
+            var buf = alloc(65536);
+            var wfd = fd;
+            if (load64(r + 24) == 1) { wfd = 0 - 1; }
+            var t0 = clock_now_ms();
+            store64(r, _sandhi_server_tls_drain(shim, wfd, buf, 65536));
+            store64(r + 8, clock_now_ms() - t0);
+        }
+        tls_close(shim);
+    }
+    sock_close(fd);
+    return 0;
+}
+
+# R3-SERVER-1, the refusal drain: each record had to arrive within the drain's
+# 100 ms quiet bound, armed as the session's deadline, so a refused HTTPS peer
+# whose next record took longer had its drain end at once and was reset over
+# the unread bytes. Quiet is now 100 ms with nothing to read, and a record is
+# read under the drain's 1 s. One 6000-byte record through a relay at 400
+# bytes every 20 ms (~0.3 s). Mutation: arming now + 100 ms for each read again
+# drains 0.
+fn test_r3s1_tls_drain_slow_record() {
+    if (_sv_threads() == 0) { assert_eq(1, 1, "R3-SERVER-1 drain: no concurrent threads — skipped"); return 0; }
+    if (_sv_loopback() == 0) { assert_eq(1, 1, "R3-SERVER-1 drain: no loopback — skipped"); return 0; }
+    if (_sv_tls_ready() == 0) { assert_eq(1, 1, "R3-SERVER-1 drain: TLS fixtures unavailable — skipped"); return 0; }
+    var lfd = _sv_listen(26204);
+    if (lfd < 0) { assert_eq(1, 1, "R3-SERVER-1 drain: port 26204 unavailable — skipped"); return 0; }
+    var r = alloc(32);
+    store64(r, 0 - 1);
+    store64(r + 8, 0 - 1);
+    store64(r + 16, lfd);
+    store64(r + 24, 0);
+    var t = thread_create(&_sv_drain_srv, r);
+    if (t == 0) { sock_close(lfd); assert_eq(1, 1, "R3-SERVER-1 drain: no thread — skipped"); return 0; }
+    var rl = _sv_relay_start(26214, 26204, 400, 20, 8000, 0);
+    var conn = 0;
+    if (rl != 0) { conn = sandhi_conn_open_with_policy(INADDR_LOOPBACK(), 26214, 1, "127.0.0.1", _sv_trust); }
+    if (conn != 0) {
+        var data = alloc(6000);
+        memset(data, 66, 6000);
+        tls_write(sandhi_conn_tls_ctx(conn), data, 6000);
+    }
+    thread_join(t);
+    if (conn != 0) { sandhi_conn_close(conn); }
+    _sv_relay_join(rl);
+    if (rl == 0) { assert_eq(1, 1, "R3-SERVER-1 drain: relay port 26214 unavailable — skipped"); return 0; }
+    assert_neq(conn, 0, "R3-SERVER-1 drain: the client completes its handshake through the relay");
+    assert_eq(load64(r), 6000, "R3-SERVER-1 drain: a record taking ~0.3 s to arrive is drained whole");
+    assert_gte(load64(r + 8), 150, "R3-SERVER-1 drain: the relay held it past the 100 ms quiet bound");
+    assert_lt(load64(r + 8), 1500, "R3-SERVER-1 drain: within the drain's 1 s");
+    return 0;
+}
+
+# A POST of exactly `total` bytes (1050 to 10049): a 50-byte head, then 'A's.
+fn _sv_post_of(total): i64 {
+    var b = total - 50;
+    var r = alloc(total + 1);
+    memcpy(r, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: ", 42);
+    var w = 42 + fmt_int_buf(b, r + 42);
+    memcpy(r + w, "\r\n\r\n", 4);
+    w = w + 4;
+    memset(r + w, 65, b);
+    store8(r + w + b, 0);
+    return r;
+}
+
+# Send `req` (`rlen` bytes) over a new TLS connection to `port` and read the
+# answer (3 s at most) into `buf` (`cap` bytes, NUL-terminated): the bytes
+# read, or -1 when it could not connect.
+fn _sv_tls_ask(port, req, rlen, buf, cap): i64 {
+    store8(buf, 0);
+    var conn = sandhi_conn_open_with_policy(INADDR_LOOPBACK(), port, 1, "127.0.0.1", _sv_trust);
+    if (conn == 0) { return 0 - 1; }
+    var ctx = sandhi_conn_tls_ctx(conn);
+    tls_set_deadline(ctx, (clock_now_ms() + 3000) * 1000000);
+    tls_write(ctx, req, rlen);
+    var have = 0;
+    while (have < cap - 1) {
+        var n = tls_read(ctx, buf + have, cap - 1 - have);
+        if (n <= 0) { break; }
+        have = have + n;
+    }
+    store8(buf + have, 0);
+    sandhi_conn_close(conn);
+    return have;
+}
+
+# Ask server `kind` (0-2 plaintext, 3-4 TLS) on `port` with `req` into `buf`.
+fn _sv_ask_kind(kind, port, req, rlen, buf): i64 {
+    if (kind >= 3) { return _sv_tls_ask(port, req, rlen, buf, 512); }
+    return _sv_ask(port, req, rlen, buf, 512, 3000);
+}
+
+# The cstr `a` then `b`, on the global heap.
+fn _sv_cat(a, b): i64 {
+    var al = strlen(a);
+    var bl = strlen(b);
+    var s = alloc(al + bl + 1);
+    memcpy(s, a, al);
+    memcpy(s + al, b, bl);
+    store8(s + al + bl, 0);
+    return s;
+}
+
+# The serve loop `_sv_start` runs as `kind`.
+fn _sv_kind_name(kind): i64 {
+    if (kind == 1) { return "run_async"; }
+    if (kind == 2) { return "run_pooled"; }
+    if (kind == 3) { return "run_tls"; }
+    if (kind == 4) { return "run_pooled_tls"; }
+    return "run_opts";
+}
+
+# R3 side note: with `max_request` 4096 a request of exactly 4096 bytes was
+# answered 413, as every loop read at most 4095 and kept a byte for the NUL,
+# while the option says a request that exceeds the cap is refused. Each loop's
+# buffer is one byte longer and its read takes the whole cap. Mutation:
+# reading one byte short of the cap again answers the exact request 413 on
+# the plaintext loops (`_sandhi_server_serve_plain`) or the TLS ones
+# (`_sandhi_server_tls_serve_one_m`).
+fn test_r3s2_exact_max_request() {
+    if (_sv_threads() == 0) { assert_eq(1, 1, "R3 exact cap: no concurrent threads — skipped"); return 0; }
+    if (_sv_loopback() == 0) { assert_eq(1, 1, "R3 exact cap: no loopback — skipped"); return 0; }
+    var exact = _sv_post_of(4096);
+    var over = _sv_post_of(4097);
+    var buf = alloc(512);
+    var kind = 0;
+    while (kind <= 4) {
+        var o = sandhi_server_options_new();
+        var fp = &_sv_ok_handler;
+        if (kind >= 3) {
+            o = _sv_tls_opts();
+            fp = &_sv_ok_handler_c;
+        }
+        if (o != 0) {
+            sandhi_server_options_max_request(o, 4096);
+            sandhi_server_options_max_conns(o, 2);
+            var port = 26205 + kind;
+            var s = _sv_start(kind, port, fp, 0, o);
+            _sv_ask_kind(kind, port, exact, 4096, buf);
+            var ok = _sv_starts(buf, "HTTP/1.1 200");
+            _sv_ask_kind(kind, port, over, 4097, buf);
+            var refused = _sv_starts(buf, "HTTP/1.1 413");
+            _sv_stop(s);
+            var pre = _sv_cat("R3 exact cap: ", _sv_kind_name(kind));
+            assert_eq(ok, 1, _sv_cat(pre, " serves a request of exactly max_request (4096) bytes"));
+            assert_eq(refused, 1, _sv_cat(pre, " answers one byte more 413"));
+        }
+        kind = kind + 1;
+    }
+    return 0;
+}
+
+# R3 side note, the buffer: a serve loop's request buffer for a cap of 4096
+# holds the NUL after a request of exactly 4096 bytes. Checked in the
+# freelist's poison mode, whose trailing redzone starts at the end of the size
+# asked for. Mutation: allocating `max_req` bytes again reports a violation.
+fn test_r3s2_reqbuf_holds_the_nul() {
+    fl_poison_reset();
+    fl_poison_enable();
+    var b = _sandhi_server_reqbuf_new(4096);
+    if (b != 0) {
+        memset(b, 65, 4096);
+        store8(b + 4096, 0);
+        fl_free(b);
+    }
+    var viol = fl_poison_violations();
+    fl_poison_disable();
+    fl_poison_reset();
+    assert_neq(b, 0, "R3 exact cap: the request buffer for a 4096-byte cap is allocated");
+    assert_eq(viol, 0, "R3 exact cap: and the NUL after 4096 bytes lands inside it");
+    return 0;
+}
+
+# The Transfer-Encoding framing refusal for the field value `te`: 1 when the
+# request lists chunked before another coding.
+fn _sv_te_not_last(te): i64 {
+    var req = alloc(256);
+    var w = 0;
+    memcpy(req, "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: ", 45);
+    w = 45;
+    memcpy(req + w, te, strlen(te));
+    w = w + strlen(te);
+    memcpy(req + w, "\r\n\r\n", 4);
+    w = w + 4;
+    store8(req + w, 0);
+    if (_hsv_te_chunked_not_last(req, w) == 1) { return 1; }
+    return 0;
+}
+
+# A chunked-looking POST whose Transfer-Encoding is the cstr `te`.
+fn _sv_te_req(te): i64 {
+    var req = alloc(256);
+    var w = 0;
+    memcpy(req, "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: ", 45);
+    w = 45;
+    memcpy(req + w, te, strlen(te));
+    w = w + strlen(te);
+    memcpy(req + w, "\r\n\r\n5\r\nhello\r\n0\r\n\r\n", 19);
+    w = w + 19;
+    store8(req + w, 0);
+    return req;
+}
+
+# R3 side note: a request whose Transfer-Encoding lists chunked but not last
+# (`chunked, gzip`) was answered 501, where RFC 9112 §6.3 has the server answer
+# 400 and close: its body length cannot be determined. A coding sandhi cannot
+# decode with chunked last or absent stays 501. Mutation: dropping the check
+# from `_sandhi_server_serve_plain` or `_sandhi_server_tls_serve_one_m`
+# answers that loop's `chunked, gzip` 501.
+fn test_r3s3_te_chunked_not_last() {
+    assert_eq(_sv_te_not_last("chunked, gzip"), 1, "R3 TE: `chunked, gzip` has chunked before another coding");
+    assert_eq(_sv_te_not_last("Chunked;x=1 ,\tgzip"), 1, "R3 TE: in any case, with parameters and OWS");
+    assert_eq(_sv_te_not_last("chunked, chunked"), 1, "R3 TE: and `chunked, chunked` (chunked applied twice)");
+    assert_eq(_sv_te_not_last("gzip, chunked"), 0, "R3 TE: `gzip, chunked` ends with chunked");
+    assert_eq(_sv_te_not_last("gzip"), 1, "R3 TE: `gzip` lists no chunked, so chunked is not final");
+    assert_eq(_sv_te_not_last(""), 1, "R3 TE: an empty list has no final chunked");
+    assert_eq(_sv_te_not_last("chunked , ,"), 0, "R3 TE: empty list elements do not count");
+    if (_sv_loopback() == 0) { assert_eq(1, 1, "R3 TE: no loopback — skipped"); return 0; }
+    var buf = alloc(512);
+    var o = sandhi_server_options_new();
+    var s = _sv_start(0, 26210, &_sv_ok_handler, 0, o);
+    if (s == 0) { assert_eq(1, 1, "R3 TE: no concurrent threads — skipped"); return 0; }
+    _sv_ask_s(26210, _sv_te_req("chunked, gzip"), buf);
+    assert_eq(_sv_starts(buf, "HTTP/1.1 400"), 1, "R3 TE: plaintext answers `chunked, gzip` 400");
+    _sv_ask_s(26210, _sv_te_req("gzip, chunked"), buf);
+    assert_eq(_sv_starts(buf, "HTTP/1.1 501"), 1, "R3 TE: `gzip, chunked` stays 501");
+    _sv_ask_s(26210, _sv_te_req("gzip"), buf);
+    assert_eq(_sv_starts(buf, "HTTP/1.1 400"), 1, "R3 TE: `gzip` (no final chunked) 400");
+    _sv_stop(s);
+    var ot = _sv_tls_opts();
+    if (ot == 0) { assert_eq(1, 1, "R3 TE: TLS fixtures unavailable — skipped"); return 0; }
+    var st = _sv_start(3, 26215, &_sv_ok_handler_c, 0, ot);
+    var r1 = _sv_te_req("chunked, gzip");
+    _sv_tls_ask(26215, r1, strlen(r1), buf, 512);
+    assert_eq(_sv_starts(buf, "HTTP/1.1 400"), 1, "R3 TE: TLS answers `chunked, gzip` 400");
+    var r2 = _sv_te_req("gzip, chunked");
+    _sv_tls_ask(26215, r2, strlen(r2), buf, 512);
+    assert_eq(_sv_starts(buf, "HTTP/1.1 501"), 1, "R3 TE: and `gzip, chunked` 501");
+    var r3 = _sv_te_req("gzip");
+    _sv_tls_ask(26215, r3, strlen(r3), buf, 512);
+    assert_eq(_sv_starts(buf, "HTTP/1.1 400"), 1, "R3 TE: and `gzip` 400");
+    _sv_stop(st);
+    return 0;
+}
+
+# ================================================================
+# Review round (R5): an empty chunk, the Host value, absolute-form routing,
+# and the TLS drain where the readiness wait fails. Ports 26220-26229.
+# ================================================================
+
+# The answers of the chunked verbs `_sv_r5s1_stream` makes (6 words).
+var _sv_r5s1_rc = 0;
+
+# On `fd`: a chunked 200, then `ab`, an empty piece, `cd`, a piece of length
+# -1 and the end, each verb's answer kept at `_sv_r5s1_rc`.
+fn _sv_r5s1_stream(fd): i64 {
+    var rc = _sv_r5s1_rc;
+    store64(rc, sandhi_server_send_chunked_start(fd, 200, "text/plain", 0));
+    store64(rc + 8, sandhi_server_send_chunk(fd, "ab", 2));
+    store64(rc + 16, sandhi_server_send_chunk(fd, "zz", 0));
+    store64(rc + 24, sandhi_server_send_chunk(fd, "cd", 2));
+    store64(rc + 32, sandhi_server_send_chunk(fd, "zz", 0 - 1));
+    store64(rc + 40, sandhi_server_send_chunked_end(fd));
+    return 0;
+}
+
+fn _sv_r5s1_handler(ctx, cfd, buf, blen): i64 {
+    _sv_r5s1_stream(cfd);
+    return 0;
+}
+
+# R5-SERVER-1: send_chunk with a length of 0 wrote `0\r\n\r\n`, the
+# last-chunk, so a client ended the body at the first empty piece and every
+# later chunk fell outside the response while each call answered 0; a length
+# of -1 wrote an empty chunk-size line. Both send nothing now, and only
+# send_chunked_end ends the body. Mutation: dropping the `len <= 0` guard puts
+# `0\r\n\r\n` and `\r\n\r\n` on the wire, and sandhi's client decodes `ab`.
+fn test_r5s1_empty_chunk_sends_nothing() {
+    var sp[16];
+    if (_sv_pair(&sp) == 0) { assert_eq(1, 1, "R5-SERVER-1: no loopback — skipped"); return 0; }
+    var srv = load64(&sp);
+    var cli = load64(&sp + 8);
+    _sv_r5s1_rc = alloc(48);
+    memset(_sv_r5s1_rc, 0x7F, 48);
+    _sv_r5s1_stream(srv);
+    sock_close(srv);
+    _sandhi_conn_set_timeout_ms(cli, 3000, _SANDHI_SO_RCVTIMEO);
+    var buf = alloc(512);
+    _sv_read_all(cli, buf, 512);
+    sock_close(cli);
+    var zeros = 0;
+    var i = 0;
+    while (i < 6) {
+        if (load64(_sv_r5s1_rc + i * 8) == 0) { zeros = zeros + 1; }
+        i = i + 1;
+    }
+    assert_eq(zeros, 6, "R5-SERVER-1: the start, ab, empty, cd, -1 and end calls each answer 0");
+    assert_eq(streq(_sv_body(buf), "2\r\nab\r\n2\r\ncd\r\n0\r\n\r\n"), 1,
+      "R5-SERVER-1: an empty or negative piece puts nothing on the wire; only the end writes the last-chunk");
+    var o = sandhi_server_options_new();
+    var s = _sv_start(0, 26220, &_sv_r5s1_handler, 0, o);
+    if (s == 0) { assert_eq(1, 1, "R5-SERVER-1 live: no concurrent threads — skipped"); return 0; }
+    var ho = sandhi_http_options_new();
+    sandhi_http_options_total_ms(ho, 5000);
+    var r = sandhi_http_get_opts("http://127.0.0.1:26220/", 0, ho);
+    _sv_stop(s);
+    assert_eq(sandhi_http_err_kind(r), SANDHI_OK, "R5-SERVER-1 live: sandhi's client reads the stream");
+    var whole = 0;
+    if (sandhi_http_body_len(r) == 4 && memeq(sandhi_http_body(r), "abcd", 4) == 1) { whole = 1; }
+    assert_eq(whole, 1, "R5-SERVER-1 live: and decodes ab, an empty piece, cd and the end as abcd");
+    return 0;
+}
+
+# `GET / HTTP/1.1` with the Host value `v` (`vl` bytes), into a new buffer: its
+# length at `out`.
+fn _sv_host_req(v, vl, out): i64 {
+    var req = alloc(vl + 32);
+    memcpy(req, "GET / HTTP/1.1\r\nHost: ", 22);
+    memcpy(req + 22, v, vl);
+    memcpy(req + 22 + vl, "\r\n\r\n", 4);
+    store8(req + 26 + vl, 0);
+    store64(out, 26 + vl);
+    return req;
+}
+
+# The framing step on a request with the Host value `v` (`vl` bytes): 1 when
+# it frames the whole request, 0 when it is MALFORMED (400), -1 otherwise.
+fn _sv_host_step(v, vl): i64 {
+    var n[8];
+    var req = _sv_host_req(v, vl, &n);
+    var r = _sv_step_n(req, load64(&n));
+    if (r == load64(&n)) { return 1; }
+    if (r == SANDHI_SERVER_ERR_MALFORMED) { return 0; }
+    return 0 - 1;
+}
+
+# The status server `kind` on `port` answers a request with the Host value `v`
+# (`vl` bytes): 200, 400, or 0 for anything else.
+fn _sv_host_ask(kind, port, v, vl): i64 {
+    var n[8];
+    var req = _sv_host_req(v, vl, &n);
+    var buf = alloc(512);
+    _sv_ask_kind(kind, port, req, load64(&n), buf);
+    if (_sv_starts(buf, "HTTP/1.1 200") == 1) { return 200; }
+    if (_sv_starts(buf, "HTTP/1.1 400") == 1) { return 400; }
+    return 0;
+}
+
+# The R5-SERVER-2 value tables, cstrs: the invalid set at `bad` (15), the
+# valid set at `good` (16). The control-byte and obs-text values are built.
+fn _sv_r5s2_tables(bad, good): i64 {
+    store64(bad, "a b");
+    store64(bad + 8, "a/b");
+    store64(bad + 16, "user@evil.example");
+    store64(bad + 24, "a:b");
+    store64(bad + 32, "[::1");
+    var ctl = alloc(4);
+    store8(ctl, 97);
+    store8(ctl + 1, 1);
+    store8(ctl + 2, 98);
+    store8(ctl + 3, 0);
+    store64(bad + 40, ctl);
+    store64(bad + 48, "a b/c@d");
+    store64(bad + 56, "a:80:90");
+    store64(bad + 64, "[::1]x");
+    store64(bad + 72, "[1:2:3:4:5:6:7:8:9]");
+    store64(bad + 80, "[1::2::3]");
+    store64(bad + 88, "[fe80::1%eth0]");
+    store64(bad + 96, "[1.2.3.4]");
+    store64(bad + 104, "%zz.example");
+    var hi = alloc(4);
+    store8(hi, 97);
+    store8(hi + 1, 0xC3);
+    store8(hi + 2, 98);
+    store8(hi + 3, 0);
+    store64(bad + 112, hi);
+    store64(good, "example.com:8080");
+    store64(good + 8, "");
+    store64(good + 16, "[::1]:80");
+    store64(good + 24, "127.0.0.1");
+    store64(good + 32, "a%2Db.example");
+    store64(good + 40, "example.com.");
+    store64(good + 48, "a:");
+    store64(good + 56, "[fe80::1%25eth0]:8080");
+    store64(good + 64, "[v1.fe80::a+b]");
+    store64(good + 72, "[::ffff:192.0.2.1]:443");
+    store64(good + 80, "[1:2:3:4:5:6:7:8]");
+    store64(good + 88, "[1:2:3:4:5:6:7::]");
+    store64(good + 96, "xn--bcher-kva.example");
+    store64(good + 104, "a_b~c!$&'()*+,;=");
+    store64(good + 112, ":80");
+    store64(good + 120, "[::]");
+    return 0;
+}
+
+# A copy of the cstr `v` with each byte below 0x20 or above 0x7E shown as `?`.
+fn _sv_shown(v): i64 {
+    var n = strlen(v);
+    var s = alloc(n + 1);
+    var i = 0;
+    while (i < n) {
+        var c = load8(v + i);
+        if (c < 32 || c > 126) { c = 63; }
+        store8(s + i, c);
+        i = i + 1;
+    }
+    store8(s + n, 0);
+    return s;
+}
+
+# R5-SERVER-2: a Host value was checked only for CR and NUL, so one that is
+# not `uri-host [ ":" port ]` (RFC 9110 §7.2) reached the handler, where RFC
+# 9112 §3.2 has the server answer 400. The step refuses it now (MALFORMED),
+# and every loop answers 400: the plaintext and the TLS reads frame through
+# the same step. Mutation: recording the Host field without checking its
+# value frames every invalid value whole and serves it 200.
+fn test_r5s2_host_value() {
+    var bad = alloc(120);
+    var good = alloc(128);
+    _sv_r5s2_tables(bad, good);
+    var i = 0;
+    while (i < 15) {
+        var v = load64(bad + i * 8);
+        assert_eq(_sv_host_step(v, strlen(v)), 0,
+          _sv_cat(_sv_cat("R5-SERVER-2: Host `", _sv_shown(v)), "` is refused (MALFORMED, 400)"));
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 16) {
+        var g = load64(good + i * 8);
+        assert_eq(_sv_host_step(g, strlen(g)), 1,
+          _sv_cat(_sv_cat("R5-SERVER-2: Host `", g), "` frames whole"));
+        i = i + 1;
+    }
+    var ows = "GET / HTTP/1.1\r\nHost:\t [::1]:80 \t\r\n\r\n";
+    assert_eq(_sv_step(ows), strlen(ows), "R5-SERVER-2: the value is read with its OWS trimmed");
+    assert_eq(_sv_step("GET / HTTP/1.0\r\nHost: a/b\r\n\r\n"), SANDHI_SERVER_ERR_MALFORMED,
+      "R5-SERVER-2: an invalid Host on HTTP/1.0 is refused too");
+    if (_sv_loopback() == 0) { assert_eq(1, 1, "R5-SERVER-2 live: no loopback — skipped"); return 0; }
+    var kind = 0;
+    while (kind <= 3) {
+        var o = sandhi_server_options_new();
+        var fp = &_sv_ok_handler;
+        if (kind == 3) {
+            o = _sv_tls_opts();
+            fp = &_sv_ok_handler_c;
+        }
+        if (o != 0) {
+            var port = 26221;
+            if (kind == 3) { port = 26222; }
+            var s = _sv_start(kind, port, fp, 0, o);
+            if (s == 0) { assert_eq(1, 1, "R5-SERVER-2 live: no concurrent threads — skipped"); return 0; }
+            var nbad = 0;
+            var j = 0;
+            while (j < 6) {
+                var bv = load64(bad + j * 8);
+                if (_sv_host_ask(kind, port, bv, strlen(bv)) == 400) { nbad = nbad + 1; }
+                j = j + 1;
+            }
+            var ngood = 0;
+            j = 0;
+            while (j < 7) {
+                var gv = load64(good + j * 8);
+                if (_sv_host_ask(kind, port, gv, strlen(gv)) == 200) { ngood = ngood + 1; }
+                j = j + 1;
+            }
+            _sv_stop(s);
+            var pre = _sv_cat("R5-SERVER-2 live: ", _sv_kind_name(kind));
+            assert_eq(nbad, 6, _sv_cat(pre, " answers SP, /, userinfo, a:b, [::1 and a control byte 400"));
+            assert_eq(ngood, 7, _sv_cat(pre, " serves host:port, empty, [::1]:80, IPv4, %HH, a rooted name and a: 200"));
+        }
+        kind = kind + 3;
+    }
+    return 0;
+}
+
+# Routes answering 200 `x` (GET /x) and `root` (GET /), over a raw fd and over
+# a SandhiConn.
+fn _sv_r5_route_x(app, cfd, buf, blen, params): i64 {
+    sandhi_server_send_response(cfd, 200, "OK", "text/plain", "x", 1, 0);
+    return 0;
+}
+
+fn _sv_r5_route_root(app, cfd, buf, blen, params): i64 {
+    sandhi_server_send_response(cfd, 200, "OK", "text/plain", "root", 4, 0);
+    return 0;
+}
+
+fn _sv_r5_route_x_c(app, conn, buf, blen, params): i64 {
+    sandhi_server_send_response_c(conn, 200, "OK", "text/plain", "x", 1, 0);
+    return 0;
+}
+
+fn _sv_r5_route_root_c(app, conn, buf, blen, params): i64 {
+    sandhi_server_send_response_c(conn, 200, "OK", "text/plain", "root", 4, 0);
+    return 0;
+}
+
+# A router with GET /x and GET /: over a raw fd (`conn` 0) or a SandhiConn.
+fn _sv_r5_router(conn): i64 {
+    var r = sandhi_router_new(0);
+    if (conn == 0) {
+        sandhi_router_add(r, "GET", "/x", &_sv_r5_route_x);
+        sandhi_router_add(r, "GET", "/", &_sv_r5_route_root);
+    } else {
+        sandhi_router_add(r, "GET", "/x", &_sv_r5_route_x_c);
+        sandhi_router_add(r, "GET", "/", &_sv_r5_route_root_c);
+    }
+    return r;
+}
+
+# What router handler `fp`, with `router` as its ctx, answers the request line
+# `line` (a Host field and the blank line are added) on a loopback pair: the
+# status (0 when unreadable), the body at `out` (64 bytes, NUL-terminated).
+fn _sv_route_try(fp, router, line, out): i64 {
+    store8(out, 0);
+    var sp[16];
+    if (_sv_pair(&sp) == 0) { return 0; }
+    var srv = load64(&sp);
+    var cli = load64(&sp + 8);
+    var req = _sv_cat(line, "\r\nHost: a\r\n\r\n");
+    fncall4(fp, router, srv, req, strlen(req));
+    sock_close(srv);
+    _sandhi_conn_set_timeout_ms(cli, 3000, _SANDHI_SO_RCVTIMEO);
+    var buf = alloc(512);
+    _sv_read_all(cli, buf, 512);
+    sock_close(cli);
+    var b = _sv_body(buf);
+    var bl = strlen(b);
+    if (bl > 63) { bl = 63; }
+    memcpy(out, b, bl);
+    store8(out + bl, 0);
+    if (_sv_starts(buf, "HTTP/1.1 ") == 0) { return 0; }
+    var code = 0;
+    var k = 9;
+    while (k < 12) {
+        code = code * 10 + load8(buf + k) - 48;
+        k = k + 1;
+    }
+    return code;
+}
+
+# 1 when the response in the cstr `buf` is the GET /x route's: 200 with body `x`.
+fn _sv_r5_is_x(buf): i64 {
+    if (_sv_starts(buf, "HTTP/1.1 200") == 0) { return 0; }
+    if (streq(_sv_body(buf), "x") == 0) { return 0; }
+    return 1;
+}
+
+# One row of the absolute-form table: `line` through router handler `fp`
+# answers `code`, with the body `body` when it is not 0.
+fn _sv_route_row(fp, router, pre, line, code, body): i64 {
+    var out = alloc(64);
+    var got = _sv_route_try(fp, router, line, out);
+    var ok = 0;
+    if (got == code) { ok = 1; }
+    if (ok == 1 && body != 0) {
+        if (streq(out, body) == 0) { ok = 0; }
+    }
+    var num = alloc(24);
+    store8(num + fmt_int_buf(code, num), 0);
+    var want = _sv_cat(" -> ", num);
+    if (body != 0) { want = _sv_cat(_sv_cat(want, " "), body); }
+    assert_eq(ok, 1, _sv_cat(_sv_cat(pre, line), want));
+    return 0;
+}
+
+# R5-SERVER-3: the routers matched an absolute-form target (`GET http://a/x
+# HTTP/1.1`, which RFC 9112 §3.2.2 has a server accept) as written, and as it
+# does not start with `/` it matched no route: 404 for a route that exists.
+# Both dispatchers route it by its path and query now, the authority ending at
+# the first `/`, `?` or `#`, and answer 400 to an authority with userinfo or
+# one that is not a host with an optional port. Mutation: matching the target
+# as written in `sandhi_router_dispatch_a` or `sandhi_router_dispatch_c_a`
+# answers that router's absolute-form rows 404.
+fn test_r5s3_absolute_form_routes() {
+    if (_sv_loopback() == 0) { assert_eq(1, 1, "R5-SERVER-3: no loopback — skipped"); return 0; }
+    var k = 0;
+    while (k < 2) {
+        var fp = &sandhi_server_router_handler;
+        var pre = "R5-SERVER-3 router_handler: ";
+        if (k == 1) {
+            fp = &sandhi_server_router_handler_cp;
+            pre = "R5-SERVER-3 conn router: ";
+        }
+        var rt = _sv_r5_router(k);
+        _sv_route_row(fp, rt, pre, "GET /x HTTP/1.1", 200, "x");
+        _sv_route_row(fp, rt, pre, "GET http://a/x HTTP/1.1", 200, "x");
+        _sv_route_row(fp, rt, pre, "GET http://a/x?q=1 HTTP/1.1", 200, "x");
+        _sv_route_row(fp, rt, pre, "GET HTTP://A:80/x HTTP/1.1", 200, "x");
+        _sv_route_row(fp, rt, pre, "GET https://a/x HTTP/1.1", 200, "x");
+        _sv_route_row(fp, rt, pre, "GET http://a HTTP/1.1", 200, "root");
+        _sv_route_row(fp, rt, pre, "GET http://a?q=/x HTTP/1.1", 200, "root");
+        _sv_route_row(fp, rt, pre, "GET http://[::1]:8080/x HTTP/1.1", 200, "x");
+        _sv_route_row(fp, rt, pre, "GET http://u@a/x HTTP/1.1", 400, 0);
+        _sv_route_row(fp, rt, pre, "GET http:///x HTTP/1.1", 400, 0);
+        _sv_route_row(fp, rt, pre, "GET http://:80/x HTTP/1.1", 400, 0);
+        _sv_route_row(fp, rt, pre, "GET http://a:b/x HTTP/1.1", 400, 0);
+        _sv_route_row(fp, rt, pre, "GET http://a/y HTTP/1.1", 404, 0);
+        _sv_route_row(fp, rt, pre, "POST http://a/x HTTP/1.1", 405, 0);
+        _sv_route_row(fp, rt, pre, "GET ftp://a/x HTTP/1.1", 404, 0);
+        k = k + 1;
+    }
+    var buf = alloc(512);
+    var o = sandhi_server_options_new();
+    var s = _sv_start(0, 26223, &sandhi_server_router_handler, _sv_r5_router(0), o);
+    if (s == 0) { assert_eq(1, 1, "R5-SERVER-3 live: no concurrent threads — skipped"); return 0; }
+    _sv_ask_s(26223, "GET http://127.0.0.1/x HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", buf);
+    _sv_stop(s);
+    assert_eq(_sv_r5_is_x(buf), 1, "R5-SERVER-3 live: run_opts with the router serves an absolute-form GET /x");
+    var ot = _sv_tls_opts();
+    if (ot == 0) { assert_eq(1, 1, "R5-SERVER-3 live: TLS fixtures unavailable — skipped"); return 0; }
+    var st = _sv_start(3, 26224, &sandhi_server_router_handler_c, _sv_r5_router(1), ot);
+    var r1 = "GET https://127.0.0.1/x HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+    _sv_tls_ask(26224, r1, strlen(r1), buf, 512);
+    var ok = _sv_r5_is_x(buf);
+    var r2 = "GET https://u@127.0.0.1/x HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+    _sv_tls_ask(26224, r2, strlen(r2), buf, 512);
+    var refused = _sv_starts(buf, "HTTP/1.1 400");
+    _sv_stop(st);
+    assert_eq(ok, 1, "R5-SERVER-3 live: run_tls with the conn router serves an absolute-form GET /x");
+    assert_eq(refused, 1, "R5-SERVER-3 live: and answers one with userinfo 400");
+    return 0;
+}
+
+# R5 side note (agnos TLS drain): where the readiness wait fails (agnos has no
+# poll), each read of the TLS refusal drain ran under the drain's whole 1 s,
+# so a refused peer that sent nothing more held it 1 s, not the 100 ms quiet
+# bound. Such a read is armed with the quiet bound now. Here the drain's waits
+# fail on fd -1 (see `_sv_drain_srv`): one 3000-byte record, then silence with
+# the connection held open. Mutation: arming the drain's end for that read
+# again holds it ~1 s.
+fn test_r5s4_tls_drain_wait_fails() {
+    if (_sv_threads() == 0) { assert_eq(1, 1, "R5 drain: no concurrent threads — skipped"); return 0; }
+    if (_sv_loopback() == 0) { assert_eq(1, 1, "R5 drain: no loopback — skipped"); return 0; }
+    if (_sv_tls_ready() == 0) { assert_eq(1, 1, "R5 drain: TLS fixtures unavailable — skipped"); return 0; }
+    var lfd = _sv_listen(26225);
+    if (lfd < 0) { assert_eq(1, 1, "R5 drain: port 26225 unavailable — skipped"); return 0; }
+    var r = alloc(32);
+    store64(r, 0 - 1);
+    store64(r + 8, 0 - 1);
+    store64(r + 16, lfd);
+    store64(r + 24, 1);
+    var t = thread_create(&_sv_drain_srv, r);
+    if (t == 0) { sock_close(lfd); assert_eq(1, 1, "R5 drain: no thread — skipped"); return 0; }
+    var conn = sandhi_conn_open_with_policy(INADDR_LOOPBACK(), 26225, 1, "127.0.0.1", _sv_trust);
+    if (conn != 0) {
+        var data = alloc(3000);
+        memset(data, 66, 3000);
+        tls_write(sandhi_conn_tls_ctx(conn), data, 3000);
+    }
+    thread_join(t);
+    if (conn != 0) { sandhi_conn_close(conn); }
+    assert_neq(conn, 0, "R5 drain: the client completes its handshake");
+    assert_eq(load64(r), 3000, "R5 drain: the record sent is drained");
+    assert_lt(load64(r + 8), 600,
+      "R5 drain: with the wait failing, a quiet peer ends the drain at its 100 ms bound, not the drain's 1 s");
     return 0;
 }
 
@@ -1470,11 +2690,17 @@ fn main() {
     test_group("server/1141/cap_per_server");
     test_s101_cap_is_per_server();
 
+    test_group("server/1141/r2/buffers_given_back");
+    test_r2s1_arena_list();
+    test_r2s1_failed_bind_keeps_nothing();
+    test_r2s1_restart_keeps_nothing();
+
     test_group("server/1141/async_stop_closes_runtime");
     test_s209_async_stop_closes_runtime();
 
     test_group("server/1141/pool_workers_detached");
     test_s210_pool_workers_detached();
+    test_r2s1_pool_restart_gives_back();
 
     test_group("server/1141/backlog_option");
     test_s212_backlog_option();
@@ -1509,6 +2735,7 @@ fn main() {
     test_s112_head_validation();
     test_s113_cl_request_is_exact();
     test_s114_recv_writes_max_plus_one();
+    test_r2s3_htab_before_value();
 
     test_group("server/1141/accessors");
     test_s110_request_line_accessors();
@@ -1523,6 +2750,7 @@ fn main() {
     test_group("server/1141/senders");
     test_s117_conn_write_errno();
     test_s119_no_clen_on_204_304();
+    test_r2s2_no_content_responses();
 
     test_group("server/1141/options");
     test_s216_setters_guard_null();
@@ -1533,6 +2761,31 @@ fn main() {
 
     test_group("server/1141/expect_continue");
     test_s120_expect_continue();
+
+    test_group("server/1141/r3/tls_slow_upload");
+    test_r3s1_tls_slow_upload();
+    test_r3s1_tls_slow_handshake();
+    test_r3s1_tls_mid_record_stall();
+    test_r3s1_tls_drain_slow_record();
+
+    test_group("server/1141/r3/exact_max_request");
+    test_r3s2_exact_max_request();
+    test_r3s2_reqbuf_holds_the_nul();
+
+    test_group("server/1141/r3/te_chunked_not_last");
+    test_r3s3_te_chunked_not_last();
+
+    test_group("server/1141/r5/empty_chunk");
+    test_r5s1_empty_chunk_sends_nothing();
+
+    test_group("server/1141/r5/host_value");
+    test_r5s2_host_value();
+
+    test_group("server/1141/r5/absolute_form");
+    test_r5s3_absolute_form_routes();
+
+    test_group("server/1141/r5/tls_drain_wait_fails");
+    test_r5s4_tls_drain_wait_fails();
 
     test_group("server/1141/stop_while_saturated");
     test_s208_stop_while_saturated();

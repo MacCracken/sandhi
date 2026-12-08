@@ -10,10 +10,12 @@
 #   - UDP only (no TCP fallback for >512B responses — rare for A-only)
 #   - A + AAAA records (sandhi_resolve_ipv4 / _ipv6); HTTP client
 #     tries v4 first, falls back to v6 in `_sandhi_http_do_impl`
-#   - First IPv4 nameserver from /etc/resolv.conf, 127.0.0.1 when it names
-#     none (no per-query retry across multiple nameservers yet — add when
-#     we see timeouts in practice); the query is sent twice within the
-#     lookup's timeout, and datagrams that are not its reply are dropped
+#   - First IPv4 nameserver from /etc/resolv.conf, else its first IPv6 one
+#     (asked over IPv6; a scoped fe80::1%eth0 is not used), 127.0.0.1 when
+#     it names none (no per-query retry across multiple nameservers yet —
+#     add when we see timeouts in practice); the query is sent twice within
+#     the lookup's timeout, datagrams that are not its reply are dropped, and
+#     a read or send a signal interrupts is made again within that timeout
 #   - `localhost` / `*.localhost` (RFC 6761) and the IPv4 entries of
 #     /etc/hosts answer before DNS, as the stdlib's net_resolve_ipv4 does
 #     (1.14.1; composed from it); resolve_ipv4 defers to the client's
@@ -29,6 +31,7 @@
 
 const _SANDHI_RESOLVE_BUF_SIZE = 512;   # RFC 1035 UDP limit
 const _SANDHI_RESOLVE_TIMEOUT_MS = 5000;  # one lookup's reply wait (glibc's RES_TIMEOUT)
+const _SANDHI_RESOLVE_EINTR = 4;  # errno of a call a signal interrupted (Linux, Darwin)
 
 # Bound a lookup socket's reply wait to `ms` (> 0). 1.14.0
 fn _sandhi_resolve_arm(fd, ms): i64 {
@@ -104,44 +107,16 @@ fn _sandhi_resolve_txid_from(n, buf): i64 {
 
 # Parse "127.0.0.1" / "1.2.3.4" into a network-byte-order uint32.
 # Returns (0 - 1) on malformed input. sock_connect expects this shape.
+#
+# 1.14.1 — composes the stdlib's strict `net_parse_ipv4`, which refuses a part
+# with a leading zero ("010" is octal to inet_aton and decimal to other
+# parsers). Through 1.14.0 sandhi's own copy read "010.0.0.1" as 10.0.0.1,
+# while the stdlib's TLS host check takes it for a DNS name, so the client
+# dialled one thing and checked another, and a consumer's allowlist using an
+# octal-reading parser saw a third. Such a host is now a name, as it is to the
+# stdlib.
 fn sandhi_net_parse_ipv4(host): i64 {
-    if (host == 0) { return 0 - 1; }
-    var octets[4];
-    store8(&octets + 0, 0);
-    store8(&octets + 1, 0);
-    store8(&octets + 2, 0);
-    store8(&octets + 3, 0);
-    var oi = 0;
-    var got = 0;
-    var cur = 0;
-    var i = 0;
-    while (load8(host + i) != 0) {
-        var c = load8(host + i);
-        if (c == 46) {
-            if (got == 0) { return 0 - 1; }
-            if (oi >= 3) { return 0 - 1; }
-            if (cur > 255) { return 0 - 1; }
-            store8(&octets + oi, cur);
-            oi = oi + 1;
-            cur = 0;
-            got = 0;
-        } elif (c >= 48 && c <= 57) {
-            cur = cur * 10 + (c - 48);
-            got = 1;
-            if (cur > 255) { return 0 - 1; }
-        } else {
-            return 0 - 1;
-        }
-        i = i + 1;
-    }
-    if (got == 0) { return 0 - 1; }
-    if (oi != 3) { return 0 - 1; }
-    store8(&octets + 3, cur);
-    var a0 = load8(&octets + 0);
-    var a1 = load8(&octets + 1);
-    var a2 = load8(&octets + 2);
-    var a3 = load8(&octets + 3);
-    return a0 | (a1 << 8) | (a2 << 16) | (a3 << 24);
+    return net_parse_ipv4(host);
 }
 
 # Parse an IPv6 literal in RFC 4291 §2.2 text form ("2001:db8::1", "::1",
@@ -234,7 +209,8 @@ fn _sandhi_net_parse_ipv6(s, out): i64 {
 # next line. `a` is no longer used.
 #
 # ⛔ Windows: returns (0 - 1) WITHOUT opening anything, and neither
-# resolver below reaches it there. On Windows a rooted path is
+# lookup below opens resolv.conf there: both return before their
+# `_sandhi_resolve_ns_in` step. On Windows a rooted path is
 # DRIVE-RELATIVE: "/etc/resolv.conf" opens C:\etc\resolv.conf, and any
 # authenticated user may create folders at the root of the system drive.
 # So an unprivileged local user could plant a nameserver that every
@@ -257,6 +233,100 @@ fn _sandhi_resolve_nameserver_in(path): i64 {
     return _net_conf_scan(path, 0);
 }
 
+# The address of the resolv.conf(5) line line[0, n) when it is
+# `nameserver <IPv6 address>`, into the 16 bytes at `out`: 0, or (0 - 1) for
+# any other line: another keyword, an IPv4 nameserver, or a scoped address
+# (fe80::1%eth0), whose interface the query socket would not carry. 1.14.1
+fn _sandhi_resolve_ns6_line(line, n, out): i64 {
+    var i = _net_skip_ws(line, n, 0);
+    var e = _net_field_end(line, n, i);
+    if (e - i != 10) { return 0 - 1; }
+    if (memeq(line + i, "nameserver", 10) != 1) { return 0 - 1; }
+    i = _net_skip_ws(line, n, e);
+    e = _net_field_end(line, n, i);
+    if (e == i || e - i > 45) { return 0 - 1; }
+    var tok[48];
+    memcpy(&tok, line + i, e - i);
+    store8(&tok + e - i, 0);
+    return _sandhi_net_parse_ipv6(&tok, out);
+}
+
+# The first IPv6 `nameserver` of the resolv.conf(5) file at `path`, into the
+# 16 bytes at `out`: 0, or (0 - 1) when it lists none. The stdlib's scan
+# (`_net_conf_scan`) yields IPv4 nameservers only; this reads the file the
+# same way (all of it, in 1 KiB steps on the stack, a line over 1 KiB
+# skipped whole, a CR taken as a space) for the IPv6 ones. 1.14.1
+fn _sandhi_resolve_nameserver6_in(path, out): i64 {
+    var fd = file_open(path, 0, 0);
+    if (fd < 0) { return 0 - 1; }
+    var chunk[1024];
+    var line[1024];
+    var ll = 0;
+    var over = 0;
+    var found = 0 - 1;
+    var go = 1;
+    while (go == 1 && found != 0) {
+        var n = file_read(fd, &chunk, 1024);
+        if (n <= 0) {
+            go = 0;
+            if (ll > 0 && over == 0) { found = _sandhi_resolve_ns6_line(&line, ll, out); }
+        } else {
+            var i = 0;
+            while (i < n && found != 0) {
+                var c = load8(&chunk + i);
+                if (c == 10) {
+                    if (over == 0) { found = _sandhi_resolve_ns6_line(&line, ll, out); }
+                    ll = 0;
+                    over = 0;
+                } elif (ll < 1024) {
+                    if (c == 13) { c = 32; }
+                    store8(&line + ll, c);
+                    ll = ll + 1;
+                } else {
+                    over = 1;
+                }
+                i = i + 1;
+            }
+        }
+    }
+    file_close(fd);
+    return found;
+}
+
+# The nameserver a lookup asks, from the resolv.conf(5) file at `path`: its
+# first IPv4 `nameserver`, as the packed address; else its first IPv6 one, as
+# (0 - 1) with the 16 bytes written to `ns6`; else 127.0.0.1, as glibc and the
+# stdlib do when none is listed. IPv4 first wherever it is listed: a lookup
+# asks one nameserver and does not fail over to the next.
+#
+# 1.14.1 — IPv6 nameservers were skipped, so a resolv.conf listing only IPv6
+# ones (an IPv6-only network's RDNSS, a container's IPv6 DNS) sent every
+# lookup to 127.0.0.1, where nothing usually answers.
+fn _sandhi_resolve_ns_in(path, ns6): i64 {
+    var ns = _sandhi_resolve_nameserver_in(path);
+    if (ns != 0 - 1) { return ns; }
+    if (_sandhi_resolve_nameserver6_in(path, ns6) == 0) { return 0 - 1; }
+    return INADDR_LOOPBACK();
+}
+
+# A UDP socket connected to the nameserver at `port` on `ns` (packed IPv4),
+# or, when `ns` is (0 - 1), on the 16-byte IPv6 address at `ns6`: the fd, or
+# (0 - 1). The connects are the stdlib's, each address built on the stack.
+# 1.14.1
+fn _sandhi_resolve_ns_open(ns, ns6, port): i64 {
+    if (ns == 0 - 1) {
+        if (ns6 == 0) { return 0 - 1; }
+        var fd6 = sys_socket(AF_INET6, SOCK_DGRAM, 0);
+        if (fd6 < 0) { return 0 - 1; }
+        if (net_connect_nb6(fd6, ns6, port, 0 - 1) != 0) { sock_close(fd6); return 0 - 1; }
+        return fd6;
+    }
+    var fd_tag, fd = udp_socket();
+    if (is_err_result(fd_tag) == 1) { return 0 - 1; }
+    if (net_connect_nb(fd, ns, port, 0 - 1) != 0) { sock_close(fd); return 0 - 1; }
+    return fd;
+}
+
 # The address `host` has without DNS: 127.0.0.1 for `localhost` and every
 # `*.localhost` name (RFC 6761 §6.3, never sent to a nameserver), else its
 # IPv4 entry in the hosts(5) file at `hosts_path`; (0 - 1) when neither.
@@ -277,12 +347,20 @@ fn _sandhi_resolve_read_resolv_conf(): i64 {
 # Encode a hostname as DNS labels: "example.com" → 07 example 03 com 00.
 # Writes to `out` starting at offset 0, returns bytes written. Returns
 # (0 - 1) if any label exceeds 63 bytes or total exceeds 255.
+#
+# 1.14.1 — a rooted name ("svc.example.", RFC 1034 §3.1: the trailing dot is
+# the root label the encoding always ends with) is encoded as the name
+# without it. It was refused, so no A or AAAA query was sent and the request
+# failed DISCOVERY at once, while localhost, /etc/hosts and the stdlib's
+# resolver take it. "", ".", an empty label ("a..b", "a..") are refused.
 fn _sandhi_resolve_encode_labels(host, out): i64 {
     var total = 0;
     var label_start = 0;
     var p = 0;
     var wi = 1;  # +1: leaves room for the length byte of label 0
-    while (load8(host + p) != 0) {
+    var n = strlen(host);
+    if (n > 0 && load8(host + n - 1) == 46) { n = n - 1; }
+    while (p < n) {
         # 1.9.12 P1 — bound the write cursor BEFORE storing, not after.
         #
         # The `wi > 255` check at the bottom of this function ran only once the
@@ -758,10 +836,10 @@ fn _sandhi_resolve_ipv6_query_a(a, host, txid): i64 {
 
 # The AAAA lookup, waiting at most `tmo_ms` for the reply. 1.14.0
 #
-# 1.14.1 — `localhost` answers ::1 without a query, and with no IPv4
-# nameserver in resolv.conf the query goes to 127.0.0.1, not 8.8.8.8 (as
-# glibc and the stdlib do: a missing resolv.conf no longer sends every
-# name looked up off the machine). See `_sandhi_resolve_ipv6_query_ns_a`.
+# 1.14.1 — `localhost` answers ::1 without a query, and the query goes to
+# the nameserver `_sandhi_resolve_ns_in` picks: with none in resolv.conf,
+# 127.0.0.1, not 8.8.8.8 (as glibc and the stdlib do: a missing resolv.conf
+# no longer sends every name looked up off the machine).
 fn _sandhi_resolve_ipv6_query_tmo_a(a, host, txid, tmo_ms): i64 {
     if (host == 0) { return 0; }
     if (txid < 0) { return 0; }
@@ -776,10 +854,16 @@ fn _sandhi_resolve_ipv6_query_tmo_a(a, host, txid, tmo_ms): i64 {
         store8(lo + 15, 1);
         return lo;
     }
-    var ns = _sandhi_resolve_read_resolv_conf_a(a);
-    if (ns == 0 - 1) { ns = INADDR_LOOPBACK(); }
-    return _sandhi_resolve_ipv6_query_ns_a(a, host, txid, tmo_ms, ns, 53);
+    return _sandhi_resolve_ipv6_query_conf_a(a, host, txid, tmo_ms, "/etc/resolv.conf", 53);
     #endif
+}
+
+# The AAAA lookup against the nameserver the resolv.conf(5) file at `path`
+# names (`_sandhi_resolve_ns_in`), at `port`. 1.14.1
+fn _sandhi_resolve_ipv6_query_conf_a(a, host, txid, tmo_ms, path, port): i64 {
+    var ns6[16];
+    var ns = _sandhi_resolve_ns_in(path, &ns6);
+    return _sandhi_resolve_ipv6_query_at_a(a, host, txid, tmo_ms, ns, &ns6, port);
 }
 
 # 1 when the datagram r[0, n) is the reply to the query q[0, qlen): the
@@ -807,20 +891,42 @@ fn _sandhi_resolve_is_reply(r, n, q, qlen): bool {
     return true;
 }
 
+# Send the query q[0, qlen) on the connected UDP socket `fd`: 0, or (0 - 1).
+# A send a signal interrupted before it went (EINTR) is made again until
+# `until_ms` (clock_now_ms scale) has passed. Shared by the DNS and mDNS
+# lookups. 1.14.1
+fn _sandhi_resolve_send(fd, q, qlen, until_ms): i64 {
+    loop {
+        var st, sn = sock_send(fd, q, qlen);
+        if (is_err_result(st) == 0) { return 0; }
+        if (sn != _SANDHI_RESOLVE_EINTR) { return 0 - 1; }
+        if (clock_now_ms() >= until_ms) { return 0 - 1; }
+    }
+    return 0 - 1;
+}
+
 # Send the query q[0, qlen) on the connected UDP socket `fd` and read into
 # `r` (`rcap` bytes) until a datagram is its reply, for at most `tmo_ms`:
-# the reply's length, or (0 - 1). A datagram that is not the reply is
-# dropped (up to 8 a send), and the query is sent again when half the time
-# has passed without one (the stdlib's net_dns_query_ipv4 shape). 1.14.1 —
-# the lookups read one datagram and failed on it whatever it was, so one
-# stray or forged datagram ahead of the answer failed the lookup, and a
-# lost query was never sent again.
+# the reply's length, or (0 - 1). A datagram that is not the reply, an empty
+# one included, is dropped (up to 8 a send), and the query is sent again when
+# half the time has passed without one (the stdlib's net_dns_query_ipv4
+# shape). 1.14.1 — the lookups read one datagram and failed on it whatever it
+# was, so one stray or forged datagram ahead of the answer failed the lookup,
+# and a lost query was never sent again.
+#
+# 1.14.1 — a read a signal interrupted before a datagram came (EINTR: on Linux
+# a stop and continue of the process, or any handler, the reply wait being
+# always armed) is made again within what is left of the try's time, and is
+# not one of the 8 datagrams; a send so interrupted is made again within the
+# lookup's time. An interrupted read ended the try, so the query went again at
+# once and a second interruption failed the lookup (a GET by name failed
+# SANDHI_ERR_DISCOVERY), as did one after the query had gone again; in 1.14.0
+# the first interruption did. An empty datagram ended the try the same way.
 fn _sandhi_resolve_exchange(fd, q, qlen, r, rcap, tmo_ms): i64 {
     var t0 = clock_now_ms();
     var tries = 0;
     while (tries < 2) {
-        var sr_tag, sr = sock_send(fd, q, qlen);
-        if (is_err_result(sr_tag) == 1) { return 0 - 1; }
+        if (_sandhi_resolve_send(fd, q, qlen, t0 + tmo_ms) < 0) { return 0 - 1; }
         var until = t0 + tmo_ms;
         if (tries == 0) { until = t0 + tmo_ms / 2; }
         var reads = 0;
@@ -829,7 +935,8 @@ fn _sandhi_resolve_exchange(fd, q, qlen, r, rcap, tmo_ms): i64 {
             if (left <= 0) { break; }
             _sandhi_resolve_arm(fd, left);
             var rt, rn = sock_recv(fd, r, rcap);
-            if (is_err_result(rt) == 1 || rn <= 0) { break; }
+            if (is_err_result(rt) == 1 && rn == _SANDHI_RESOLVE_EINTR) { continue; }
+            if (is_err_result(rt) == 1) { break; }
             if (_sandhi_resolve_is_reply(r, rn, q, qlen) == 1) { return rn; }
             reads = reads + 1;
         }
@@ -839,20 +946,26 @@ fn _sandhi_resolve_exchange(fd, q, qlen, r, rcap, tmo_ms): i64 {
 }
 
 # The AAAA lookup against the nameserver `ns` (packed IPv4) at `port`: a
-# 16-byte address from `a`, or 0. The query and reply buffers are on the
-# stack. 1.14.1
+# 16-byte address from `a`, or 0. 1.14.1
 fn _sandhi_resolve_ipv6_query_ns_a(a, host, txid, tmo_ms, ns, port): i64 {
+    return _sandhi_resolve_ipv6_query_at_a(a, host, txid, tmo_ms, ns, 0, port);
+}
+
+# The AAAA lookup against the nameserver at `port` on `ns` (packed IPv4), or,
+# when `ns` is (0 - 1), on the 16-byte IPv6 address at `ns6`: a 16-byte
+# address from `a`, or 0. The query and reply buffers are on the stack.
+# 1.14.1
+fn _sandhi_resolve_ipv6_query_at_a(a, host, txid, tmo_ms, ns, ns6, port): i64 {
     if (host == 0) { return 0; }
     if (txid < 0) { return 0; }
     var qbuf[512];
     var rbuf[512];
     var qlen = _sandhi_resolve_build_query_aaaa(txid, host, &qbuf);
     if (qlen < 0) { return 0; }
-    var fd_tag, fd = udp_socket();
-    if (is_err_result(fd_tag) == 1) { return 0; }
     # 1.14.0 — the stack-built connect; `sock_connect` kept a 16-byte address on
     # the global heap for every lookup.
-    if (net_connect_nb(fd, ns, port, 0 - 1) != 0) { sock_close(fd); return 0; }
+    var fd = _sandhi_resolve_ns_open(ns, ns6, port);
+    if (fd < 0) { return 0; }
     var rlen = _sandhi_resolve_exchange(fd, &qbuf, qlen, &rbuf, _SANDHI_RESOLVE_BUF_SIZE, tmo_ms);
     sock_close(fd);
     if (rlen <= 0) { return 0; }
@@ -899,9 +1012,10 @@ fn _sandhi_resolve_ipv4_query_a(a, host, txid): i64 {
 # request for good (bote).
 #
 # 1.14.1 — `localhost` / `*.localhost` and /etc/hosts answer first
-# (`_sandhi_resolve_local_ipv4`); with no IPv4 nameserver in resolv.conf
-# the query goes to 127.0.0.1, not 8.8.8.8. On Windows the lookup is the
-# system resolver's, which takes no timeout: `tmo_ms` does not bound it.
+# (`_sandhi_resolve_local_ipv4`), and the query goes to the nameserver
+# `_sandhi_resolve_ns_in` picks: with none in resolv.conf, 127.0.0.1, not
+# 8.8.8.8. On Windows the lookup is the system resolver's, which takes no
+# timeout: `tmo_ms` does not bound it.
 fn _sandhi_resolve_ipv4_query_tmo_a(a, host, txid, tmo_ms): i64 {
     if (host == 0) { return 0 - 1; }
     if (txid < 0) { return 0 - 1; }
@@ -911,26 +1025,38 @@ fn _sandhi_resolve_ipv4_query_tmo_a(a, host, txid, tmo_ms): i64 {
     #ifndef CYRIUS_TARGET_WIN
     var local = _sandhi_resolve_local_ipv4(host, "/etc/hosts");
     if (local != 0 - 1) { return local; }
-    var ns = _sandhi_resolve_read_resolv_conf_a(a);
-    if (ns == 0 - 1) { ns = INADDR_LOOPBACK(); }
-    return _sandhi_resolve_ipv4_query_ns_a(a, host, txid, tmo_ms, ns, 53);
+    return _sandhi_resolve_ipv4_query_conf_a(a, host, txid, tmo_ms, "/etc/resolv.conf", 53);
     #endif
 }
 
+# The A lookup against the nameserver the resolv.conf(5) file at `path`
+# names (`_sandhi_resolve_ns_in`), at `port`. 1.14.1
+fn _sandhi_resolve_ipv4_query_conf_a(a, host, txid, tmo_ms, path, port): i64 {
+    var ns6[16];
+    var ns = _sandhi_resolve_ns_in(path, &ns6);
+    return _sandhi_resolve_ipv4_query_at_a(a, host, txid, tmo_ms, ns, &ns6, port);
+}
+
 # The A lookup against the nameserver `ns` (packed IPv4) at `port`: the
-# address, or (0 - 1). The query and reply buffers are on the stack (they
-# came from `a`). 1.14.1
+# address, or (0 - 1). 1.14.1
 fn _sandhi_resolve_ipv4_query_ns_a(a, host, txid, tmo_ms, ns, port): i64 {
+    return _sandhi_resolve_ipv4_query_at_a(a, host, txid, tmo_ms, ns, 0, port);
+}
+
+# The A lookup against the nameserver at `port` on `ns` (packed IPv4), or,
+# when `ns` is (0 - 1), on the 16-byte IPv6 address at `ns6`: the address, or
+# (0 - 1). The query and reply buffers are on the stack (they came from `a`).
+# 1.14.1
+fn _sandhi_resolve_ipv4_query_at_a(a, host, txid, tmo_ms, ns, ns6, port): i64 {
     if (host == 0) { return 0 - 1; }
     if (txid < 0) { return 0 - 1; }
     var qbuf[512];
     var rbuf[512];
     var qlen = _sandhi_resolve_build_query(txid, host, &qbuf);
     if (qlen < 0) { return 0 - 1; }
-    var fd_tag, fd = udp_socket();
-    if (is_err_result(fd_tag) == 1) { return 0 - 1; }
     # 1.14.0 — the stack-built connect (see the AAAA lookup).
-    if (net_connect_nb(fd, ns, port, 0 - 1) != 0) { sock_close(fd); return 0 - 1; }
+    var fd = _sandhi_resolve_ns_open(ns, ns6, port);
+    if (fd < 0) { return 0 - 1; }
     var rlen = _sandhi_resolve_exchange(fd, &qbuf, qlen, &rbuf, _SANDHI_RESOLVE_BUF_SIZE, tmo_ms);
     sock_close(fd);
     if (rlen <= 0) { return 0 - 1; }

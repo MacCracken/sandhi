@@ -224,11 +224,11 @@ fn _fr_case_heads(k) {
     }
     if (r != _sandhi_resp_headers_end(buf, have)) { syscall(60, 10); }
     fz_mix(r);
-    # The interim skip, in slices: what is left starts at a final response.
-    var fs[24];
+    # The interim skip, in slices: what is left starts at a final response,
+    # whose head ends where the parser's search over all of it ends it.
+    var fs[16];
     store64(&fs, 0);
     store64(&fs + 8, 0);
-    store64(&fs + 16, 0);
     have = 0;
     var got = 0;
     var he = 0 - 1;
@@ -240,16 +240,16 @@ fn _fr_case_heads(k) {
         have = have + step;
         store8(buf + have, 0);
         he = _sandhi_pool_final_head(buf, have, &fs);
-        have = have - load64(&fs + 16);
+        have = have - load64(&fs + 8);
         if (have < 0) { syscall(60, 11); }
     }
     fz_mix(he);
     fz_mix(have);
     if (he >= 0) {
-        if (he + 2 > have) { syscall(60, 12); }
+        if (he < 2 || he > have) { syscall(60, 12); }
         var s = _sandhi_resp_status(buf, he);
         if (s >= 100 && s <= 199 && s != 101) { syscall(60, 13); }
-        if (_sandhi_resp_headers_end(buf, have) < 0) { syscall(60, 14); }
+        if (_sandhi_resp_headers_end(buf, have) != he) { syscall(60, 14); }
     }
     if (he == 0 - 2 && have <= 65536 && (have < 12 || _sandhi_resp_status(buf, 12) != 0)) {
         syscall(60, 15);

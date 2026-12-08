@@ -124,7 +124,7 @@ fn main() {
     sandhi_headers_set(h4, "Connection", "keep-alive");
     var r4 = _sandhi_client_build_request("GET", "/x", "example", h4, 0);
     fails = fails + check("    Connection: appears exactly once", count_occurrences(r4, "Connection: ") == 1);
-    fails = fails + check("    auto Connection: close present", count_occurrences(r4, "Connection: close\r\n") == 1);
+    fails = fails + check("    auto Connection: close, TE present", count_occurrences(r4, "Connection: close, TE\r\n") == 1);
     var dropped4 = count_occurrences(r4, "Connection: keep-alive") == 0;
     fails = fails + check("    caller Connection: keep-alive dropped", dropped4);
 

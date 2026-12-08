@@ -602,11 +602,18 @@ jobs:
           scan() {
             local label="$1"; shift
             local pat="$1"; shift
+            local allow="${1:-}"
             local hits
             hits=$(grep -rn "$pat" src/ 2>/dev/null | awk -F: '
               { line=$3; for(i=4;i<=NF;i++) line=line":"$i;
                 sub(/^[[:space:]]+/,"",line);
                 if (substr(line,1,1) != "#") print $1":"$2":"line }')
+            # An optional allowlist (an ERE): a line is still a hit when the
+            # pattern matches after the allowed literals are removed from it.
+            if [ -n "$allow" ] && [ -n "$hits" ]; then
+              hits=$(printf '%s\n' "$hits" | awk -v pat="$pat" -v allow="$allow" '
+                { l = $0; gsub(allow, "", l); if (l ~ pat) print $0 }')
+            fi
             if [ -n "$hits" ]; then
               echo "FAIL: $label"
               echo "$hits"
@@ -618,10 +625,11 @@ jobs:
           scan "raw execve"   'syscall( *59'
           scan "raw fork"     'syscall( *57'
           scan "sys_system"   '\bsys_system\s*('
-          # sandhi must never write to system paths — read-only is fine
-          # (e.g. /etc/resolv.conf), but any string literal that looks
-          # like a write target should get scrutiny.
-          scan "writes to /etc"  '"/etc/[^r]'
+          # sandhi must never write to system paths. The two read-only
+          # resolver files are allowed by name (/etc/resolv.conf, and since
+          # 1.14.1 /etc/hosts for S4-26); any other /etc literal looks like a
+          # write target and gets scrutiny.
+          scan "writes to /etc"  '"/etc/' '"/etc/(resolv[.]conf|hosts)"'
           scan "writes to /bin"  '"/bin/'
           scan "writes to /sbin" '"/sbin/'
           # Unbounded stack buffers (>= 64KB — force heap review).

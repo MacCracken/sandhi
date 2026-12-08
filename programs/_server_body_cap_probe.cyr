@@ -9,7 +9,8 @@
 #   server A — max_request = 4096 (the floor), so the cap is cheap to cross
 #     1. POST, Content-Length 64          → 200, handler saw all 64 body bytes
 #     2. POST, Content-Length 8192        → 413  (was: 200 + truncated body)
-#     3. POST, Transfer-Encoding: chunked → 501  (was: 200 + EMPTY body)
+#     3. POST, Transfer-Encoding: chunked → 200, the 4 decoded body bytes
+#        (1.14.0 decodes it; 1.9.4-1.13.x answered 501; before, 200 + EMPTY body)
 #     4. POST, Content-Length + TE        → 400  (0.9.0 smuggling guard, regression check)
 #     5. GET with a >4 KiB header block   → 413  (header overflow, not just bodies)
 #
@@ -114,7 +115,7 @@ fn _raw_req(port, req, len, want_len): i64 {
         str_builder_add_cstr(sb, "len=");
         str_builder_add_int(sb, want_len);
         var want = str_data(str_builder_build(sb));
-        if (strstr(&rbuf, want) == 0) { return 0 - 3; }   # body wrong/truncated
+        if (strstr(&rbuf, want) < 0) { return 0 - 3; }   # body wrong/truncated (strstr: index or -1)
     }
     return _status3(&rbuf, got);
 }
@@ -195,11 +196,12 @@ fn main() {
     _bcp_say("[2] CL=8192 over cap 4096  → "); fmt_int(c2); _bcp_say(" (want 413)\n");
     if (c2 != 413) { fails = fails + 1; }
 
-    # [3] chunked with no Content-Length. Pre-1.9.4: 200 with an EMPTY body.
+    # [3] chunked with no Content-Length. Pre-1.9.4: 200 with an EMPTY body;
+    #     1.9.4-1.13.x: 501; since 1.14.0 the body is decoded for the handler.
     var r3 = "POST /x HTTP/1.1\r\nHost: h\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nAAAA\r\n0\r\n\r\n";
-    var c3 = _raw_req(portA, r3, strlen(r3), 0 - 1);
-    _bcp_say("[3] TE: chunked, no CL     → "); fmt_int(c3); _bcp_say(" (want 501)\n");
-    if (c3 != 501) { fails = fails + 1; }
+    var c3 = _raw_req(portA, r3, strlen(r3), 4);
+    _bcp_say("[3] TE: chunked, no CL     → "); fmt_int(c3); _bcp_say(" (want 200, body len=4)\n");
+    if (c3 != 200) { fails = fails + 1; }
 
     # [4] CL+TE smuggling — unchanged 0.9.0 behaviour, guarded against
     #     regression now that a third check shares the same chain.

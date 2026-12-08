@@ -38,7 +38,8 @@
 # writes NOTHING to the sink — a download must never splatter an error
 # page into the destination fd. Interim 1xx heads are skipped (1.14.1).
 # A body is exactly its Content-Length when one is declared: bytes past
-# it are not written, a malformed one is PROTOCOL (1.14.1).
+# it are not written, a malformed one is PROTOCOL, and so is a head that
+# repeats Content-Length or Transfer-Encoding or carries both (1.14.1).
 #
 # Note: the download path deliberately IGNORES `opts.max_response_bytes`.
 # That field bounds an in-memory body buffer in the buffered client
@@ -50,6 +51,9 @@
 # (1.14.1; through 1.14.0 the body started a fresh `total_ms`, S6-08). The
 # timeout matrix + redirect cap + TLS policy ARE honored; `max_hops` 0
 # follows no redirect, as the buffered follower does (1.14.1; it meant 10).
+# A read the TLS layer refused (the server's alert after the handshake) is
+# SANDHI_ERR_TLS (1.14.1, `_sandhi_conn_recv_err_kind`; it was CONNECT,
+# R11-TLS-1).
 
 enum SandhiDownloadOff {
     SANDHI_DL_OFF_STATUS  = 0;
@@ -286,8 +290,7 @@ fn _sandhi_dl_stream_chunked_a(a, conn, body_sb, scratch, status, cb, ctx, deadl
         if (_sandhi_sb_len(body_sb) > _SANDHI_DL_WORK_CAP) { err = SANDHI_ERR_PROTOCOL; break; }
         if (deadline_ms > 0 && clock_now_ms() >= deadline_ms) { err = SANDHI_ERR_TIMEOUT; break; }
         var n = _sandhi_conn_recv_dl(conn, scratch, _SANDHI_DL_READ_CHUNK, read_ms, deadline_ms);
-        if (n == 0 - _SANDHI_EAGAIN) { err = SANDHI_ERR_TIMEOUT; break; }
-        if (n < 0) { err = SANDHI_ERR_CONNECT; break; }
+        if (n < 0) { err = _sandhi_conn_recv_err_kind(n); break; }
         # Connection closed before the terminal 0-chunk — truncated.
         if (n == 0) { err = SANDHI_ERR_PROTOCOL; break; }
         var ap = _sandhi_sb_append(body_sb, scratch, n);
@@ -302,19 +305,24 @@ fn _sandhi_dl_stream_chunked_a(a, conn, body_sb, scratch, status, cb, ctx, deadl
 # time, until the decoder needs more bytes. SANDHI_OK, -1 when the sink
 # stopped the download, or the error: PROTOCOL for malformed framing (1.9.12
 # P1: refused, never decoded on), INTERNAL for no memory or a sink error.
+#
+# 1.14.1 — the bytes decoded ahead of malformed framing reach the sink before
+# the download ends PROTOCOL, as they do when the framing arrives in a later
+# read. Through 1.14.0 what the same read decoded was dropped, so
+# bytes_written depended on how the bytes were segmented (STREAM-3).
 fn _sandhi_dl_drain_decoded(body_sb, chunk_state, decoded, cb, ctx, written_cell): i64 {
     loop {
         store64(decoded + SANDHI_SB_OFF_LEN, 0);
         var b0 = _sandhi_sb_len(body_sb);
         var d = _sandhi_stream_decode_chunked_into(body_sb, chunk_state, decoded);
-        if (d == 0 - 1) { return SANDHI_ERR_PROTOCOL; }
-        if (d < 0) { return SANDHI_ERR_INTERNAL; }
+        if (d == 0 - 2) { return SANDHI_ERR_INTERNAL; }
         var dlen = _sandhi_sb_len(decoded);
         if (dlen > 0) {
             var v = _sandhi_dl_emit(cb, ctx, _sandhi_sb_ptr(decoded), dlen, written_cell);
             if (v == 0) { return 0 - 1; }
             if (v < 0)  { return SANDHI_ERR_INTERNAL; }
         }
+        if (d < 0) { return SANDHI_ERR_PROTOCOL; }
         if (_sandhi_chunk_done(chunk_state) == 1) { return SANDHI_OK; }
         if (_sandhi_sb_len(body_sb) == b0) { return SANDHI_OK; }
     }
@@ -349,8 +357,7 @@ fn _sandhi_dl_stream_plain_a(a, conn, body_sb, scratch, status, cb, ctx, deadlin
             return _sandhi_dl_result_a(a, status, load64(&written), SANDHI_ERR_TIMEOUT, 0);
         }
         var n = _sandhi_conn_recv_dl(conn, scratch, _SANDHI_DL_READ_CHUNK, read_ms, deadline_ms);
-        if (n == 0 - _SANDHI_EAGAIN) { return _sandhi_dl_result_a(a, status, load64(&written), SANDHI_ERR_TIMEOUT, 0); }
-        if (n < 0) { return _sandhi_dl_result_a(a, status, load64(&written), SANDHI_ERR_CONNECT, 0); }
+        if (n < 0) { return _sandhi_dl_result_a(a, status, load64(&written), _sandhi_conn_recv_err_kind(n), 0); }
         if (n == 0) {
             # 1.9.12 P1 — EOF is only "the end" for a CLOSE-DELIMITED body.
             #

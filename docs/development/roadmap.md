@@ -60,11 +60,6 @@ is currently **cyrius 6.7.18** (since 1.14.0; the full trail is in `state.md`).
     slow client holds the loop for up to `request_ms` (a refused one for the 1 s drain, a
     non-reading one for `idle_ms`). Park non-blocking reads and writes on the runtime's
     epoll fd with a per-task timer.
-  - **An MCP stream answered with `application/json`** (`src/http/stream.cyr`,
-    `src/rpc/mcp.cyr`; S7-17, P2). Streamable HTTP lets a server answer a POST with one
-    JSON object instead of an event stream; `sandhi_rpc_mcp_stream` then hands the callback
-    nothing. Deliver such a body as one event (its data the body), bounded by
-    `max_response_bytes`.
   - **The pool keeps an emptied route** (`src/http/pool.cyr`; S3-16, P3). Stale conns are
     now reaped on every route, but a route's key (the pool's allocator) and vector (the
     global heap) stay for the pool's life: about 150-300 B per distinct host. Deleting the
@@ -86,15 +81,95 @@ is currently **cyrius 6.7.18** (since 1.14.0; the full trail is in `state.md`).
     ends it. Read the stream incrementally and stop at the matching response event.
   - **mDNS lookups bind 5353 beside the resident responder** (`src/discovery/local.cyr`;
     found by the 1.14.1 review). With `SO_REUSEADDR` the kernel may hand a unicast datagram
-    meant for avahi / systemd-resolved to sandhi's socket during its 500 ms window. Weigh
-    one-shot queries from an ephemeral port (RFC 6762 §5.1, answered by unicast) against
-    the QU/QM behaviour the rows pin.
+    meant for avahi / systemd-resolved to sandhi's socket during its 500 ms window, and two
+    QU lookups run at once from two threads of one process share a `SO_REUSEPORT` group on
+    5353, so a unicast reply reaches only one of them and the other misses (since 1.6.12).
+    Weigh one-shot queries from an ephemeral port (RFC 6762 §5.1, answered by unicast)
+    against the QU/QM behaviour the rows pin.
+  - **`sandhi_server_find_header` returns the RFC 9110 field value**
+    (`src/server/mod.cyr`, `fuzz/server_request.fcyr`; the remainder of the 1.14.1 review's
+    SERVER-3, P3). The server's own reads (Expect, Transfer-Encoding, Content-Length) use the
+    RFC 9110 §5.5 value since 1.14.1, but the public lookup keeps its documented one: leading
+    SP and a trailing CR trimmed, so a leading HTAB or trailing whitespace reaches the copy.
+    Return `_hsv_header_span`'s value, and move the fuzz harness's `_ref_find_header_a` with
+    it; consumer-visible, so it gets its own CHANGELOG line.
+  - **Pooled servers keep their per-start records** (`src/server/mod.cyr`; the remainder of
+    the 1.14.1 review's SERVER-1, P3). Since 1.14.1 every serve loop gives its request buffer
+    and arenas back, but `run_pooled` and `run_pooled_tls` still take, on each start, their
+    start slots (8 B a worker), worker args (72 or 104 B each), the handoff channel, the peer
+    table (with `max_conns_per_peer`) and the 16-byte accept state from the global heap,
+    plus lib/thread's per-thread control blocks: about 4.6 KB per start of a 4-worker pool.
+    Freeing them needs the accept loop to wait for its workers to exit, which is S2-10's
+    wait (below); `run_async`'s peer table (only with `max_conns_per_peer`) goes with it.
+  - **A TLS failure under a deadline reads as a timeout** (`src/http/client.cyr`,
+    `src/http/pool.cyr`; found by the 1.14.1 review, P3, unchanged since 1.14.0). The
+    elapsed check that turns a TLS read or write failing after its armed `SO_RCVTIMEO` /
+    `SO_SNDTIMEO` into `SANDHI_ERR_TIMEOUT` also catches a slow but live transfer under a
+    TLS deadline that then fails for another reason (a reset mid-upload): that reads
+    TIMEOUT, not CONNECT. The buffered, stream, download and `_auto` h2 paths have it, and
+    since 1.14.1 the manual h2 verbs on a connection a promotion built. Apply the check only
+    when no TLS deadline was armed.
+  - **A TLS handshake whose socket fails after lasting its timeout reads as a timeout**
+    (`src/http/conn.cyr`, `_sandhi_conn_hs_err`; found by the 1.14.1 review, P3). With no
+    `total_ms`, a native handshake that fails on its socket (`TLS_ERR_IO`) is
+    `SANDHI_CONN_OPEN_TIMEOUT` / `SANDHI_ERR_TIMEOUT` once it has lasted the sooner of
+    `read_ms` and `write_ms`. The TLS layer reports an expired `SO_RCVTIMEO` /
+    `SO_SNDTIMEO` as `TLS_ERR_IO`, the same as a reset, so a slow handshake the peer then
+    resets reads TIMEOUT, and with `write_ms` far below `read_ms` a reset or signal after
+    `write_ms` does too. The no-deadline read and write check above has the same shape.
+    Needs the TLS layer to report an expired socket timeout apart from a dead socket
+    (stdlib ask 9).
+  - **TLS refusals the client cannot read yet** (`src/http/conn.cyr`, `src/http/pool.cyr`,
+    `src/http/h2/dispatch.cyr`; found by the 1.14.1 review, P3). When stdlib ask 12 lands, a
+    TLS 1.3 client-certificate refusal whose server resets the connection before the
+    request's write reads `SANDHI_ERR_TLS` too (today CONNECT, retried). Also ask a failed
+    TLS write what failed, as reads do since 1.14.1: a TLS-layer OOM on a write still reads
+    CONNECT, on a read TLS. And make the h2 `_auto` promotion return a TLS refusal at once,
+    as it does a TIMEOUT: it falls back to an HTTP/1.1 handshake into the same refusal, as it
+    always has for a refused handshake.
+  - **A manual h2 verb's timeout on a TLS connection you built reads as CONNECT**
+    (`src/http/h2/conn.cyr`; found by the 1.14.1 review, P3). When the caller set the
+    socket's own timeout and no `_auto` request has used the connection, sandhi does not
+    know that timeout, so a TLS read or write it ends is `SANDHI_ERR_CONNECT` (1.14.0:
+    PROTOCOL; plaintext: TIMEOUT). Needs a socket-timeout getter (stdlib ask 9), or a verb
+    that tells sandhi the connection's timeouts (new surface: wait for a consumer ask).
+  - **A redirect whose `Location` cannot be resolved for lack of memory is not followed**
+    (`src/http/client.cyr`, `src/http/download.cyr`; P3, unchanged since 1.14.0, the
+    outcome S4-03 accepted). In a tight `_a` arena the 3xx is returned as it came: the
+    buffered client returns it `SANDHI_OK`, the download `SANDHI_ERR_REMOTE` with the 3xx
+    status, neither distinguishable from an unusable `Location`. Make
+    `_sandhi_resolve_location_a` tell an allocation failure from "no URL", and fail
+    `SANDHI_ERR_INTERNAL`.
+  - **A URL host the client accepts but a server must refuse** (`src/http/url.cyr`; P3,
+    unchanged since 1.14.0). `_sandhi_url_host_byte_ok` admits host bytes outside RFC 3986
+    reg-name (`"` `<` `>` `\` `^` `` ` `` `{` `|` `}`, a `%` not followed by two hex digits,
+    and non-ASCII), so such a URL produces a `Host` value a conforming server (sandhi's
+    included, since 1.14.1) answers 400. Refuse those at parse (`SANDHI_ERR_PARSE`); an
+    internationalized name is sent in its `xn--` form.
+  - **A 408 over TLS when the server's idle wait times out** (`src/server/mod.cyr`; parity,
+    optional). Since 1.14.1 the readiness wait before a TLS read leaves the session sound,
+    so the server could answer 408 as it does over plaintext; today it closes with a TLS
+    close_notify and no HTTP answer, as documented.
+  - **h2 response-side memory exhaustion reads as PROTOCOL** (`src/http/h2/frame.cyr`,
+    `src/http/h2/response.cyr`; found by the 1.14.1 review, P3, unchanged since 1.14.0).
+    Since 1.14.1 running out of memory while an h2 request is built is
+    `SANDHI_ERR_INTERNAL`, but the reader's frame scratch growing (`_h2_recv_frame_sc`)
+    still answers `_SANDHI_H2_ERR_TRUNCATED`, which the exchange reports as PROTOCOL, and
+    the frame-level `sandhi_h2_conn_send_frame_a` / `_recv_frame_a` answer TRUNCATED on
+    OOM too. Map those to the OOM sentinel so every allocation failure reads INTERNAL.
   - **New surface, held for a consumer ask** (CLAUDE.md: small and earned surface; listed so
     they are not lost): `sandhi_sse_event_data_len` for SSE data holding a NUL (S6-14; the
-    data is a NUL-terminated string, cut at a NUL); a per-lookup allocator for discovery,
-    `sandhi_resolver_lookup_a` / `sandhi_discovery_chain_resolve_a` (S7-20; the `_a`
-    resolvers keep each lookup's results in the resolver's allocator); and a way for a
-    pooled server's caller to wait for its in-flight workers after a stop (S2-10).
+    data is a NUL-terminated string, cut at a NUL, and so is the one event an MCP stream
+    makes of an `application/json` answer since 1.14.1); a send for the lower-level h2 pair
+    that carries the response reader (`sandhi_h2_request_send_a` +
+    `sandhi_h2_response_recv_a` still stop a request body at a 1xx or at a final response
+    that streams before the body ends, and count the WINDOW_UPDATEs that return the body's
+    window toward the 1,000-frame cap, because no reader state crosses the two calls;
+    `sandhi_h2_request_a` and the `_auto` verbs are fixed in 1.14.1); a per-lookup
+    allocator for discovery, `sandhi_resolver_lookup_a` /
+    `sandhi_discovery_chain_resolve_a` (S7-20; the `_a` resolvers keep each lookup's
+    results in the resolver's allocator); and a way for a pooled server's caller to wait
+    for its in-flight workers after a stop (S2-10).
 
 ## 1.15.x — Proposals: client egress
 
@@ -173,14 +248,26 @@ move a sandhi pin.
 ## Blocked on another repo (no line until it moves)
 
 - **Stdlib asks from the 1.14.1 audit** ([`issues/2026-12-07-stdlib-asks-from-the-1-14-1-audit.md`](issues/2026-12-07-stdlib-asks-from-the-1-14-1-audit.md)).
-  Six stdlib verbs sandhi must not reimplement: a DNS lookup with a deadline on Windows
-  (`total_ms` does not bound DNS there, S4-25); `net_conf_scan` / `net_is_localhost` public
-  and an IPv6 text parser (sandhi calls the private scanners and carries its own parser
-  meanwhile); a timed lock or trylock (closes the h2 shared-conn wait's last window); an
-  allocation-failure hook for `fl_alloc` and `vec` (gives S5-19(b) a regression row); an
-  atomic `thread_local_alloc`; and an inactivity timeout for native TLS I/O beside its
-  deadline (so `read_ms` / `write_ms` also apply over TLS when `total_ms` is set). Each
-  takes a patch on the open line once its cyrius release ships.
+  Twelve stdlib verbs sandhi must not reimplement: a DNS lookup with a deadline on Windows
+  (`total_ms` does not bound DNS there, S4-25); `net_conf_scan` / `net_is_localhost` public,
+  with an IPv6 nameserver mode, and an IPv6 text parser (sandhi calls the private scanners
+  and carries its own IPv6 scan and parser meanwhile); a timed lock or trylock (the h2
+  shared-conn wait then blocks instead of polling); an allocation-failure hook for
+  `fl_alloc` and `vec` (gives S5-19(b) a regression row); an atomic `thread_local_alloc`; an
+  inactivity timeout for native TLS I/O beside its deadline (so `read_ms` / `write_ms` also
+  apply over TLS when `total_ms` is set); a `sock_bind` that allocates nothing (16 B per
+  bind today); an arena that can give its memory back (sandhi keeps idle serve-loop
+  arenas on a reuse list meanwhile); getters for a socket's `SO_RCVTIMEO` /
+  `SO_SNDTIMEO` (so the public conn helpers and the manual h2 verbs can bound an EINTR retry
+  or classify a timeout they did not arm); native TLS reads and writes, and a non-blocking
+  connect, that retry a call a signal interrupts (today one fails the session, the TLS
+  handshake included: an HTTPS request with `read_ms` and no `total_ms` fails CONNECT when
+  the process is stopped and continued, and a connect a signal handler interrupts fails
+  CONNECT); a hashmap lookup
+  that returns the stored key (the h2 pool calls the private `_map_lookup` meanwhile); and a
+  TLS write that fails without losing the alert the peer sent before resetting (a TLS 1.3
+  client-certificate refusal then reads TLS, not CONNECT). Each takes a patch on the open
+  line once its cyrius release ships.
 - **Daimon resolver context: auth token + timeouts** (`src/discovery/daimon.cyr`).
   The resolver ctx reserves a +8 slot (held 0) for an auth token / per-request
   timeouts, but daimon's registry contract defines no auth surface, and its

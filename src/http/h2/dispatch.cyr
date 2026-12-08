@@ -107,18 +107,52 @@ fn _h2_full_path_a(a, u): i64 {
     return fp;
 }
 
-# Wait, until the deadline `dl`, for no exchange to hold the conn `c` (its
-# in-exchange flag clear): 0, or -1 once `dl` has passed. lib/sync.cyr has no
-# timed lock, so a request with a deadline polls the flag (every 1 ms, then
-# every 4 ms) rather than block in the lock behind another request's
-# exchange for as long as that one takes. 1.14.1 (S5-06)
-fn _h2_conn_wait_idle(c, dl): i64 {
-    var n = 0;
-    while (load64(c + SANDHI_H2_CONN_OFF_IN_EXCH) != 0) {
-        if (clock_now_ms() >= dl) { return 0 - 1; }
-        if (n < 16) { sleep_ms(1); } else { sleep_ms(4); }
-        n = n + 1;
+# Admit an exchange to the conn `c`: take its in-exchange flag
+# (`SANDHI_H2_CONN_OFF_IN_EXCH`), the ticket every exchange holds while it
+# uses the conn, from 0 to 1 by compare-and-swap, and its lock. 0 with both
+# held, or -1 once the deadline `dl` (clock_now_ms(); 0 = none) has passed
+# without the ticket. lib/sync.cyr has no timed lock, so an exchange with a
+# deadline polls for the ticket (every 1 ms, then every 4 ms), and takes the
+# lock only once it holds it; one without a deadline blocks in the lock as
+# before, and holds it only if the ticket is free, else gives it up and
+# tries again 1 ms later. So no exchange holds the lock without the ticket
+# for longer than that look, and an exchange with a deadline never waits in
+# the lock behind another's exchange. `_h2_conn_release` gives both back.
+#
+# 1.14.1 (S5-06, H2-3) — the first cut of 1.14.1 polled for the flag to be
+# clear and then blocked in the lock, but the flag was set only by the lock's
+# holder: an exchange that took the lock in between (one with no deadline,
+# which went to the lock directly, or another poller) was waited out whole,
+# however long it took, and the request failed as TIMEOUT that much past its
+# total_ms. What it costs an exchange with no deadline: when one with a
+# deadline took the ticket first, it sleeps 1 ms and looks again (it then
+# blocks in the lock while that exchange runs).
+fn _h2_conn_admit(c, dl): i64 {
+    var t = c + SANDHI_H2_CONN_OFF_IN_EXCH;
+    if (dl > 0) {
+        var n = 0;
+        while (atomic_cas(t, 0, 1) == 0) {
+            if (clock_now_ms() >= dl) { return 0 - 1; }
+            if (n < 16) { sleep_ms(1); } else { sleep_ms(4); }
+            n = n + 1;
+        }
+        _sandhi_h2_conn_lock(c);
+        return 0;
     }
+    loop {
+        _sandhi_h2_conn_lock(c);
+        if (atomic_cas(t, 0, 1) == 1) { return 0; }
+        _sandhi_h2_conn_unlock(c);
+        sleep_ms(1);
+    }
+    return 0;
+}
+
+# Give back what `_h2_conn_admit` took: the ticket first, so an exchange the
+# unlock wakes in the lock finds it free.
+fn _h2_conn_release(c): i64 {
+    atomic_store(c + SANDHI_H2_CONN_OFF_IN_EXCH, 0);
+    _sandhi_h2_conn_unlock(c);
     return 0;
 }
 
@@ -152,14 +186,30 @@ fn _h2_exchange_deadline(tm): i64 {
 # 1.14.1:
 #   - The deadline is taken before the lock, so the time spent waiting for
 #     another exchange on the conn is the request's (S5-06): the wait ends
-#     at the deadline (`_h2_conn_wait_idle`), and a request that finds it
+#     at the deadline (`_h2_conn_admit`), and a request that finds it
 #     spent fails as TIMEOUT without writing. Through 1.14.0 a request queued
 #     behind a slow exchange started its total_ms when it got the conn.
+#   - The response reader's state is set up before the request is sent, and
+#     the sender feeds it what it reads while the body waits for window, so
+#     the body goes on past a 1xx, a response still streaming, or a graceful
+#     GOAWAY that covers the stream (H2-1).
 #   - A write that fails retires the conn (S5-03), and so do a refused
 #     stream (REFUSED_STREAM) and spent stream ids (S5-14, S5-09).
 #   - What the request's fate says about a retry is reported: not sent, not
 #     processed (RFC 9113 §8.7), the connection failing under it, or a frame
 #     of its stream arriving (S5-08, S5-09).
+#   - The connection failing while the body is still being sent, after the
+#     answer began (a 1xx, or a final response still streaming), is
+#     PROTOCOL, as when it fails once the body is sent (`_h2_rx_fail_code`):
+#     through the second cut of 1.14.1 the sender's failed read or write
+#     reported CONNECT there (R3-H2-1), and a `_retry` verb sent an
+#     idempotent request again after its answer had begun.
+#   - An exchange without timeouts of its own (the manual verb) first sets
+#     the socket's back to the conn's own (`_h2_conn_rw_restore`), and reads
+#     and writes under them, so one that fires is TIMEOUT over TLS too. Through
+#     1.14.0 it ran on the timeouts the conn's last `_auto` exchange had set,
+#     and since S5-06 on what that exchange's deadline still had at its
+#     last read or write, so it could time out that early.
 fn _sandhi_h2_exchange_ex_a(a, h2c, method, url, user_headers, body, body_len, tm, info_cell): i64 {
     store64(info_cell, 0);
     var u = sandhi_url_parse_a(a, url);
@@ -172,34 +222,45 @@ fn _sandhi_h2_exchange_ex_a(a, h2c, method, url, user_headers, body, body_len, t
     if (authority == 0 || full_path == 0) { return _sandhi_resp_err_a(a, SANDHI_ERR_INTERNAL); }
     var is_head = 0;
     if (streq(method, "HEAD") == 1) { is_head = 1; }
+    var max_body = _SANDHI_H2_BODY_CAP;
+    if (tm != 0) {
+        max_body = load64(tm + 24);
+        if (max_body <= 0) { max_body = _SANDHI_HTTP_RESP_BUF_SIZE; }
+    }
+    var rs[184];
+    if (_h2_rx_init_a(a, &rs, 0, max_body, is_head) != 0) { return _sandhi_resp_err_a(a, SANDHI_ERR_INTERNAL); }
     var dl = _h2_exchange_deadline(tm);
-    if (dl > 0 && _h2_conn_wait_idle(h2c, dl) < 0) { return _sandhi_resp_err_a(a, SANDHI_ERR_TIMEOUT); }
+    if (_h2_conn_admit(h2c, dl) < 0) { return _sandhi_resp_err_a(a, SANDHI_ERR_TIMEOUT); }
 
-    _sandhi_h2_conn_lock(h2c);
-    store64(h2c + SANDHI_H2_CONN_OFF_IN_EXCH, 1);
     if (_sandhi_h2_conn_usable(h2c) == 0) {
-        store64(h2c + SANDHI_H2_CONN_OFF_IN_EXCH, 0);
-        _sandhi_h2_conn_unlock(h2c);
+        _h2_conn_release(h2c);
         store64(info_cell, _SANDHI_H2X_NOT_SENT);
         return _sandhi_resp_err_msg_a(a, SANDHI_ERR_PROTOCOL,
           "h2: the connection was retired before the request was sent");
     }
     if (dl > 0 && clock_now_ms() >= dl) {
-        store64(h2c + SANDHI_H2_CONN_OFF_IN_EXCH, 0);
-        _sandhi_h2_conn_unlock(h2c);
+        _h2_conn_release(h2c);
         return _sandhi_resp_err_a(a, SANDHI_ERR_TIMEOUT);
     }
     if (tm != 0) { _h2_exchange_arm_dl(h2c, tm, dl); }
+    else { _h2_conn_rw_restore(h2c); }
     var st[8];
     var info[8];
     store64(&info, 0);
     var r = 0;
     var retire = 0;
-    var stream_id = _sandhi_h2_request_send_ex_a(a, h2c, method, scheme, full_path,
-      authority, user_headers, body, body_len, &st);
+    var stream_id = _h2_request_send_rs_a(a, h2c, method, scheme, full_path,
+      authority, user_headers, body, body_len, &st, &rs);
     var state = load64(&st);
     if (stream_id < 0) {
-        r = _sandhi_resp_err_a(a, _h2_send_err_kind(stream_id));
+        if (stream_id == _SANDHI_H2_ERR_IO && (load64(&rs + _H2RX_INFO) & _SANDHI_H2X_STREAM_SEEN) != 0) {
+            # The answer had begun while the body waited: the conn failing
+            # cut it short, which the reader reports as PROTOCOL.
+            _h2_rx_fail_code(&rs, stream_id);
+            r = _h2_rx_finish_a(a, &rs);
+        } else {
+            r = _sandhi_resp_err_a(a, _h2_send_err_kind(stream_id));
+        }
         if (stream_id == _SANDHI_H2_ERR_HDR_LIST) {
             r = _sandhi_resp_err_msg_a(a, SANDHI_ERR_PROTOCOL,
               "h2: the header list exceeds the peer's SETTINGS_MAX_HEADER_LIST_SIZE");
@@ -213,13 +274,10 @@ fn _sandhi_h2_exchange_ex_a(a, h2c, method, url, user_headers, body, body_len, t
             r = _sandhi_resp_err_msg_a(a, SANDHI_ERR_PROTOCOL, "h2: the connection's stream ids are spent");
         }
         if (stream_id == _SANDHI_H2_ERR_IO) { store64(&info, load64(&info) | _SANDHI_H2X_CONN_FAILED); }
+        # What the reader learned while the body waited (a 1xx: the answer began).
+        store64(&info, load64(&info) | load64(&rs + _H2RX_INFO));
     } else {
-        var max_body = _SANDHI_H2_BODY_CAP;
-        if (tm != 0) {
-            max_body = load64(tm + 24);
-            if (max_body <= 0) { max_body = _SANDHI_HTTP_RESP_BUF_SIZE; }
-        }
-        r = _h2_response_recv_ex_a(a, h2c, stream_id, max_body, is_head, &info);
+        r = _h2_response_recv_rs_a(a, h2c, &rs, &info);
         var ek = sandhi_http_err_kind(r);
         if (ek != SANDHI_OK) {
             if (ek != SANDHI_ERR_REMOTE || sandhi_h2_conn_goaway_received(h2c) == 1
@@ -245,10 +303,9 @@ fn _sandhi_h2_exchange_ex_a(a, h2c, method, url, user_headers, body, body_len, t
     store64(h2c + SANDHI_H2_CONN_OFF_EXCH_READ_MS, 0);
     store64(h2c + SANDHI_H2_CONN_OFF_EXCH_WRITE_MS, 0);
     store64(h2c + SANDHI_H2_CONN_OFF_EXCH_DEADLINE, 0);
-    store64(h2c + SANDHI_H2_CONN_OFF_IN_EXCH, 0);
     var doomed = 0;
     if (retire == 1) { doomed = _sandhi_h2_conn_detach_locked(h2c); }
-    _sandhi_h2_conn_unlock(h2c);
+    _h2_conn_release(h2c);
     if (doomed != 0) { sandhi_conn_close(doomed); }
     store64(info_cell, load64(&info));
     return r;
@@ -262,7 +319,9 @@ fn _h2_exchange_arm(h2c, tm): i64 {
     return _h2_exchange_arm_dl(h2c, tm, _h2_exchange_deadline(tm));
 }
 
-# The same with the deadline `dl` already worked out. 1.14.1
+# The same with the deadline `dl` already worked out. 1.14.1 — the socket's
+# own timeouts, when sandhi did not know them (a conn a caller built), are
+# none from here on (`_h2_conn_rw_restore`): these replace them.
 fn _h2_exchange_arm_dl(h2c, tm, dl): i64 {
     var conn = sandhi_h2_conn_underlying(h2c);
     var fd = sandhi_conn_fd(conn);
@@ -273,11 +332,16 @@ fn _h2_exchange_arm_dl(h2c, tm, dl): i64 {
     store64(h2c + SANDHI_H2_CONN_OFF_EXCH_READ_MS, read_ms);
     store64(h2c + SANDHI_H2_CONN_OFF_EXCH_WRITE_MS, write_ms);
     store64(h2c + SANDHI_H2_CONN_OFF_EXCH_DEADLINE, dl);
+    if (load64(h2c + _SANDHI_H2_CONN_OFF_OWN_READ_MS) < 0) {
+        store64(h2c + _SANDHI_H2_CONN_OFF_OWN_READ_MS, 0);
+        store64(h2c + _SANDHI_H2_CONN_OFF_OWN_WRITE_MS, 0);
+    }
     return 0;
 }
 
 # The response error kind for a request-send sentinel: TIMEOUT, CONNECT for
-# a failed write (1.14.1; it was PROTOCOL, S5-07), else PROTOCOL.
+# a failed write (1.14.1; it was PROTOCOL, S5-07), INTERNAL when memory ran
+# out building the request (1.14.1), else PROTOCOL.
 fn _h2_send_err_kind(code): i64 {
     return _h2_err_kind(code);
 }
@@ -323,9 +387,10 @@ fn sandhi_h2_request(h2c, method, url, user_headers, body, body_len): i64 {
 #     the pool's 1.1 slot via `_sandhi_pool_put` and return 0. The
 #     1.1 path immediately below picks it up via `_sandhi_pool_take`
 #     — no wasted handshake.
-#   - Open failed (DNS / connect / TLS) → return 0; the 1.1 path
+#   - Open failed (connect / TLS) → return 0; the 1.1 path
 #     opens its own conn and reports the same error from
-#     `_sandhi_http_do`'s usual classification.
+#     `_sandhi_http_do`'s usual classification. On a failed lookup or
+#     a timeout `_sandhi_http_auto_once_a` returns at once (1.14.1).
 #
 # No-pool requests skip this path entirely. h2's preface + SETTINGS +
 # ACK roundtrips don't pay back on a single request — without a pool
@@ -415,16 +480,18 @@ fn _h2_route_keyable(host, port, tls): bool {
 # 1 when an h2 exchange that failed with response `r` and the flags `info`
 # may be sent once more on another conn: nothing of it was sent, or the
 # peer says it did not process it (RFC 9113 §8.7), or, for an idempotent
-# method (`idem`) on a reused conn, the conn failed before any of the
-# answer arrived — the rule the HTTP/1.1 path's stale-conn retry keeps
-# (1.14.0). Never after a timeout. 1.14.1
+# method (`idem`) on a reused conn, the conn failed or the TLS layer refused
+# (a TLS here is a refused read: the exchange opens nothing) before any of
+# the answer arrived — the rule the HTTP/1.1 path's stale-conn retry keeps
+# (1.14.0; the refusal since R11-TLS-1, when it stopped reading as the conn
+# failing). Never after a timeout. 1.14.1
 fn _h2_retry_ok(r, info, reused, idem): bool {
     var ek = sandhi_http_err_kind(r);
     if (ek == SANDHI_OK || ek == SANDHI_ERR_TIMEOUT) { return false; }
     if ((info & _SANDHI_H2X_NOT_SENT) != 0) { return true; }
     if ((info & _SANDHI_H2X_UNPROCESSED) != 0) { return true; }
-    if ((info & _SANDHI_H2X_CONN_FAILED) != 0 && (info & _SANDHI_H2X_STREAM_SEEN) == 0
-      && reused == 1 && idem == 1) {
+    if (((info & _SANDHI_H2X_CONN_FAILED) != 0 || ek == SANDHI_ERR_TLS)
+      && (info & _SANDHI_H2X_STREAM_SEEN) == 0 && reused == 1 && idem == 1) {
         return true;
     }
     return false;
@@ -519,8 +586,12 @@ fn _sandhi_http_auto_once_a(a, method, url, user_headers, body, body_len, opts, 
                       && _h2_route_keyable(host, port, tls) == 1) {
                         var pe[8];
                         h2c = _h2_promote_dl_a(a, u, method, opts, host, port, pool, seed, deadline, &pe);
-                        if (h2c == 0 && load64(&pe) == SANDHI_ERR_TIMEOUT) {
-                            return _sandhi_resp_err_a(a, SANDHI_ERR_TIMEOUT);
+                        # 1.14.1 — a failed lookup is the answer too: the 1.1 path would
+                        # ask the same resolver again, doubling a DNS black hole's
+                        # 10 s (R13-CROSS-1).
+                        if (h2c == 0 && (load64(&pe) == SANDHI_ERR_TIMEOUT
+                            || load64(&pe) == SANDHI_ERR_DISCOVERY)) {
+                            return _sandhi_resp_err_a(a, load64(&pe));
                         }
                     }
                     if (h2c == 0) { break; }

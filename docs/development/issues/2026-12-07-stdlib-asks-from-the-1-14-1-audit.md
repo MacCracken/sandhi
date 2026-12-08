@@ -1,4 +1,4 @@
-# Six stdlib gaps the 1.14.1 audit could not close from sandhi's side — routed upstream (1.14.1)
+# Twelve stdlib gaps the 1.14.1 audit could not close from sandhi's side — routed upstream (1.14.1)
 
 **Status:** 🟡 **OPEN, routed upstream** (none is a sandhi defect to patch here: each needs a
 stdlib primitive sandhi must not reimplement). Found 2026-12-07 by the 1.14.1 P(-1) audit, against
@@ -8,8 +8,8 @@ cyrius **6.7.18** (`lib/` resolved by `cyrius deps` from the pin).
 under each item.
 
 sandhi composes the stdlib's primitives and does not fork them (CLAUDE.md, *Compose, don't
-reimplement*). These five came up where the right fix is a stdlib verb. They are filed together
-because one cyrius slot can take them; each is independent. (Five came from the audit; the sixth
+reimplement*). These came up where the right fix is a stdlib verb. They are filed together
+because one cyrius slot can take them; each is independent. (Five came from the audit; the rest
 from the review of its repairs.)
 
 ## 1. A DNS lookup that takes a deadline on Windows (`lib/net.cyr`)
@@ -32,16 +32,29 @@ reads the first IPv4 nameserver of `/etc/resolv.conf`, by calling the stdlib's *
 them. A private name can change without notice. lib/net.cyr has no IPv6 text-form parser, so
 sandhi carries a small one (`_sandhi_net_parse_ipv6`, src/net/resolve.cyr) for IPv6 literal URLs.
 
-**Ask:** make the two scanners public under stable names, and add an IPv6 text parser
-(`net_parse_ipv6(text, out16)`); sandhi then drops its parser and the private calls.
+`_net_conf_scan` yields IPv4 nameservers only. So that a resolv.conf listing only IPv6
+nameservers (an IPv6-only network's RDNSS, a container's IPv6 DNS) is still used, sandhi 1.14.1
+carries its own scan of the same loop for `nameserver <IPv6>` (`_sandhi_resolve_nameserver6_in`,
+`_sandhi_resolve_ns6_line`) and queries that nameserver over UDP/IPv6. A scoped link-local
+nameserver (`fe80::1%eth0`) is refused: `_net_sa6_fill` carries no `sin6_scope_id`.
 
-## 3. A timed lock or trylock (`lib/sync.cyr`)
+**Ask:** make the two scanners public under stable names, with an IPv6 (or both-family) mode for
+the nameserver scan; add an IPv6 text parser (`net_parse_ipv6(text, out16)`); and, for link-local
+nameservers, a scope-carrying `sockaddr_in6` builder with `if_nametoindex`. sandhi then drops its
+parser, its IPv6 scan and the private calls.
 
-An `_auto` request that shares a pooled h2 connection waits for it under `total_ms` by polling the
-connection's in-exchange flag, then takes its mutex (`_h2_conn_wait_idle`,
-src/http/h2/dispatch.cyr). A waiter that sees the connection free and then loses the mutex to
-another thread waits for that thread's whole exchange, past its own deadline. Closing the window
-needs `mutex_timedlock(m, deadline)` or `mutex_trylock(m)`; lib/sync.cyr has only `mutex_lock`.
+## 3. A timed lock or trylock (`lib/sync.cyr`) — no longer needed for correctness
+
+An `_auto` request that shares a pooled h2 connection waits for it under `total_ms`. In the first
+1.14.1 build it polled the connection's in-exchange flag and then took its mutex, so a waiter that
+lost the mutex to another thread waited out that thread's whole exchange, past its own deadline.
+The review of 1.14.1 closed that in sandhi (`_h2_conn_admit`, src/http/h2/dispatch.cyr): the flag
+is an admission ticket taken by compare-and-swap before the mutex, so an exchange with a deadline
+never waits in the mutex behind another exchange. What is left is cost: such an exchange polls the
+ticket every 1 to 4 ms while the connection is busy.
+
+**Ask:** `mutex_timedlock(m, deadline)` or `mutex_trylock(m)`; lib/sync.cyr has only `mutex_lock`.
+With either, a deadline exchange blocks instead of polling.
 
 ## 4. An allocation-failure hook in `lib/freelist.cyr` and `vec` growth
 
@@ -79,8 +92,125 @@ says so.
 **Ask:** an idle timeout on the ctx (`tls_set_idle_timeout(ctx, ms)`), re-armed whenever bytes move,
 applied with the deadline in `_tn_wait`; or a `tls_pending(ctx)` accessor (held plaintext), so the
 caller can wait for readiness itself. sandhi then honours `read_ms` / `write_ms` under `total_ms` too.
-**sandhi meanwhile:** with `total_ms` set, a TLS read or write is bounded by the deadline only
-(documented in `docs/guides/timeouts.md`).
+The same accessor would let the client pool tell a TLS conn holding plaintext past its response
+(a server that sent more than it framed, in the response's last record) from a clean one; today
+such bytes are read as the next request's answer.
+**sandhi meanwhile:** with `total_ms` set, a client TLS read or write is bounded by the deadline only
+(documented in `docs/guides/timeouts.md`). The server waits for readiness itself, up to `idle_ms`,
+before the handshake and before each read of a request, and arms only `request_ms` for the TLS call:
+that is sound there because its request loop never goes on with plaintext held in the TLS layer (a
+read that leaves some held fills the buffer and ends the loop). What only the ask closes on the
+server: a peer that stops in the middle of a record, in the middle of the handshake after its first
+byte, or after a record that carries no data (a 0-length application record, a KeyUpdate) inside one
+`tls_read` is bounded by `request_ms`, not `idle_ms`. On agnos, which has no poll, the server's TLS
+reads are bounded by `request_ms` alone, as in 1.14.0 (plaintext there has no idle bound either).
+
+## 7. `sock_bind` allocates its sockaddr on every call (`lib/net.cyr`)
+
+`sock_bind` builds its address with `sockaddr_in()`, an `alloc(16)` on the global heap that is
+never freed, so every bind, failed or not, keeps 16 bytes. A server restarted in a loop, or one
+retrying a busy port, grows the heap by 16 bytes a try. Since the review of 1.14.1 sandhi's serve
+loops keep nothing else per start (`run_opts`, `run_tls`, `run_async`), so these 16 bytes are what
+is left.
+
+**Ask:** fill the address into a stack buffer (as `_net_sa4_fill` can), so a bind allocates
+nothing.
+
+## 8. An arena that can give its memory back (`lib/alloc.cyr`)
+
+`arena_free` never returns an arena's chunks to the global heap. So that a serve loop gives its
+arenas back when it returns, sandhi 1.14.1 keeps each idle one on a process-wide list keyed by its
+capacity, for the next start to reuse (`_sandhi_server_arena_take` / `_give`,
+src/server/mod.cyr). For the same reason the daimon resolver's per-lookup scratch is a small
+Allocator over `fl_alloc` / `fl_free` (`_sandhi_daimon_scratch_*`, src/discovery/daimon.cyr), not a
+per-lookup arena.
+
+**Ask:** an arena backed by memory it can return (freelist- or mmap-backed), whose `arena_free`
+gives it back. sandhi then drops the list and the scratch allocator.
+
+## 9. A socket's timeouts, read back (`lib/net.cyr`)
+
+lib/net.cyr can set `SO_RCVTIMEO` / `SO_SNDTIMEO` (`sock_set_recv_timeout` /
+`sock_set_send_timeout`) but not read them. Two places in sandhi need the value they cannot see.
+On a plaintext conn the public `sandhi_conn_send_all` / `sandhi_conn_recv_all` make a send or
+receive a signal interrupted again with the socket's whole timeout (documented since 1.14.1, as
+TEMP_FAILURE_RETRY does), because they cannot re-arm only what is left.
+`sandhi_conn_recv_all_deadline` under a deadline does not need the value: it waits for the socket
+up to the deadline before each read. And a manual h2 verb on a TLS connection the
+caller built, whose socket timeout the caller set, reports that timeout as `SANDHI_ERR_CONNECT`:
+the TLS layer reports an expired socket timeout as an I/O error, and sandhi can only tell a timeout
+from a dead connection when it knows what was armed.
+
+**Ask:** `sock_get_recv_timeout(fd)` / `sock_get_send_timeout(fd)` (milliseconds, or -1), on every
+target. sandhi then bounds those retries and classifies those timeouts. Either way, native TLS
+reporting a read or write that its socket's timeout ended (-EAGAIN) apart from a dead socket
+(`TLS_ERR_IO`) would let sandhi drop the elapsed-time checks it uses meanwhile on TLS reads and
+handshakes, where a slow exchange the peer then resets reads as a timeout.
+
+## 10. Native TLS I/O, and the non-blocking connect, that survive a signal (`lib/tls_native_conn.cyr`, `lib/net.cyr`)
+
+With no ctx deadline, `_tn_io_read_full` and the blocking loop of `_tn_io_write_all` treat a
+`read(2)` / `write(2)` that a signal interrupts (-EINTR) as a dead connection: they return
+`TLS_ERR_IO`, and the ctx is failed for good. On Linux a socket call with `SO_RCVTIMEO` /
+`SO_SNDTIMEO` set is never restarted after a stop/continue or a handler, so a signal during the
+TLS handshake, a read or a write of an HTTPS request with `read_ms` / `write_ms` and no
+`total_ms` (job control, a debugger) fails the session, and sandhi cannot survive it: by the time
+the error reaches it the session has failed. Since 1.14.1 sandhi reports it as
+`SANDHI_ERR_CONNECT`, which the `_retry` verbs retry: a failed handshake by the code the TLS
+layer recorded on the ctx (`TLS_ERR_IO`; through 1.14.0 every failed handshake read
+`SANDHI_ERR_TLS`, which they do not retry), a read or write as a failed one. A stream or a
+download fails the same way, `sandhi_conn_recv_all` / `sandhi_conn_send_all` on a TLS conn return
+-1, and `sandhi_conn_open_timed`'s handshake fails as `SANDHI_CONN_OPEN_CONNECT`. With a
+deadline the TLS layer waits in `_tn_wait`, which already retries EINTR, so `total_ms` requests
+survive. sandhi retries EINTR on plaintext since 1.14.1.
+
+The non-blocking connect has the same gap: `net_connect_sa_nb` (under `net_connect_nb` and
+`net_connect_nb6`) leaves its result `_NET_CONN_NB_ERR` when its `poll` for the connect's
+completion returns -EINTR, which it does whenever a signal handler runs during it (poll(2) is
+never restarted after a handler, `SA_RESTART` or not), so sandhi fails the open as
+`SANDHI_ERR_CONNECT` (retried by the `_retry` verbs) though the connect may still have been on
+its way. A stop and continue does not interrupt that poll (measured on Linux: a connect stopped
+and continued twice still runs to its 1.5 s `connect_ms`).
+
+**Ask:** retry -EINTR in `_tn_io_read_full` and `_tn_io_write_all` (as `_tn_wait` and
+`_tn_nb_write_all` do) instead of returning `TLS_ERR_IO`, and in `net_connect_sa_nb` poll again
+for what is left of `timeout_ms` instead of failing the connect.
+
+## 11. A hashmap lookup that returns the stored key (`lib/hashmap.cyr`)
+
+sandhi's h2 pool keys each route with a key record from the pool's own allocator, kept for the
+pool's life, and a store must reuse that record, not the key the caller built (the review of
+1.14.1 found a conn stored in two pools keying one pool's route with the other pool's record,
+R7-H2-1). lib/hashmap.cyr's public lookups return only the value (`map_get`, `map_has`), so
+sandhi calls the private `_map_lookup` (lib/hashmap.cyr:327) and reads the key at offset 0 of the
+entry it returns (`_h2_pool_entry_key`, src/http/h2/pool_glue.cyr). That depends on a private
+name and on the entry's layout. The pool closes (`sandhi_http_pool_close`, src/http/pool.cyr, and
+its h2 walk in pool_glue.cyr) read the same layout through the public `map_entries` / `map_cap`
+(key at +0, value at +8, state at +16, 24 bytes an entry), so that a close allocates nothing;
+`map_keys` allocates, and `map_iter` takes no context argument.
+
+**Ask:** `map_get_key(m, key)`: the key the map stores for `key`, or 0 (Rust's
+`HashMap::get_key_value` gives the same); and either the entry layout documented as part of
+`map_entries`' contract, or a walk that passes a context (`map_iter_ctx(m, fp, ctx)`). sandhi
+then drops the private call and the layout reads.
+
+## 12. A peer's alert lost behind a failed write (`lib/tls_native_conn.cyr`)
+
+A TLS 1.3 server that refuses the client's certificate sends its fatal alert
+(`certificate_required` or `bad_certificate`) after the client's handshake has completed, and
+closes. When it closes with the client's bytes still unread, its kernel resets the connection, and
+the client's next `tls_write` (the request) fails `TLS_ERR_IO` and fails the ctx. Every later
+`tls_read` then answers `TLS_ERR_IO`, and the alert is never read, although it arrived before the
+reset and is still in the socket's receive queue (Linux keeps queued data readable after a reset).
+The client reports a socket failure for what was the server's refusal: sandhi, which since 1.14.1
+classifies a failed read by the code the ctx recorded (an alert reads `SANDHI_ERR_TLS`), can only
+say `SANDHI_ERR_CONNECT` here, which the `_retry` verbs retry. Measured on loopback, cyrius 6.7.18:
+`tls_write` -12, then `tls_read` -12, in 5 of 5 tries.
+
+**Ask:** when a record write fails with `TLS_ERR_IO` on a CONNECTED ctx, read the records already
+queued on the socket without waiting before failing the ctx; when one opens to an alert, fail the
+ctx with `TLS_ERR_ALERT` instead, so a later `tls_read` reports it, as a read that met the alert
+would. (A stack whose reset discards the receive queue loses the alert either way.)
 
 ## Optional, likely moot: replacing libssl's trust store
 

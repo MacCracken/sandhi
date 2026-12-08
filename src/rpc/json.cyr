@@ -514,8 +514,10 @@ fn _sandhi_json_get_raw_a(a, body, path): i64 {
 }
 
 # The integer the leading digits of the range `r` (from the path walk)
-# spell, with an optional '-': 0 when there are none, or when they
-# overflow an i64 (1.14.1: they wrapped).
+# spell, with an optional '-': 0 when there are none, or when the number
+# falls outside the i64 range (1.14.1: it wrapped). The digits are summed
+# as a negative value, whose range holds i64::MIN, so -9223372036854775808
+# (which sandhi_json_add_int writes) reads back as itself.
 fn _sandhi_json_range_int(body, r): i64 {
     if (r == 0 - 1) { return 0; }
     var off = r >> 32;
@@ -530,13 +532,14 @@ fn _sandhi_json_range_int(body, r): i64 {
         var d = load8(body + off) - 48;
         if (d < 0 || d > 9) { off = end; }
         else {
-            if (v > 922337203685477580 || (v == 922337203685477580 && d > 7)) { return 0; }
-            v = v * 10 + d;
+            if (v < (0 - 922337203685477580) || (v == (0 - 922337203685477580) && d > 8)) { return 0; }
+            v = v * 10 - d;
             off = off + 1;
         }
     }
-    if (neg == 1) { return 0 - v; }
-    return v;
+    if (neg == 1) { return v; }
+    if (v == (0 - 9223372036854775807 - 1)) { return 0; }
+    return 0 - v;
 }
 
 # Extract an integer at the dotted path. Returns 0 if absent,

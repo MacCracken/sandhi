@@ -13,9 +13,10 @@
 # text/event-stream` — the transport requires a client to list both,
 # and the SDK servers answer 406 to anything less — and a unary call
 # answered with an event stream takes, as its response, the first
-# event whose data is the JSON-RPC response to its request id. Through
-# 1.14.0 a unary call accepted only application/json and the stream
-# only text/event-stream.
+# event whose data is the JSON-RPC response to its request id (failing
+# that, an error whose id is null: JSON-RPC 2.0 §5). Through 1.14.0 a
+# unary call accepted only application/json and the stream only
+# text/event-stream.
 
 # The Accept value of every MCP POST.
 var _SANDHI_MCP_ACCEPT = "application/json, text/event-stream";
@@ -86,42 +87,77 @@ fn _sandhi_mcp_is_sse(hr): bool {
     return false;
 }
 
+# 1 when the event data `d` is a JSON object whose `id` member is null.
+fn _sandhi_mcp_id_is_null(d): bool {
+    var n = strlen(d);
+    var v = _sandhi_json_path_value(d, n, "id");
+    if (v < 0) { return false; }
+    if (_sandhi_json_skip_value(d, n, v) != v + 4) { return false; }
+    if (memeq(d + v, "null", 4) == 1) { return true; }
+    return false;
+}
+
 # The JSON-RPC response to request `id` in the event-stream body `body`
-# (`blen` bytes): the data of the first event that is a JSON object with
-# that `id` and a `result` or `error` member, allocated from `a`, or 0
-# when there is none. An event the stream left unterminated at its end
-# still counts.
-fn _sandhi_mcp_sse_response_a(a, body, blen, id): i64 {
+# (`blen` bytes), allocated from `a`: the data of the first event that is a
+# JSON object with that `id` and a `result` or `error` member; else of the
+# first whose `id` is null and that carries an error envelope (`error.code`)
+# — JSON-RPC 2.0 §5: the server's error to a request whose id it could not
+# read; else 0. An event the stream left unterminated at its end still
+# counts. Stores SANDHI_ERR_INTERNAL at `err_cell` (and returns 0) when the
+# copy or the parse cannot be allocated, else SANDHI_OK.
+fn _sandhi_mcp_sse_response_a(a, body, blen, id, err_cell): i64 {
+    store64(err_cell, SANDHI_OK);
     if (body == 0 || blen <= 0) { return 0; }
     var buf = alloc_via(a, blen + 3);
-    if (buf == 0) { return 0; }
+    if (buf == 0) {
+        store64(err_cell, SANDHI_ERR_INTERNAL);
+        return 0;
+    }
     memcpy(buf, body, blen);
     store8(buf + blen, 10);
     store8(buf + blen + 1, 10);
     store8(buf + blen + 2, 0);
     var rem[8];
     var events = sandhi_sse_parse_a(a, buf, blen + 2, &rem);
-    if (events == 0) { return 0; }
+    if (events == 0) {
+        store64(err_cell, SANDHI_ERR_INTERNAL);
+        return 0;
+    }
+    var null_err = 0;
     var n = vec_len(events);
     var i = 0;
     while (i < n) {
         var d = sandhi_sse_event_data(vec_get(events, i));
-        if (d != 0 && sandhi_json_has_path_a(a, d, "id") == 1
-          && sandhi_json_get_int_a(a, d, "id") == id) {
-            if (sandhi_json_has_path_a(a, d, "result") == 1 || sandhi_json_has_path_a(a, d, "error") == 1) {
-                return d;
+        if (d != 0 && sandhi_json_has_path_a(a, d, "id") == 1) {
+            if (sandhi_json_get_int_a(a, d, "id") == id) {
+                if (sandhi_json_has_path_a(a, d, "result") == 1 || sandhi_json_has_path_a(a, d, "error") == 1) {
+                    return d;
+                }
+            } elif (null_err == 0 && _sandhi_mcp_id_is_null(d) == 1
+              && sandhi_json_has_path_a(a, d, "error.code") == 1) {
+                null_err = d;
             }
         }
         i = i + 1;
     }
-    return 0;
+    # A parse cut short by OOM consumed less than the whole body: the
+    # response may have been in the part it never read.
+    if (load64(&rem) < blen + 2) {
+        store64(err_cell, SANDHI_ERR_INTERNAL);
+        return 0;
+    }
+    return null_err;
 }
 
 # One MCP request/response: build the envelope, POST it with the MCP
 # Accept (and the caller's headers, only read), and wrap the answer — the
-# JSON body, or the matching event of an event-stream body — as a
-# JSON-RPC response. An event stream with no response to the request is
-# SANDHI_ERR_PROTOCOL.
+# JSON body, or the response event of an event-stream body
+# (`_sandhi_mcp_sse_response_a`) — as a JSON-RPC response, so a null-id
+# error event is SANDHI_ERR_REMOTE with its message, as the same answer in
+# a JSON body is. An event stream with no response to the request is
+# SANDHI_ERR_PROTOCOL, and one that could not be scanned for lack of memory
+# SANDHI_ERR_INTERNAL; either keeps the status and the raw event-stream
+# body for the caller to inspect.
 fn _sandhi_mcp_call_impl_a(a, endpoint_url, method_name, params_json, user_headers): i64 {
     if (endpoint_url == 0 || method_name == 0) { return _sandhi_rpc_fail_a(a, SANDHI_ERR_INTERNAL); }
     var idc[8];
@@ -134,9 +170,12 @@ fn _sandhi_mcp_call_impl_a(a, endpoint_url, method_name, params_json, user_heade
     var rbody = sandhi_http_body(hr);
     var rlen = sandhi_http_body_len(hr);
     if (_sandhi_mcp_is_sse(hr) == 1) {
-        rbody = _sandhi_mcp_sse_response_a(a, rbody, rlen, load64(&idc));
-        if (rbody == 0) { return _sandhi_rpc_resp_new_a(a, status, 0, 0, SANDHI_ERR_PROTOCOL, 0); }
-        rlen = strlen(rbody);
+        var sec[8];
+        var ev = _sandhi_mcp_sse_response_a(a, rbody, rlen, load64(&idc), &sec);
+        if (load64(&sec) != SANDHI_OK) { return _sandhi_rpc_resp_new_a(a, status, rbody, rlen, load64(&sec), 0); }
+        if (ev == 0) { return _sandhi_rpc_resp_new_a(a, status, rbody, rlen, SANDHI_ERR_PROTOCOL, 0); }
+        rbody = ev;
+        rlen = strlen(ev);
     }
     return _sandhi_rpc_wrap_body_a(a, status, rbody, rlen, SANDHI_RPC_DIALECT_JSONRPC);
 }
@@ -159,7 +198,8 @@ fn _sandhi_mcp_call_a(a, endpoint_url, method_name, params_json, user_headers): 
 # The response body is the full JSON-RPC response — caller navigates
 # `result.<field>` or `error.<field>` per protocol spec. When the
 # server answered with an event stream, the body is the data of the
-# event carrying the response.
+# event carrying the response; a stream carrying none is
+# SANDHI_ERR_PROTOCOL, its body the raw stream.
 fn sandhi_rpc_mcp_call_a(a, endpoint_url, method_name, params_json): i64 {
     return _sandhi_mcp_call_a(a, endpoint_url, method_name, params_json, 0);
 }
@@ -233,9 +273,18 @@ fn sandhi_rpc_mcp_error_message(resp): i64 {
 # strings are lent to the callback and valid until it returns (the stream
 # reuses their memory): copy what must outlive the call.
 #
-# A server may answer the POST with one application/json body instead
-# of a stream; the callback then sees no events. Use
-# sandhi_rpc_mcp_call for a request whose answer is a single response.
+# A server may answer the POST with one application/json body instead of a
+# stream, as Streamable HTTP lets it: the callback then gets that body as
+# one event named "message" whose data is the whole body (no id, retry
+# unset), once the body has ended. Like an event's data it is bounded by
+# max_response_bytes (the endpoint's registered options, else 256 KiB); a
+# longer body ends the stream PROTOCOL.
+#
+# 1.14.1 — the POST lists both media types (`_SANDHI_MCP_ACCEPT`), and a JSON
+# answer is that one event. Through 1.14.0 the stream accepted only
+# text/event-stream, so a JSON-response server refused it (406), and a JSON
+# body a server sent anyway went to the SSE parser and was dropped: OK, no
+# events, the result lost (S7-17, RPC-2).
 
 fn sandhi_rpc_mcp_stream_a(a, endpoint_url, method_name, params_json, cb, ctx): i64 {
     var body = _sandhi_mcp_build_request_a(a, method_name, params_json);
@@ -260,10 +309,9 @@ fn sandhi_rpc_mcp_stream_a(a, endpoint_url, method_name, params_json, cb, ctx): 
     var ec[8];
     var opts = _sandhi_rpc_endpoint_opts_a(a, endpoint_url, &ec);
     if (load64(&ec) != SANDHI_OK) { return _sandhi_stream_result_a(a, 0, 0, load64(&ec), 0); }
-    if (opts != 0) {
-        return sandhi_http_stream_opts_a(a, endpoint_url, "POST", headers, body, body_len, cb, ctx, opts);
-    }
-    return sandhi_http_stream_a(a, endpoint_url, "POST", headers, body, body_len, cb, ctx);
+    # With opts 0 (nothing registered) this is the sandhi_http_stream_a call.
+    return _sandhi_stream_opts_mode_a(a, endpoint_url, "POST", headers, body, body_len, cb, ctx, opts,
+      _SANDHI_STREAM_JSON_OK);
 }
 
 fn sandhi_rpc_mcp_stream(endpoint_url, method_name, params_json, cb, ctx): i64 {

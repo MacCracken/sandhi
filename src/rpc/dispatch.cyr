@@ -140,15 +140,27 @@ fn _sandhi_rpc_dup(s): i64 {
 # carry timeouts, a response-size cap, a pool or a stream's idle turn.
 #
 # Matching (1.14.1): a URL falls under a base when their schemes and
-# hosts match (case-insensitively), their effective ports match (an
-# absent port is the scheme's default), and the base's path is a whole-
-# segment prefix of the URL's (a query or fragment is not part of the
-# path; a trailing '/' is ignored). Registering an equivalent spelling
-# of a registered base replaces its entry. A base that is not a URL
-# keeps the pre-1.14.1 byte-prefix rule. Through 1.14.0 matching was
-# that raw byte prefix with '/' as the only boundary, so a host or
-# scheme in other case, an explicit :443, a query string or a trailing
-# slash made the call resolve no policy and go out unpinned.
+# hosts match (case-insensitively; a rooted host's one trailing dot is
+# dropped, as DNS and the TLS name check drop it; IP literals match by
+# the address the client dials, so "[0::1]" is [::1], while "10.0.0.05",
+# which the client takes for a name, is not 10.0.0.5), their effective
+# ports match (an absent port is the scheme's default), and the base's
+# path is a whole-segment prefix of the URL's (a
+# query or fragment is not part of the path; a trailing '/' is ignored).
+# Registering an equivalent spelling of a registered base replaces its
+# entry. A base that is not a URL keeps the pre-1.14.1 byte-prefix rule,
+# except that a "<scheme>://" it starts with is compared ignoring case,
+# so the catch-all "https://" also serves "HTTPS://..." URLs. Through
+# 1.14.0 matching was that raw byte prefix with '/' as the only
+# boundary, so a host or scheme in other case, an explicit :443, a query
+# string or a trailing slash made the call resolve no policy and go out
+# unpinned. Among the bases a URL falls under, any URL base outranks any
+# byte-prefix one, and the longer path (or byte prefix) wins within each
+# kind: a scheme-only catch-all such as "https://" serves only the URLs
+# that no URL base covers. A call takes its options whole from the most
+# specific base that has some, and its TLS policy from the most specific
+# base that has one, registered or set on its options: a policy fails
+# closed down the tree.
 #
 # Storage: a lazily-allocated fixed-capacity table. 16 endpoints is far
 # beyond any realistic consumer's distinct-grid count; a `set` returns
@@ -167,6 +179,8 @@ fn _sandhi_rpc_dup(s): i64 {
 const _SANDHI_RPC_POLICY_CAP = 16;
 # Bytes per slot (the layout above).
 const _SANDHI_RPC_POLICY_SLOT = 24;
+# The base score of a URL base's match (2^32, above any byte length).
+const _SANDHI_RPC_URL_RANK = 4294967296;
 var _sandhi_rpc_policy_tbl = 0;
 var _sandhi_rpc_policy_count = 0;
 # The registry's mutex, published once by `_sandhi_rpc_reg_mutex`.
@@ -220,14 +234,10 @@ fn _sandhi_rpc_bytes_ieq(p, q, n): bool {
     return true;
 }
 
-# Split the URL `u` into the seven words at `out`: scheme offset and
-# length, host offset and length (an IPv6 literal keeps its brackets),
-# effective port (an absent one is the scheme's default: 80 for http,
-# 443 for https, 0 for any other), path offset and length (the path
-# stops at '?', '#' or the end; trailing '/'s are dropped, so "/" is the
-# empty path). 1 when `u` is `scheme://host...` with a valid port, else 0.
-fn _sandhi_rpc_url_split(u, out): i64 {
-    var n = strlen(u);
+# The length of the "<scheme>://" that the `n` bytes at `u` start with
+# (RFC 3986 §3.1: a letter, then letters, digits, '+', '-' or '.'), or 0
+# when they start with none.
+fn _sandhi_rpc_scheme_end(u, n): i64 {
     var i = 0;
     while (i < n) {
         var c = load8(u + i);
@@ -239,10 +249,34 @@ fn _sandhi_rpc_url_split(u, out): i64 {
     }
     if (i == 0 || i + 3 > n) { return 0; }
     if (load8(u + i) != 58 || load8(u + i + 1) != 47 || load8(u + i + 2) != 47) { return 0; }
+    return i + 3;
+}
+
+# Split the URL `u` into the seven words at `out`: scheme offset and
+# length, host offset and length (an IPv6 literal keeps its brackets; a
+# rooted name's one trailing dot is not part of it), effective port (an
+# absent one is the scheme's default: 80 for http, 443 for https, 0 for
+# any other), path offset and length (the path stops at '?', '#' or the
+# end; trailing '/'s are dropped, so "/" is the empty path). 1 when `u` is
+# `scheme://host...` with a valid port, else 0.
+#
+# 1.14.1 — the trailing dot of a rooted host ("grid.example.com.") is
+# dropped, by the rule DNS and the TLS name check apply
+# (`_sandhi_resolve_encode_labels`, `_sandhi_conn_tls_name_a`): one dot,
+# from a host longer than one byte. The host kept it, so a call spelled
+# rooted fell under no endpoint registered without the dot (nor the
+# reverse) and went out under a broader policy, or none, though it
+# reaches the same host and is checked against the same certificate
+# name.
+fn _sandhi_rpc_url_split(u, out): i64 {
+    var n = strlen(u);
+    var se = _sandhi_rpc_scheme_end(u, n);
+    if (se == 0) { return 0; }
+    var i = se - 3;
     var port = 0;
     if (i == 4 && _sandhi_rpc_bytes_ieq(u, "http", 4) == 1) { port = 80; }
     if (i == 5 && _sandhi_rpc_bytes_ieq(u, "https", 5) == 1) { port = 443; }
-    var a0 = i + 3;
+    var a0 = se;
     var a1 = a0;
     while (a1 < n && load8(u + a1) != 47 && load8(u + a1) != 63 && load8(u + a1) != 35) { a1 = a1 + 1; }
     var h0 = a0;
@@ -252,12 +286,16 @@ fn _sandhi_rpc_url_split(u, out): i64 {
         k = k + 1;
     }
     var h1 = h0;
+    var hl = 0;
     if (h0 < a1 && load8(u + h0) == 91) {
         while (h1 < a1 && load8(u + h1) != 93) { h1 = h1 + 1; }
         if (h1 >= a1) { return 0; }
         h1 = h1 + 1;
+        hl = h1 - h0;
     } else {
         while (h1 < a1 && load8(u + h1) != 58) { h1 = h1 + 1; }
+        hl = h1 - h0;
+        if (hl > 1 && load8(u + h1 - 1) == 46) { hl = hl - 1; }
     }
     if (h1 == h0) { return 0; }
     if (h1 < a1) {
@@ -281,29 +319,82 @@ fn _sandhi_rpc_url_split(u, out): i64 {
     store64(out + 0, 0);
     store64(out + 8, i);
     store64(out + 16, h0);
-    store64(out + 24, h1 - h0);
+    store64(out + 24, hl);
     store64(out + 32, port);
     store64(out + 40, a1);
     store64(out + 48, p1 - a1);
     return 1;
 }
 
+# The address the client dials for the URL host `h` (`hl` bytes, as
+# `_sandhi_rpc_url_split` gives it) when it is an IP literal, stored at
+# `out` (16 bytes, zeroed first): 4 for an IPv4 literal
+# (`sandhi_net_parse_ipv4`, the client's parser, which refuses a leading
+# zero), 16 for a bracketed IPv6 one (`_sandhi_net_parse_ipv6`, so
+# "[0::1]" is ::1), 0 for a name or a host of 256 bytes or more.
+fn _sandhi_rpc_host_addr(h, hl, out): i64 {
+    var hb[256];
+    memset(out, 0, 16);
+    if (hl < 1 || hl >= 256) { return 0; }
+    if (hl > 2 && load8(h) == 91 && load8(h + hl - 1) == 93) {
+        memcpy(&hb, h + 1, hl - 2);
+        store8(&hb + hl - 2, 0);
+        if (_sandhi_net_parse_ipv6(&hb, out) != 0) { return 0; }
+        return 16;
+    }
+    memcpy(&hb, h, hl);
+    store8(&hb + hl, 0);
+    var v = sandhi_net_parse_ipv4(&hb);
+    if (v == 0 - 1) { return 0; }
+    store64(out, v);
+    return 4;
+}
+
+# 1 when the URL hosts `xh` (`xl` bytes) and `yh` (`yl` bytes) name one
+# host: the same bytes ignoring ASCII case, or IP literals of one family
+# that the client dials at one address (`_sandhi_rpc_host_addr`). 1.14.1:
+# an IPv6 literal spelled another way ("[0::1]") reaches the same address,
+# and fell under no endpoint registered with the usual spelling.
+fn _sandhi_rpc_same_host(xh, xl, yh, yl): bool {
+    if (xl == yl && _sandhi_rpc_bytes_ieq(xh, yh, xl) == 1) { return true; }
+    var ax[16];
+    var ay[16];
+    var k = _sandhi_rpc_host_addr(xh, xl, &ax);
+    if (k == 0 || _sandhi_rpc_host_addr(yh, yl, &ay) != k) { return false; }
+    return _sandhi_rpc_bytes_eq(&ax, &ay, 16);
+}
+
 # 1 when the split URLs `x` (in `xs`) and `y` (in `ys`) name the same
-# scheme, host and effective port.
+# scheme, host (`_sandhi_rpc_same_host`) and effective port.
 fn _sandhi_rpc_same_origin(x, xs, y, ys): bool {
     var sl = load64(xs + 8);
     if (sl != load64(ys + 8)) { return false; }
     if (_sandhi_rpc_bytes_ieq(x + load64(xs), y + load64(ys), sl) == 0) { return false; }
-    var hl = load64(xs + 24);
-    if (hl != load64(ys + 24)) { return false; }
-    if (_sandhi_rpc_bytes_ieq(x + load64(xs + 16), y + load64(ys + 16), hl) == 0) { return false; }
     if (load64(xs + 32) != load64(ys + 32)) { return false; }
-    return true;
+    return _sandhi_rpc_same_host(x + load64(xs + 16), load64(xs + 24), y + load64(ys + 16), load64(ys + 24));
+}
+
+# 1 when the `n` bytes at `p` equal those at `q`, comparing a
+# "<scheme>://" that `q` starts with ignoring ASCII case (RFC 3986 §3.1)
+# and the rest byte for byte: the byte-prefix rule for a base that is not
+# a URL. 1.14.1: the whole prefix was compared byte for byte, so the
+# scheme-only catch-all "https://" missed "HTTPS://..." URLs, which the
+# client takes for https, and an "HTTPS://" catch-all missed every
+# lower-case URL.
+fn _sandhi_rpc_prefix_eq(p, q, n): bool {
+    var se = _sandhi_rpc_scheme_end(q, n);
+    if (_sandhi_rpc_bytes_ieq(p, q, se) == 0) { return false; }
+    return _sandhi_rpc_bytes_eq(p + se, q + se, n - se);
 }
 
 # How strongly `url` falls under endpoint `base`: -1 when it does not, else
-# the length of the base's path (or, for a base that is not a URL, of the
-# base), so the longest match wins. See the registry's header for the rule.
+# a score where the larger wins. A base that is a URL scores
+# _SANDHI_RPC_URL_RANK plus the length of its path; a base that is not one
+# (the byte-prefix rule, `_sandhi_rpc_prefix_eq`) scores its byte length,
+# below every URL base, so a scheme-only catch-all such as "https://"
+# covers only what no URL base covers. The two must not share a scale: an
+# origin's path length is 0, which the catch-all's 8 bytes would outrank.
+# See the registry's header.
 fn _sandhi_rpc_base_match(url, base): i64 {
     var su[56];
     var sb[56];
@@ -311,7 +402,7 @@ fn _sandhi_rpc_base_match(url, base): i64 {
         var blen = strlen(base);
         var ulen = strlen(url);
         if (blen == 0 || ulen < blen) { return 0 - 1; }
-        if (_sandhi_rpc_bytes_eq(url, base, blen) == 0) { return 0 - 1; }
+        if (_sandhi_rpc_prefix_eq(url, base, blen) == 0) { return 0 - 1; }
         if (ulen == blen || load8(url + blen) == 47 || load8(base + blen - 1) == 47) { return blen; }
         return 0 - 1;
     }
@@ -322,7 +413,7 @@ fn _sandhi_rpc_base_match(url, base): i64 {
     var up = url + load64(&su + 40);
     if (_sandhi_rpc_bytes_eq(up, base + load64(&sb + 40), bl) == 0) { return 0 - 1; }
     if (ul > bl && load8(up + bl) != 47) { return 0 - 1; }
-    return bl;
+    return _SANDHI_RPC_URL_RANK + bl;
 }
 
 # 1 if `url` falls under endpoint `base` (`_sandhi_rpc_base_match`).
@@ -332,13 +423,16 @@ fn _sandhi_rpc_url_under_base(url, base): bool {
 }
 
 # 1 when two bases name the same endpoint: the same origin and path once
-# split, or the same bytes when either is not a URL.
+# split, or, when either is not a URL, the same length and bytes by the
+# byte-prefix rule (`_sandhi_rpc_prefix_eq`), so "HTTPS://" replaces
+# "https://": two bases that tie for a URL are always one entry.
 fn _sandhi_rpc_key_eq(k, base): bool {
     var sk[56];
     var sb[56];
     if (_sandhi_rpc_url_split(k, &sk) == 0 || _sandhi_rpc_url_split(base, &sb) == 0) {
-        if (streq(k, base) == 1) { return true; }
-        return false;
+        var kn = strlen(k);
+        if (kn != strlen(base)) { return false; }
+        return _sandhi_rpc_prefix_eq(k, base, kn);
     }
     if (_sandhi_rpc_same_origin(k, &sk, base, &sb) == 0) { return false; }
     var kl = load64(&sk + 48);
@@ -359,18 +453,20 @@ fn _sandhi_rpc_policy_slot_exact(base_url): i64 {
     return (0 - 1);
 }
 
-# The word at `field` (8 = policy, 16 = options) of the slot whose base
-# `url` falls under most strongly among those where it is set, or 0. The
-# caller holds the registry's lock.
+# The policy (`field` 8) or the options (16) of the slot whose base `url`
+# falls under most strongly (`_sandhi_rpc_base_match`) among those that
+# have one, or 0. A slot's policy is the one registered for its endpoint,
+# else the one set on its registered options. The caller holds the
+# registry's lock.
 fn _sandhi_rpc_best(url, field): i64 {
-    if (_sandhi_rpc_policy_tbl == 0) { return 0; }
     var best = 0;
     var best_len = 0 - 1;
     var i = 0;
-    while (i < _sandhi_rpc_policy_count) {
+    while (_sandhi_rpc_policy_tbl != 0 && i < _sandhi_rpc_policy_count) {
         var slot = _sandhi_rpc_policy_tbl + i * _SANDHI_RPC_POLICY_SLOT;
         var key = load64(slot + 0);
         var v = load64(slot + field);
+        if (field == 8 && v == 0) { v = sandhi_http_options_get_tls_policy(load64(slot + 16)); }
         if (key != 0 && v != 0) {
             var ml = _sandhi_rpc_base_match(url, key);
             if (ml >= 0 && ml >= best_len) {
@@ -383,8 +479,8 @@ fn _sandhi_rpc_best(url, field): i64 {
     return best;
 }
 
-# Resolve the policy for `url` by longest match over registered
-# endpoints. Returns the policy ptr or 0 if no endpoint covers `url`.
+# The TLS policy an RPC call to `url` carries (`_sandhi_rpc_best`), or 0
+# when no endpoint it falls under has one.
 fn _sandhi_rpc_resolve_policy(url): i64 {
     if (url == 0) { return 0; }
     var m = _sandhi_rpc_policy_mtx;
@@ -465,9 +561,17 @@ fn sandhi_rpc_clear_default_tls_policy(base_url): i64 {
 
 # Register (or replace) the default TLS policy for an endpoint base
 # URL. Every subsequent sandhi_wd_* / sandhi_ap_* / sandhi_rpc_* call
-# whose URL falls under `base_url` (longest match) opens through
-# `policy`. Pass policy = 0 to clear (delegates to clear above).
-# Returns SANDHI_OK on success, SANDHI_ERR_INTERNAL on OOM / table-full.
+# whose URL falls under `base_url` opens through `policy`, unless a more
+# specific endpoint above the URL has a policy of its own. A policy fails
+# closed down the tree: a call carries the policy of the most specific
+# endpoint above it that has one, registered here or set on its
+# registered options (sandhi_rpc_set_default_options); at one endpoint
+# the one registered here wins. Options registered for a more specific
+# endpoint that carry no policy do not drop this one. Pass policy = 0 to
+# clear (delegates to clear above). The registry keeps `policy` by
+# pointer: it must stay valid until it is cleared or replaced and no RPC
+# call that may have picked it up is still running. Returns SANDHI_OK on
+# success, SANDHI_ERR_INTERNAL on OOM / table-full.
 fn sandhi_rpc_set_default_tls_policy(base_url, policy): i64 {
     if (base_url == 0) { return SANDHI_ERR_INTERNAL; }
     if (policy == 0) { return sandhi_rpc_clear_default_tls_policy(base_url); }
@@ -523,12 +627,27 @@ fn sandhi_rpc_clear_all_default_tls_policy(): i64 {
 # every subsequent sandhi_wd_* / sandhi_ap_* / sandhi_rpc_* call (the
 # MCP stream included) whose URL falls under `base_url` (longest match)
 # is made with a copy of `opts` — its timeouts, response-size cap,
-# redirect following, pool and stream idle turn. The registry keeps its
-# own copy, taken now, so the caller may free or reuse `opts`; register
-# again to change it. A TLS policy registered for the endpoint with
-# sandhi_rpc_set_default_tls_policy wins over one set on `opts`. Pass
-# opts = 0 to remove the endpoint's options. Returns SANDHI_OK, or
-# SANDHI_ERR_INTERNAL on OOM / table-full / nothing to remove.
+# redirect following, pool and stream idle turn. Options registered for
+# a more specific endpoint replace these whole under it. The registry
+# keeps its own copy of the struct, taken now, so the caller may free or
+# reuse `opts` itself; register again to change it. A TLS policy or a
+# pool set on `opts` is copied by pointer, not duplicated: like a policy
+# registered with sandhi_rpc_set_default_tls_policy, it must stay valid
+# (not freed, its arena not reset) until these options are removed or
+# replaced and no RPC call that may have picked it up is still running
+# (a call takes the pointers when it starts and uses them to its end).
+# Pass opts = 0 to remove the endpoint's options. Returns
+# SANDHI_OK, or SANDHI_ERR_INTERNAL on OOM / table-full / nothing to
+# remove.
+#
+# A TLS policy set on `opts` is the endpoint's policy, and a policy fails
+# closed down the tree: a call carries the policy of the most specific
+# endpoint above it that has one, set on its registered options or
+# registered with sandhi_rpc_set_default_tls_policy (the registered one
+# when an endpoint has both). So a policy on `opts` also covers the URLs
+# under a more specific endpoint whose options carry none, and gives way
+# only to one registered for this endpoint or a more specific one, or set
+# on a more specific endpoint's options.
 #
 # Nothing bounds an RPC call by default (a WebDriver script or an MCP
 # tool call may legitimately run for minutes), so this is how a
@@ -567,13 +686,19 @@ fn sandhi_rpc_set_default_options(base_url, opts): i64 {
     return rc;
 }
 
-# The options an RPC call to `url` is made with, allocated from `a`: a copy
-# of the endpoint's registered options (or the defaults) carrying its
-# registered TLS policy, or 0 when nothing is registered for it. When it
-# cannot be allocated, stores SANDHI_ERR_INTERNAL at `err_cell` (else
-# SANDHI_OK) and returns 0: the call must fail closed rather than go out
-# without what was registered (1.14.1: a policy whose options struct
-# could not be allocated was dropped and the call went out unpinned).
+# The options an RPC call to `url` is made with, allocated from `a`, or 0
+# when nothing is registered for it: a copy of the registered options of
+# the most specific endpoint that has some (or the defaults), carrying the
+# policy of the most specific endpoint that has one, registered for it or
+# set on its registered options (the registered one when it has both).
+# The two are chosen apart: options apply whole, but a policy fails closed
+# down the tree, so a pin set on an endpoint's options still covers a
+# sub-path whose own options set none, and only a more specific policy
+# replaces it. When it cannot be allocated, stores SANDHI_ERR_INTERNAL at
+# `err_cell` (else SANDHI_OK) and returns 0: the call must fail closed
+# rather than go out without what was registered (1.14.1: a policy whose
+# options struct could not be allocated was dropped and the call went out
+# unpinned).
 fn _sandhi_rpc_endpoint_opts_a(a, url, err_cell): i64 {
     store64(err_cell, SANDHI_OK);
     if (url == 0) { return 0; }
@@ -589,7 +714,7 @@ fn _sandhi_rpc_endpoint_opts_a(a, url, err_cell): i64 {
             store64(err_cell, SANDHI_ERR_INTERNAL);
         } else {
             if (reg != 0) { memcpy(opts, reg, SANDHI_HTTP_OPT_STRUCT_SIZE); }
-            if (policy != 0) { sandhi_http_options_tls_policy(opts, policy); }
+            sandhi_http_options_tls_policy(opts, policy);
         }
     }
     mutex_unlock(m);

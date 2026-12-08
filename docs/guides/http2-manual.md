@@ -84,27 +84,61 @@ Since 1.13.6:
   connection and the stream) once half the default window is outstanding, so a pooled
   conn no longer stalls after 64 KiB of responses. Request bodies go out as DATA frames
   of at most the peer's `MAX_FRAME_SIZE`, within its connection and stream windows; the
-  sender waits for the peer's `WINDOW_UPDATE` when they are spent. If the peer answers
-  before the body is all sent, the sender stops, the answer is read, and the stream is
-  closed with `RST_STREAM` (`NO_ERROR`).
+  sender waits for the peer's `WINDOW_UPDATE` when they are spent. While it waits, the
+  response's frames are read as they come (since 1.14.1): a 1xx, a final response that
+  starts streaming before the body ends, or a graceful `GOAWAY` that covers the stream
+  lets the body go on. Once the answer is complete before the body is all sent, the
+  sender stops and closes the stream with `RST_STREAM` (`NO_ERROR`). The lower-level
+  `sandhi_h2_request_send_a` goes on past a graceful `GOAWAY` only. A response that keeps
+  a stream open with frames carrying nothing (`PING`, `WINDOW_UPDATE`, repeated graceful
+  `GOAWAY`s, DATA with only padding) fails `SANDHI_ERR_PROTOCOL` after 1,000 of them;
+  `WINDOW_UPDATE`s that return window for the body you sent do not count.
 - **Headers.** The request side never indexes (every field is a literal without
   indexing), so the conn's encoder table stays empty. A header block longer than the
   peer's `MAX_FRAME_SIZE` goes out as HEADERS + CONTINUATION; there is no fixed cap. A
   header list larger than the peer's `SETTINGS_MAX_HEADER_LIST_SIZE` is refused before
   anything is sent (`SANDHI_ERR_PROTOCOL`, with a message), and the conn carries on.
+  Header names you set go out lowercased. Since 1.14.1 a header value goes out without
+  its leading and trailing spaces and tabs, which RFC 9113 §8.2.1 forbids on h2 (over
+  HTTP/1.1 the server strips them), so a value of only whitespace goes out empty, and a
+  `TE: trailers` you set goes out as exactly `trailers`, whatever its case (a `TE` with
+  any other value is left out). Through 1.14.0 such values went out as given, and
+  nghttp2-based servers dropped the field (a `Cookie` or `Authorization` never arrived)
+  or refused the request.
+  Since 1.14.1 a request with a body, and every POST, PUT or PATCH, carries
+  `content-length` with the length actually sent (a caller's is replaced); memory running
+  out while the request is built is `SANDHI_ERR_INTERNAL` with nothing sent (a header
+  whose name could not be lowercased used to be left out); and a response field whose
+  value starts or ends with a space or tab is malformed (RFC 9113 §8.2.1): the request
+  fails `SANDHI_ERR_PROTOCOL` and the conn is retired.
 - **Timeouts.** The `_auto` path applies the request's own `read_ms`, `write_ms` and
   `total_ms` to its exchange; a timeout fails as `SANDHI_ERR_TIMEOUT`. Since 1.14.1
   `total_ms` covers the whole `_auto` request on h2: the promotion (DNS, TLS handshake,
   preface and SETTINGS), the wait for a shared conn, and every frame read and write, over
-  TLS too. The manual verb (`sandhi_h2_request_a`) keeps whatever timeouts the conn's
-  socket has.
+  TLS too. The manual verbs (`sandhi_h2_request_a`, `sandhi_h2_request_send_a`) run on
+  the conn's own timeouts: a conn you built keeps whatever its socket has, and once an
+  `_auto` request has used a conn, the manual verb first sets its socket back to the
+  `read_ms` / `write_ms` of the request that promoted it, or to none for a conn you built
+  (since 1.14.1; before, it ran with whatever timeouts the `_auto` request left). When one
+  of these timeouts fires, the manual verb fails as `SANDHI_ERR_TIMEOUT`, over TLS too
+  (since 1.14.1; through 1.14.0 an h2 timeout over TLS failed as `SANDHI_ERR_PROTOCOL`).
+  The one exception is a timeout you set yourself on the socket of a TLS conn you built
+  that no `_auto` request has used: sandhi does not know it, and the TLS layer reports it
+  as a failed read or write, so it fails as `SANDHI_ERR_CONNECT`.
+  `sandhi_h2_request_send_a` leaves the conn's own timeouts in force for the
+  `sandhi_h2_response_recv_a` after it and for the frame-level verbs, until the conn's next
+  `sandhi_h2_request_a` or `_auto` request.
 - **Failure retires the conn.** An exchange that fails after its request reached the
   wire (a timeout, a protocol error, a failed write, a refused stream) marks the conn dead
   and closes it; the pool's next take passes it over. A peer's `RST_STREAM` ends only that
   stream, and the conn stays. Since 1.14.1 `_auto` sends a request again, on another conn
   or HTTP/1.1, when it never reached the wire, when the server says it did not process it
   (a GOAWAY below its stream, `REFUSED_STREAM`), when the conn's stream ids ran out, or
-  when it is idempotent and its pooled conn was closed while idle.
+  when it is idempotent and its pooled conn was closed while idle, or refused by the
+  server's TLS layer, before any of its answer arrived. A read the TLS layer refuses (the
+  server's alert) fails as `SANDHI_ERR_TLS` (since 1.14.1, on the native TLS backend, the
+  default; it failed as `SANDHI_ERR_CONNECT`, as it still does on the deprecated libssl
+  backend).
 - **GOAWAY.** A graceful GOAWAY (`NO_ERROR`) whose last-stream-id covers the stream in
   flight lets it finish; the conn is retired after it (1.14.1). Any other GOAWAY fails the
   exchange.

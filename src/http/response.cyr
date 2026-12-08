@@ -179,23 +179,33 @@ fn _sandhi_resp_status(buf, blen): i64 {
     return (d0 - 48) * 100 + (d1 - 48) * 10 + (d2 - 48);
 }
 
-# Find the offset of the end-of-headers marker (\r\n\r\n). Returns
-# (0 - 1) if not present — the buffer is incomplete.
+# Where the head in buf[0, blen) ends: the offset just past its first empty
+# line, where the body starts. (0 - 1) while it has not arrived.
 fn _sandhi_resp_headers_end(buf, blen): i64 {
-    var i = 0;
-    while (i + 3 < blen) {
-        if (load8(buf + i) == 13
-          && load8(buf + i + 1) == 10
-          && load8(buf + i + 2) == 13
-          && load8(buf + i + 3) == 10) {
-            return i;
-        }
-        i = i + 1;
-    }
-    # Also accept LF-only terminators (permissive parser).
-    i = 0;
+    return _sandhi_resp_head_end_from(buf, 0, blen);
+}
+
+# The same, looking at the line ends from offset `from` on. A line ends at a
+# LF, with or without a CR before it (RFC 9112 §2.2: a recipient that takes
+# a bare LF as a line end ignores the CR before it), so the head ends at the
+# first LF followed by a LF, or by CR LF. A search resumed on more bytes may
+# start at `blen - 2` of the last one: no line end before that is undecided.
+#
+# 1.14.1 — the first CRLFCRLF anywhere in the bytes won, and only without one
+# the first LFLF, so a bare-LF head (or one whose last line or blank line
+# alone was bare LF) ended at a CRLFCRLF in its body: the buffered client
+# framed the body from there (SANDHI_OK, its start cut off) or waited for
+# bytes the server never sent, and `\n\r\n` ended no head at all. The framing
+# read, the parser and the stream share this one rule now.
+fn _sandhi_resp_head_end_from(buf, from, blen): i64 {
+    var i = from;
+    if (i < 0) { i = 0; }
     while (i + 1 < blen) {
-        if (load8(buf + i) == 10 && load8(buf + i + 1) == 10) { return i; }
+        if (load8(buf + i) == 10) {
+            var c = load8(buf + i + 1);
+            if (c == 10) { return i + 2; }
+            if (c == 13 && i + 2 < blen && load8(buf + i + 2) == 10) { return i + 3; }
+        }
         i = i + 1;
     }
     return 0 - 1;
@@ -253,24 +263,31 @@ fn _sandhi_resp_chunk_size(buf, blen, offset_ptr): i64 {
 }
 
 # Decode a chunked body starting at `start` within `buf`. Returns 0
-# on success (writing body via out-params) or `0 - 1` on malformed
+# on success (writing body via out-params), `0 - 1` on malformed
 # input (bad chunk-size, truncated mid-chunk, or stream ending
-# without the terminal 0-chunk). Out-params are also written on
-# error to keep them initialized for the caller.
+# without the terminal 0-chunk), or `0 - 2` when `a` cannot hold the
+# decoded body. Out-params are also written on error to keep them
+# initialized for the caller (0 and 0 for `0 - 2`).
 #
 # 0.9.0 P0 #1 — previously the decoder treated ANY size==0 (including
 # the no-hex-digit malformed case from chunk_size + early-stop on
 # truncation) as success. This silently truncated bodies. Now we
 # track `saw_terminal` and propagate `_BAD` from chunk_size, so a
 # clean stream end is the only way to claim success.
+#
+# 1.14.1 — an allocation failure answered the malformed `0 - 1`, so a
+# well-formed body that `a` could not hold read PROTOCOL ("malformed
+# response"), not INTERNAL (R7-CLIENT-3).
 fn _sandhi_resp_decode_chunked_a(a, buf, blen, start, body_out_ptr, body_len_ptr, headers): i64 {
+    store64(body_out_ptr, 0);
+    store64(body_len_ptr, 0);
     var cap = blen - start;
     if (cap < 1) { cap = 1; }
     var out = alloc_via(a, cap + 1);
-    if (out == 0) { return 0 - 1; }
+    if (out == 0) { return 0 - 2; }
     var out_len = 0;
     var off_cell = alloc_via(a, 8);
-    if (off_cell == 0) { return 0 - 1; }
+    if (off_cell == 0) { return 0 - 2; }
     store64(off_cell, start);
     var saw_terminal = 0;
     var malformed = 0;
@@ -390,22 +407,97 @@ fn _sandhi_resp_trailer_forbidden(name): bool {
     return false;
 }
 
+# Unfold the trailer obs-fold lines from `off` on (each opening with SP or
+# HTAB and ending at its first CR or LF; at most `256 - safety` of them) onto a
+# value of `vlen` bytes, as the head's are (`_sandhi_hdr_fold_piece`): written
+# after `out`'s first `vlen` bytes when `out` is not 0. The joined length, or
+# -1 when a piece drops the field. The offset past the last fold line and the
+# line count then go to the words at `end_cell` and `end_cell + 8`. 1.14.1
+fn _sandhi_resp_trl_folds(buf, blen, off, safety, out, vlen, end_cell): i64 {
+    var n = vlen;
+    var dropped = 0;
+    var ps[8];
+    while (off < blen && safety < 256 && (load8(buf + off) == 32 || load8(buf + off) == 9)) {
+        var fe = off;
+        while (fe < blen && load8(buf + fe) != 13 && load8(buf + fe) != 10) { fe = fe + 1; }
+        var pl = _sandhi_hdr_fold_piece(buf, off, fe, &ps);
+        if (pl < 0) { dropped = 1; }
+        if (pl > 0 && dropped == 0) {
+            if (n > 0) {
+                if (out != 0) { store8(out + n, 32); }
+                n = n + 1;
+            }
+            if (out != 0) { memcpy(out + n, buf + load64(&ps), pl); }
+            n = n + pl;
+        }
+        off = fe;
+        if (off < blen && load8(buf + off) == 13) { off = off + 1; }
+        if (off < blen && load8(buf + off) == 10) { off = off + 1; }
+        safety = safety + 1;
+    }
+    store64(end_cell, off);
+    store64(end_cell + 8, safety);
+    if (dropped == 1) { return 0 - 1; }
+    return n;
+}
+
+# Merge the trailer field `name` / `value` (both just allocated from `a`),
+# with the obs-fold lines from `off` on unfolded into its value, into
+# `headers`, unless it is forbidden or `sandhi_headers_add_a` would refuse it.
+# The offset past its fold lines and the line count go to the words at
+# `end_cell` and `end_cell + 8`. 0, or -1 when `a` could not hold the joined
+# value. 1.14.1 — the value is sized first and allocated once (each fold line
+# copied it again: N folds cost N^2 bytes).
+fn _sandhi_resp_trl_merge_a(a, buf, blen, off, safety, name, value, headers, end_cell): i64 {
+    var vl = strlen(value);
+    var total = _sandhi_resp_trl_folds(buf, blen, off, safety, 0, vl, end_cell);
+    if (_sandhi_resp_trailer_forbidden(name) == 1 || total < 0) { return 0; }
+    if (total > vl) {
+        var joined = alloc_via(a, total + 1);
+        if (joined == 0) { return 0 - 1; }
+        memcpy(joined, value, vl);
+        _sandhi_resp_trl_folds(buf, blen, off, safety, joined, vl, end_cell);
+        store8(joined + total, 0);
+        value = joined;
+    }
+    # The public adder's checks, without its copies: `name` and `value` are
+    # `a`'s and referenced by nothing else.
+    if (_sandhi_hdr_is_token(name) == 1) { _sandhi_hdr_add_owned_a(a, headers, name, value); }
+    return 0;
+}
+
 # Walk forward from `start` parsing trailer header-fields ("Name:
 # value\r\n") until an empty line (CRLF on its own). Adds allowed
-# fields to `headers` via sandhi_headers_add (preserves order; lets
+# fields to `headers` as sandhi_headers_add would (preserves order; lets
 # multi-value trailers like Server-Timing show up multiple times).
 # Tolerant: returns silently on malformed bytes — trailer parsing
 # is best-effort. The body has already been delivered correctly;
 # trailer drops only affect metadata visibility.
+#
+# 1.14.1 — an obs-fold line continues the trailer field before it, as in the
+# head (`_sandhi_resp_trl_merge_a`): unfolded into it when that field is
+# merged, left out with it otherwise. It was taken for a field named with a
+# leading space, which the adder refuses, so a merged field lost its
+# continuation.
 fn _sandhi_resp_merge_trailers_a(a, buf, blen, start, headers): i64 {
     var off = start;
     var safety = 0;
+    var fc[16];
     while (off < blen && safety < 256) {
         # Empty line (CRLF or LF alone) terminates the trailer block.
         if (off < blen && load8(buf + off) == 13) {
             if (off + 1 < blen && load8(buf + off + 1) == 10) { return 0; }
         }
         if (off < blen && load8(buf + off) == 10) { return 0; }
+        var c0 = load8(buf + off);
+        if (c0 == 32 || c0 == 9) {
+            # A fold line no merged field line precedes: left out.
+            while (off < blen && load8(buf + off) != 13 && load8(buf + off) != 10) { off = off + 1; }
+            if (off < blen && load8(buf + off) == 13) { off = off + 1; }
+            if (off < blen && load8(buf + off) == 10) { off = off + 1; }
+            safety = safety + 1;
+            continue;
+        }
         # Find ':' separating name from value.
         var colon = off;
         while (colon < blen && load8(buf + colon) != 58
@@ -439,15 +531,15 @@ fn _sandhi_resp_merge_trailers_a(a, buf, blen, start, headers): i64 {
         if (value == 0) { return 0; }
         if (val_len > 0) { memcpy(value, buf + vstart, val_len); }
         store8(value + val_len, 0);
-        # Filter forbidden names; merge the rest.
-        if (_sandhi_resp_trailer_forbidden(name) == 0) {
-            sandhi_headers_add_a(a, headers, name, value);
-        }
         # Consume CR/LF and advance past line terminator.
         off = vend;
         if (off < blen && load8(buf + off) == 13) { off = off + 1; }
         if (off < blen && load8(buf + off) == 10) { off = off + 1; }
         safety = safety + 1;
+        # Filter forbidden names; merge the rest, with their fold lines.
+        if (_sandhi_resp_trl_merge_a(a, buf, blen, off, safety, name, value, headers, &fc) < 0) { return 0; }
+        off = load64(&fc);
+        safety = load64(&fc + 8);
     }
     return 0;
 }
@@ -625,6 +717,10 @@ fn _sandhi_resp_frame_nb_a(a, buf, blen, status, headers, body_start, no_body): 
             return _sandhi_resp_err_a(a, SANDHI_ERR_INTERNAL);
         }
         var dr = _sandhi_resp_decode_chunked_a(a, buf, blen, body_start, outp_cell, outl_cell, headers);
+        # 0 - 2: `a` could not hold the decoded body; any other failure is the framing's.
+        if (dr == 0 - 2) {
+            return _sandhi_resp_err_a(a, SANDHI_ERR_INTERNAL);
+        }
         if (dr < 0) {
             return _sandhi_resp_err_a(a, SANDHI_ERR_PROTOCOL);
         }
@@ -636,7 +732,10 @@ fn _sandhi_resp_frame_nb_a(a, buf, blen, status, headers, body_start, no_body): 
             if (n < 0) {
                 return _sandhi_resp_err_a(a, SANDHI_ERR_PROTOCOL);
             }
-            if (body_start + n > blen) { n = blen - body_start; }
+            # A body shorter than declared is clamped to the bytes there. 1.14.1 —
+            # compared without adding: `body_start + n` overflows for a
+            # Content-Length near 2^63 - 1, which skipped the clamp (INTERNAL).
+            if (n > blen - body_start) { n = blen - body_start; }
             body_len = n;
             body_ptr = _sandhi_resp_body_copy_a(a, buf, body_start, body_len);
         } else {
@@ -660,8 +759,10 @@ fn _sandhi_resp_frame_nb_a(a, buf, blen, status, headers, body_start, no_body): 
     # for this copy. Consumer symptom was a null deref inside a JSON parser two
     # calls away, with nothing pointing back here.
     #
-    # ⚠ The chunked branch is covered by the same check: `_sandhi_resp_decode_chunked_a`
-    # can leave `outp_cell` holding 0 for the same reason.
+    # ⚠ The chunked branch reports its own allocation failure: the decode answers
+    # `0 - 2` when `a` cannot hold the decoded body, INTERNAL above. (Through
+    # 1.14.0 it answered the malformed `0 - 1` and read PROTOCOL; this comment
+    # said the check here covered it, R7-CLIENT-3.)
     #
     # `SANDHI_ERR_INTERNAL` matches the OOM guards already in this function
     # (`outp_cell`/`outl_cell` above) and in `_sandhi_http_exchange_a`'s `rbuf`.
@@ -706,6 +807,7 @@ fn _sandhi_http_response_parse_nb_a(a, buf, blen, no_body): i64 {
     if (header_start < blen && load8(buf + header_start) == 13) { header_start = header_start + 1; }
     if (header_start < blen && load8(buf + header_start) == 10) { header_start = header_start + 1; }
 
+    # The same head end the keep-alive framing read finds (1.14.1).
     var hend = _sandhi_resp_headers_end(buf, blen);
     if (hend < 0) {
         return _sandhi_resp_err_a(a, SANDHI_ERR_PROTOCOL);
@@ -713,7 +815,8 @@ fn _sandhi_http_response_parse_nb_a(a, buf, blen, no_body): i64 {
 
     var hblock_len = hend - header_start;
     if (hblock_len < 0) { hblock_len = 0; }
-    var headers = sandhi_headers_parse_a(a, buf + header_start, hblock_len);
+    var bad[8];
+    var headers = _sandhi_headers_parse_x_a(a, buf + header_start, hblock_len, &bad);
 
     # 1.9.12 P1 — `sandhi_headers_parse_a` answers 0 when `a` cannot fit the
     # header vector, and this result was passed straight into
@@ -728,15 +831,20 @@ fn _sandhi_http_response_parse_nb_a(a, buf, blen, no_body): i64 {
     # `_sandhi_http_exchange_a` allocates `rbuf` eagerly at the full
     # `max_response_bytes` cap, so a tight arena reaches this with room for the
     # buffer but not the header vector.
+    #
+    # 1.14.1 — 0 too when `a` could not hold a field; the fields before it came
+    # back as the whole head, so a Transfer-Encoding or Content-Length after it
+    # was lost and the body framed without it under SANDHI_OK.
     if (headers == 0) {
         return _sandhi_resp_err_a(a, SANDHI_ERR_INTERNAL);
     }
+    # 1.14.1 — a header section that opens with an obs-fold line is malformed
+    # (RFC 9112 §2.2, §5.2).
+    if (load64(&bad) == 1) {
+        return _sandhi_resp_err_a(a, SANDHI_ERR_PROTOCOL);
+    }
 
-    var body_start = hend + 4;
-    if (load8(buf + hend) == 10) { body_start = hend + 2; }
-    if (body_start > blen) { body_start = blen; }
-
-    return _sandhi_resp_frame_nb_a(a, buf, blen, status, headers, body_start, no_body);
+    return _sandhi_resp_frame_nb_a(a, buf, blen, status, headers, hend, no_body);
 }
 
 fn sandhi_http_response_parse(buf, blen): i64 {

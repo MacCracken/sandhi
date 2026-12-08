@@ -56,12 +56,17 @@ strips three headers from the follow-up request:
 - `Proxy-Authorization`
 
 A caller's secret was bound to the origin it was presented to; the redirect
-target may be hostile. If the chain bounces back to the original authority on a
-later hop, the original headers are restored — same behavior as curl, matches the
-spirit of RFC 7235 §2.2.
+target may be hostile. Each hop is compared with the hop before it, and once
+the headers are stripped they stay stripped for the rest of the chain: a later
+hop that comes back to the original authority does **not** get them back (the
+safe reading of the spirit of RFC 7235 §2.2, which does not mandate either). A
+caller that needs them on such a hop follows that redirect itself (see below).
 
 "Same authority" = same scheme + same host + same port. `http://a.com/` →
 `http://a.com:8080/` is cross-authority (different port).
+
+The streaming download (`sandhi_http_download*`) follows redirects under the
+same two rules.
 
 ## When NOT to use redirect following
 

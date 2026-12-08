@@ -356,20 +356,165 @@ fn sandhi_headers_serialize(h, sb): i64 {
 # Parsing
 # ================================================================
 
-# Parse a raw HTTP header block into a new sandhi_headers block.
-# Expects the request-line OR status-line to already be stripped —
-# start the buffer at the first header line. Stops at the first
-# empty (CRLF-only) line or at blen, whichever comes first.
-#
 # Parse a raw HTTP header block into a fresh block allocated from `a`.
-# Returns 0 on OOM (block allocation failure); otherwise returns a
-# block that may be empty if every line was malformed. Per-line
-# allocation failures bail out of the loop with the partial block —
-# arena callers reset on failure anyway, default-alloc callers get a
-# best-effort partial parse (matches pre-migration behavior where
-# alloc-fail aborted, since the global bump can't fail in practice
-# until the heap is exhausted).
+# Expects the request-line OR status-line to already be stripped — start the
+# buffer at the first header line. Stops at the first empty line (CRLF or LF
+# alone) or at blen, whichever comes first. A line that is not a field (no
+# colon, an empty name, a NUL, CR or LF in its name or value) is left out, so
+# the block may be empty.
+#
+# 1.14.1 — 0 when `a` cannot hold the block or any field of it. Through 1.14.0
+# a field that did not fit ended the parse with the fields before it, or was
+# skipped, and that partial block read as the whole: a response whose
+# Transfer-Encoding or Content-Length came after it was framed without it, as
+# SANDHI_OK.
+#
+# 1.14.1 — an obs-fold line (one opening with SP or HTAB) continues the field
+# line before it: it is unfolded into that field's value with one SP (RFC 9112
+# §5.2), and left out with that line when it was left out. A field's fold lines
+# are joined in one allocation (`_sandhi_hdr_field_a`), so a block costs memory
+# linear in its size. Through 1.14.0 a fold line was kept as a field of its own
+# whose name began with a space, which the smuggling checks never counted:
+# `Content-Length: 5` then ` 6` framed 5 bytes where a parser that unfolds
+# refuses the message. Fold lines that open the block are left out
+# (`_sandhi_headers_parse_x_a` reports them, and the client refuses such a
+# response).
 fn sandhi_headers_parse_a(a, buf, blen): i64 {
+    var bad[8];
+    return _sandhi_headers_parse_x_a(a, buf, blen, &bad);
+}
+
+# The offset of the first line at or after `i` of the `[u8]` slice at `sp`
+# (`blen` bytes) that does not open with SP or HTAB: past the obs-fold lines
+# that start at `i`, each ending at its LF (the last one at `blen` without
+# one). 1.14.1
+fn _sandhi_hdr_folds_end(sp, i, blen): i64 {
+    var s: [u8] = 0;
+    slice_set(&s, slice_ptr(sp), slice_len(sp));
+    var k = i;
+    while (k < blen && (s[k] == 32 || s[k] == 9)) {
+        while (k < blen && s[k] != 10) { k = k + 1; }
+        if (k < blen) { k = k + 1; }
+    }
+    return k;
+}
+
+# The obs-fold line ptr[start, end) (its line end excluded) as a piece of the
+# value it continues: its content without the whitespace around it, whose
+# start goes to the word at `cell`. Its length, 0 for a line of whitespace
+# alone, or -1 when it holds a NUL, CR or LF: the field it continues is
+# dropped, as a field holding one on a line of its own is. 1.14.1
+fn _sandhi_hdr_fold_piece(ptr, start, end, cell): i64 {
+    var b: [u8] = 0;
+    slice_set(&b, ptr, end);
+    var s = start;
+    var e = end;
+    while (s < e && (b[s] == 32 || b[s] == 9)) { s = s + 1; }
+    while (e > s && (b[e - 1] == 32 || b[e - 1] == 9)) { e = e - 1; }
+    var k = s;
+    while (k < e) {
+        if (b[k] == 0 || b[k] == 13 || b[k] == 10) { return 0 - 1; }
+        k = k + 1;
+    }
+    store64(cell, s);
+    return e - s;
+}
+
+# Unfold the obs-fold lines in [from, to) of the `[u8]` slice at `sp` onto a
+# value of `vlen` bytes (RFC 9112 §5.2): each line's piece
+# (`_sandhi_hdr_fold_piece`; a line ends at its LF, its CR before it
+# excluded) after one SP, or with none onto an empty value. The joined length,
+# or -1 when a piece drops the field. With `out` not 0 the SPs and pieces are
+# written after its first `vlen` bytes; with `out` 0 nothing is written, so a
+# caller can size the value first and allocate it once. 1.14.1
+fn _sandhi_hdr_join_folds(sp, from, to, out, vlen): i64 {
+    var s: [u8] = 0;
+    slice_set(&s, slice_ptr(sp), slice_len(sp));
+    var n = vlen;
+    var k = from;
+    var ps[8];
+    while (k < to) {
+        var le = k;
+        while (le < to && s[le] != 10) { le = le + 1; }
+        var te = le;
+        if (te > k && s[te - 1] == 13) { te = te - 1; }
+        var pl = _sandhi_hdr_fold_piece(slice_ptr(sp), k, te, &ps);
+        if (pl < 0) { return 0 - 1; }
+        if (pl > 0) {
+            if (n > 0) {
+                if (out != 0) { store8(out + n, 32); }
+                n = n + 1;
+            }
+            if (out != 0) { _sandhi_hdr_copy_checked(&s, load64(&ps), pl, out + n); }
+            n = n + pl;
+        }
+        k = le + 1;
+    }
+    return n;
+}
+
+# Add the field line [ls, le) of the `[u8]` slice at `sp` (`le` its LF, or the
+# block's end) to `h`, with the obs-fold lines in [le + 1, to) unfolded into
+# its value. 0 when it was added or left out as malformed; -1 when `a` could
+# not hold it. 1.14.1 — the joined value is sized first and allocated once:
+# each fold line copied the value again, so N folds on one field cost N^2
+# bytes (512 MB of heap for one 64 KB response head).
+fn _sandhi_hdr_field_a(a, h, sp, ls, le, to): i64 {
+    var s: [u8] = 0;
+    slice_set(&s, slice_ptr(sp), slice_len(sp));
+    var te = le;
+    if (te > ls && s[te - 1] == 13) { te = te - 1; }
+    var colon = ls;
+    while (colon < te && s[colon] != 58) { colon = colon + 1; }
+    if (colon >= te) { return 0; }
+    # Name: [ls, colon) without the whitespace before the colon.
+    var name_end = colon;
+    while (name_end > ls && (s[name_end - 1] == 32 || s[name_end - 1] == 9)) { name_end = name_end - 1; }
+    var name_len = name_end - ls;
+    if (name_len <= 0) { return 0; }
+    # 1.13.7 — a field whose name or value holds a NUL is dropped, as one
+    # holding CR / LF is (`_sandhi_hdr_add_owned_a`). Through 1.13.6 it was
+    # kept cut at the NUL: `Content-Length\0x: 5` was read as Content-Length,
+    # and `\0X: v` as a field with an empty name (RFC 9110 §5.5).
+    if (_sandhi_hdr_range_has_nul(&s, ls, te) == 1) { return 0; }
+    var fs = le + 1;
+    if (fs > to) { fs = to; }
+    # Value: [colon + 1, te) without the whitespace around it.
+    var vs = colon + 1;
+    var ve = te;
+    while (vs < ve && (s[vs] == 32 || s[vs] == 9)) { vs = vs + 1; }
+    while (ve > vs && (s[ve - 1] == 32 || s[ve - 1] == 9)) { ve = ve - 1; }
+    var total = _sandhi_hdr_join_folds(&s, fs, to, 0, ve - vs);
+    if (total < 0) { return 0; }
+    var name = alloc_via(a, name_len + 1);
+    if (name == 0) { return 0 - 1; }
+    _sandhi_hdr_copy_checked(&s, ls, name_len, name);
+    store8(name + name_len, 0);
+    var val = 0;
+    if (fs == to) {
+        val = _sandhi_hdr_trim_copy_a(a, slice_ptr(sp), colon + 1, te);
+        if (val == 0) { return 0 - 1; }
+    } else {
+        val = alloc_via(a, total + 1);
+        if (val == 0) { return 0 - 1; }
+        _sandhi_hdr_copy_checked(&s, vs, ve - vs, val);
+        _sandhi_hdr_join_folds(&s, fs, to, val, ve - vs);
+        store8(val + total, 0);
+    }
+    # 1.9.13 — hand `name`/`val` over rather than re-copying them: both were
+    # just allocated out of `a` and are referenced by nothing else. Same
+    # validation as the public adder's.
+    if (_sandhi_hdr_add_owned_a(a, h, name, val) == 0 - 2) { return 0 - 1; }
+    return 0;
+}
+
+# `sandhi_headers_parse_a`, with the word at `bad_cell` set to 1 when the
+# block opens with an obs-fold line, whitespace before its first field line
+# (RFC 9112 §2.2: reject the message, or leave such lines out; they are left
+# out here), else 0. The client's response paths refuse such a block. 0 when
+# `a` cannot hold the block or any field of it. 1.14.1
+fn _sandhi_headers_parse_x_a(a, buf, blen, bad_cell): i64 {
+    store64(bad_cell, 0);
     var h = sandhi_headers_new_a(a);
     if (h == 0) { return 0; }
     # 1.13.7 (cyrius 6.7.18's D1) — the block is read through a fn-local
@@ -379,61 +524,22 @@ fn sandhi_headers_parse_a(a, buf, blen): i64 {
     var s: [u8] = 0;
     slice_set(&s, buf, blen);
     var i = 0;
+    # Fold lines before the first field line continue nothing: left out.
+    if (blen > 0 && (s[0] == 32 || s[0] == 9)) {
+        store64(bad_cell, 1);
+        i = _sandhi_hdr_folds_end(&s, 0, blen);
+    }
     while (i < blen) {
         # End-of-headers marker — empty line.
-        if (i + 1 < blen && s[i] == 13 && s[i + 1] == 10) {
-            return h;
-        }
+        if (i + 1 < blen && s[i] == 13 && s[i + 1] == 10) { return h; }
         if (s[i] == 10) { return h; }
-
-        # Find end of line (next LF).
-        var line_start = i;
-        var line_end = i;
-        while (line_end < blen && s[line_end] != 10) {
-            line_end = line_end + 1;
-        }
-        # Strip trailing CR.
-        var trim_end = line_end;
-        if (trim_end > line_start && s[trim_end - 1] == 13) {
-            trim_end = trim_end - 1;
-        }
-
-        # Find colon. If absent, skip the line.
-        var colon = line_start;
-        while (colon < trim_end && s[colon] != 58) {
-            colon = colon + 1;
-        }
-        if (colon < trim_end) {
-            # Name: [line_start, colon) — trim trailing whitespace.
-            var name_end = colon;
-            while (name_end > line_start && (s[name_end - 1] == 32 || s[name_end - 1] == 9)) {
-                name_end = name_end - 1;
-            }
-            var name_len = name_end - line_start;
-            # 1.13.7 — a field whose name or value holds a NUL is dropped, as
-            # one holding CR / LF is (`_sandhi_hdr_add_owned_a`). Through
-            # 1.13.6 it was kept cut at the NUL: `Content-Length\0x: 5` was
-            # read as Content-Length, and `\0X: v` as a field with an empty
-            # name (RFC 9110 §5.5: NUL is never valid in a field).
-            if (_sandhi_hdr_range_has_nul(&s, line_start, trim_end) == 1) { name_len = 0; }
-            if (name_len > 0) {
-                var name = alloc_via(a, name_len + 1);
-                if (name == 0) { return h; }
-                _sandhi_hdr_copy_checked(&s, line_start, name_len, name);
-                store8(name + name_len, 0);
-
-                # Value: [colon+1, trim_end) — trim leading + trailing whitespace.
-                var val = _sandhi_hdr_trim_copy_a(a, buf, colon + 1, trim_end);
-                if (val == 0) { return h; }
-                # 1.9.13 — hand `name`/`val` over rather than re-copying them.
-                # Both were just allocated out of `a` two lines up and are
-                # referenced by nothing else, so the public adder's defensive
-                # dup was pure waste on this path. Same validation.
-                _sandhi_hdr_add_owned_a(a, h, name, val);
-            }
-        }
-
-        i = line_end + 1;
+        # The field line [i, le), then the fold lines that continue it.
+        var le = i;
+        while (le < blen && s[le] != 10) { le = le + 1; }
+        var to = blen;
+        if (le < blen) { to = _sandhi_hdr_folds_end(&s, le + 1, blen); }
+        if (_sandhi_hdr_field_a(a, h, &s, i, le, to) < 0) { return 0; }
+        i = to;
     }
     return h;
 }

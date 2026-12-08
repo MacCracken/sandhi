@@ -40,7 +40,8 @@ var r2 = sandhi_http_get_opts("http://api.example.com/ping", 0, opts);
 
 When the pool is attached, sandhi:
 
-1. Emits `Connection: keep-alive` semantics (omits the `Connection: close` header).
+1. Emits `Connection: keep-alive` semantics: no `close` token, so its `Connection`
+   header lists only `TE` (since 1.14.1; before, a pooled request sent none).
 2. Tries to take an idle conn for this route before opening a new one.
 3. Reads the response using framing-aware recv (`Content-Length` or chunked), so
    the conn can stay alive past the response boundary.
@@ -53,6 +54,15 @@ When the pool is attached, sandhi:
   kernel-buffer state hot.
 - **Stale skip** — a conn whose `last_used + idle_timeout_ms < now` is closed
   on take (peer likely dropped it) and the next candidate is tried.
+- **Closed skip** — a conn whose socket has something to read while no request is
+  outstanding is closed on take too, and the next candidate is tried: the server
+  closed it, reset it, or wrote something unasked (such as a `408` when its own idle
+  timeout ran out). Over HTTPS since 1.14.1: through 1.14.0 only a plaintext conn was
+  judged, so a TLS conn the server had closed while it sat idle was handed out again
+  (a `POST` on it failed `SANDHI_ERR_CONNECT`, and an unasked `408` was returned as
+  the next request's answer). A TLS 1.3 session ticket or key update that arrives on
+  an idle conn costs one new handshake the same way, which is rare: tickets come
+  before the first response, and reading it drains them.
 - **FIFO eviction when full** — when a put would exceed `max_per_host`, the
   *oldest* idle conn for that route is closed to make room. Bounded memory.
 
@@ -85,7 +95,11 @@ hands back to the caller — you don't have to do anything.
   must outlive the pool and must not be reset while the pool is in use.
 - **Per route:** its key (from the pool's allocator) and a vector of conns (global heap),
   about 150-300 bytes, kept for the pool's life even once the route is empty
-  (reclaiming it is roadmap 1.14.5).
+  (reclaiming it is roadmap 1.14.5). A close keeps them too, so a pool reused after
+  `sandhi_http_pool_close` does not make them again (since 1.14.1; through 1.14.0 each
+  close dropped them and the route's next put made new ones). An HTTP/2 route that an
+  `_auto` promotion used also keeps a list of the connections the promotion built for it,
+  about 150 bytes from the pool's allocator, made by its first promotion (since 1.14.1).
 - **Per idle conn:** a 64-byte conn record (`SANDHI_CONN_STRUCT_SIZE`; a freelist block
   for plaintext), and for TLS the conn's own connection arena (about 192 KB at its high
   water), held until the conn is closed. There is no separate idle record: a conn's put
@@ -100,7 +114,21 @@ sandhi_http_pool_close(pool);
 Closes every idle conn (fd + TLS context) and, since 1.14.1, every h2 conn the pool
 holds (any `_auto` request on a pooled HTTPS route whose peer picks h2; see
 `http2-manual.md`). The pool struct stays allocated and reusable — you can continue to
-use it after close; it just has no conns.
+use it after close; it just has no conns. Since 1.14.1 the close allocates nothing
+(through 1.14.0 every call kept about 300 B of global heap, 600 B once an h2 conn had
+been pooled) and keeps each route: on HTTP/2 the connection an `_auto` promotion built
+stays retired in its route, and the route's next promotion reuses it in place, while a
+connection you stored with `sandhi_http_pool_put_h2` is let go of (the pool keeps no
+reference to your memory). A conn put back by another thread while a close runs may
+stay pooled.
+
+An HTTP/2 connection stored in two pools (with `sandhi_http_pool_put_h2`, say one that
+`sandhi_http_pool_take_h2` handed out) is one connection: closing either pool closes
+it. Each pool keys the route with its own key, from its own allocator, so resetting one
+pool's arena once that pool is done with leaves the other intact. A connection an
+`_auto` promotion built stays with the route that built it: another pool or route you
+store it in uses it while it is live and lets it go at its close, and only its own
+route's next promotion reuses it (since 1.14.1).
 
 `sandhi_http_pool_close_h2_conns(pool)` closes only the h2 side and keeps the 1.1 conns.
 Through 1.14.0 the generic close cleared the h2 map without closing its conns, so it had

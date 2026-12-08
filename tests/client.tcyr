@@ -152,6 +152,7 @@ var _tc_b10k = 0;
 
 # A chunked 302 whose Location and Content-Type come only in its trailers.
 var _tc_trailer_302 = 0;
+var _tc_big_head = 0;
 var _tc_bare = 0;
 var _tc_leak = 0;
 var _tc_next = 0;
@@ -162,6 +163,19 @@ fn _tc_trailer_init() {
     var o = _tc_cat(b, 0, "HTTP/1.1 302 Found\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n");
     _tc_cat(b, o, "Location: /via-trailer\r\nContent-Type: text/evil\r\nX-Checksum: abc\r\n\r\n");
     _tc_trailer_302 = b;
+    return b;
+}
+
+# A 200 whose 4000-byte body ("x" each) is one chunk, 0xfa0.
+var _tc_chunk4k = 0;
+
+fn _tc_chunk4k_init() {
+    if (_tc_chunk4k != 0) { return _tc_chunk4k; }
+    var b = alloc(4096);
+    var o = _tc_cat(b, 0, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nfa0\r\n");
+    memset(b + o, 120, 4000);
+    _tc_cat(b, o + 4000, "\r\n0\r\n\r\n");
+    _tc_chunk4k = b;
     return b;
 }
 
@@ -223,6 +237,10 @@ fn _tc_answer(cfd, req, hl) {
         _tc_send(cfd, "HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551621\r\n\r\n");
         sock_send_all(cfd, _tc_b10k, 10000);
         return 1;
+    } elif (_tc_pfx(path, "/big-head ") == 1) {
+        _tc_send(cfd, _tc_big_head);
+    } elif (_tc_pfx(path, "/clen-max ") == 1) {
+        _tc_send(cfd, "HTTP/1.1 200 OK\r\nContent-Length: 9223372036854775807\r\n\r\nok");
     } elif (_tc_pfx(path, "/empty ") == 1) {
         return 1;
     } elif (_tc_pfx(path, "/s407-next ") == 1) {
@@ -236,6 +254,14 @@ fn _tc_answer(cfd, req, hl) {
         _tc_send(cfd, "HTTP/1.1 302 Found\r\nLocation: http://localhost:24510/s407-next\r\nContent-Length: 0\r\n\r\n");
     } elif (_tc_pfx(path, "/trailer ") == 1) {
         _tc_send(cfd, _tc_trailer_init());
+    } elif (_tc_pfx(path, "/chunk-zz ") == 1) {
+        _tc_send(cfd, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nhello\r\n0\r\n\r\n");
+    } elif (_tc_pfx(path, "/chunk-big ") == 1) {
+        _tc_send(cfd, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n80000000\r\nhello\r\n0\r\n\r\n");
+    } elif (_tc_pfx(path, "/chunk-late ") == 1) {
+        _tc_send(cfd, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\nzz\r\n");
+    } elif (_tc_pfx(path, "/chunk-4k ") == 1) {
+        _tc_send(cfd, _tc_chunk4k_init());
     } else {
         _tc_send(cfd, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
     }
@@ -399,13 +425,19 @@ fn test_request_oom_no_crash() {
     store8(_tc_longurl + o + 400, 0);
     var crashes = 0;
     var odd = 0;
+    # Windows reports a refused loopback connect only after its SYN retries
+    # (about 2 s), and most sizes reach the connect, so it samples fewer.
+    var step = 16;
+    #ifdef CYRIUS_TARGET_WIN
+    step = 128;
+    #endif
     var n = 64;
     while (n <= 4096) {
         var e = _tc_child(&_tc_get_long, n);
         if (e < 0) { e = _tc_get_long(n); }
         if (e >= 1000) { crashes = crashes + 1; }
         elif (e != SANDHI_ERR_INTERNAL && e != SANDHI_ERR_PARSE && e != SANDHI_ERR_CONNECT) { odd = odd + 1; }
-        n = n + 16;
+        n = n + step;
     }
     assert_eq(crashes, 0, "request OOM: no arena size crashes the request");
     assert_eq(odd, 0, "request OOM: each answers INTERNAL (no room), PARSE or CONNECT (the closed port)");
@@ -624,6 +656,20 @@ fn test_content_length_bound() {
     assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_PROTOCOL, "CL 2^64 + 5: PROTOCOL, not a 5-byte body");
     r = _tc_parse("HTTP/1.1 200 OK\r\nContent-Length: \r\n\r\nhello");
     assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_PROTOCOL, "CL empty: PROTOCOL");
+    return 0;
+}
+
+# R5 C5: the parser's short-body clamp computed body_start + n, which a
+# Content-Length near 2^63 - 1 overflows: the clamp was skipped and the copy
+# of n + 1 bytes failed, INTERNAL rather than the bytes there. Mutation:
+# `body_start + n > blen` again fails the first two rows.
+fn test_content_length_clamp_no_overflow() {
+    var r = _tc_parse("HTTP/1.1 200 OK\r\nContent-Length: 9223372036854775807\r\n\r\nok");
+    assert_eq(_tc_body_is(r, "ok"), 1, "CL 2^63 - 1: the short body is clamped to the bytes there");
+    r = _tc_parse("HTTP/1.1 200 OK\r\nContent-Length: 9223372036854775800\r\n\r\nabc");
+    assert_eq(_tc_body_is(r, "abc"), 1, "CL 2^63 - 8: clamped too");
+    r = _tc_parse("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokay");
+    assert_eq(_tc_body_is(r, "ok"), 1, "CL 2: a longer buffer is still cut at the length");
     return 0;
 }
 
@@ -1087,7 +1133,11 @@ fn test_bodiless_live() {
 }
 
 # S1-08 live: `Content-Length: 18446744073709551621` and 10,000 bytes came back
-# OK with a 5-byte body.
+# OK with a 5-byte body. R5 C5: the framing read's check of a declared
+# Content-Length against max_response_bytes computed body_start + CL, which
+# 2^63 - 1 overflows, so that one was read toward its end until the peer
+# closed. Mutation: `body_start + content_length > max` again fails the
+# message row.
 fn test_content_length_live() {
     var th = _tc_start(24505);
     if (th == 0) { assert_eq(1, 1, "CL live: loopback or threads unavailable — skipped"); return 0; }
@@ -1095,6 +1145,11 @@ fn test_content_length_live() {
     sandhi_http_options_total_ms(o, 3000);
     var r = sandhi_http_get_opts(_tc_url(24505, "/clen-wrap"), 0, o);
     assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_PROTOCOL, "CL live: PROTOCOL");
+    r = sandhi_http_get_opts(_tc_url(24505, "/clen-max"), 0, o);
+    assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_PROTOCOL, "CL 2^63 - 1 live: PROTOCOL");
+    var m = sandhi_http_err_message(r);
+    assert_eq(m != 0 && strstr(m, "declares Content-Length 9223372036854775807,") >= 0, 1,
+      "CL 2^63 - 1 live: refused as a declared length over the cap, before its body is read");
     var p = sandhi_http_pool_new(4, 60000);
     sandhi_http_options_pool(o, p);
     r = sandhi_http_get_opts(_tc_url(24505, "/clen-wrap"), 0, o);
@@ -1235,8 +1290,25 @@ var _tc_dns_fd = 0 - 1;
 var _tc_dns_mode = 0;
 var _tc_dns_n = 0;
 
+# A reply to the AAAA query q[0, n) into `r`: AAAA fd00::7 for its question.
+fn _tc_dns_reply6(q, n, r) {
+    memcpy(r, q, n);
+    store8(r + 2, 0x81); store8(r + 3, 0x80);
+    store8(r + 4, 0); store8(r + 5, 1); store8(r + 6, 0); store8(r + 7, 1);
+    store8(r + 8, 0); store8(r + 9, 0); store8(r + 10, 0); store8(r + 11, 0);
+    store8(r + n, 0xC0); store8(r + n + 1, 0x0C);
+    store8(r + n + 2, 0); store8(r + n + 3, 28); store8(r + n + 4, 0); store8(r + n + 5, 1);
+    store8(r + n + 6, 0); store8(r + n + 7, 0); store8(r + n + 8, 0); store8(r + n + 9, 60);
+    store8(r + n + 10, 0); store8(r + n + 11, 16);
+    memset(r + n + 12, 0, 16);
+    store8(r + n + 12, 0xFD);
+    store8(r + n + 27, 7);
+    return n + 28;
+}
+
 # Answer one query on `_tc_dns_fd`. Mode 1 sends a datagram with a wrong TXID
-# first; mode 2 drops the first query; mode 3 answers another question.
+# first; mode 2 drops the first query; mode 3 answers another question; mode 4
+# answers an AAAA query.
 fn _tc_dns_server(arg) {
     var q[512];
     var r[512];
@@ -1260,7 +1332,9 @@ fn _tc_dns_server(arg) {
                     }
                     var other = 0;
                     if (_tc_dns_mode == 3) { other = 1; }
-                    var rl = _tc_dns_reply(&q, n, &r, other);
+                    var rl = 0;
+                    if (_tc_dns_mode == 4) { rl = _tc_dns_reply6(&q, n, &r); }
+                    else { rl = _tc_dns_reply(&q, n, &r, other); }
                     sys_sendto(_tc_dns_fd, &r, rl, 0, &sa, salen);
                     answered = 1;
                 }
@@ -1304,6 +1378,113 @@ fn test_dns_lookup_live() {
     assert_eq(_tc_dns_run(2, 2000), 0x0708090A, "dns live: a lost query is sent again");
     assert(clock_now_ms() - t0 < 1900, "dns live: within the lookup's time");
     assert_eq(_tc_dns_run(3, 600), 0 - 1, "dns live: an answer to another question is refused");
+    return 0;
+}
+
+# 1 when the 16 bytes at `p` are the IPv6 address `s` (text form).
+fn _tc_v6_is(p, s) {
+    var want[16];
+    if (_sandhi_net_parse_ipv6(s, &want) != 0) { return 0; }
+    return memeq(p, &want, 16);
+}
+
+# CLIENT-3: the stdlib's resolv.conf scan yields IPv4 nameservers only, so a
+# resolv.conf listing only IPv6 ones (an IPv6-only network's RDNSS, a
+# container's IPv6 DNS) sent every lookup to 127.0.0.1. Mutation: answering
+# 127.0.0.1 without the IPv6 scan in `_sandhi_resolve_ns_in` fails the
+# IPv6-only rows.
+fn test_resolv_conf_ipv6_nameserver() {
+    var path = "_t_client_rc6.tmp";
+    var c1 = "# v6 only\nnameserver fd00::53\nnameserver 2001:db8::1\n";
+    if (_tc_write_file(path, c1, strlen(c1)) == 0) {
+        assert_eq(1, 1, "resolv.conf v6: cannot write a temp file — skipped");
+        return 0;
+    }
+    var ns6[16];
+    memset(&ns6, 0, 16);
+    assert_eq(_sandhi_resolve_ns_in(path, &ns6), 0 - 1, "resolv.conf v6: only IPv6 nameservers, so an IPv6 one");
+    assert_eq(_tc_v6_is(&ns6, "fd00::53"), 1, "resolv.conf v6: the first of them");
+    var c2 = "nameserver fd00::53\nnameserver 10.0.0.2\n";
+    _tc_write_file(path, c2, strlen(c2));
+    assert_eq(_sandhi_resolve_ns_in(path, &ns6), 0x0200000A, "resolv.conf v6: an IPv4 one is asked first, wherever listed");
+    var c3 = "\tnameserver  2001:db8::53  # site\r\n";
+    _tc_write_file(path, c3, strlen(c3));
+    memset(&ns6, 0, 16);
+    assert_eq(_sandhi_resolve_ns_in(path, &ns6), 0 - 1, "resolv.conf v6: blanks, a comment and a CR around it");
+    assert_eq(_tc_v6_is(&ns6, "2001:db8::53"), 1, "resolv.conf v6: read as the address");
+    var c4 = "nameserver ::1";
+    _tc_write_file(path, c4, strlen(c4));
+    memset(&ns6, 0, 16);
+    assert_eq(_sandhi_resolve_ns_in(path, &ns6), 0 - 1, "resolv.conf v6: a last line with no newline");
+    assert_eq(_tc_v6_is(&ns6, "::1"), 1, "resolv.conf v6: is read too");
+    var c5 = "nameserver fe80::1%eth0\nnameserver fd00::zz\nnameserver\n";
+    _tc_write_file(path, c5, strlen(c5));
+    assert_eq(_sandhi_resolve_ns_in(path, &ns6), INADDR_LOOPBACK(),
+      "resolv.conf v6: a scoped or malformed one is not used");
+    var c6 = "search example\n";
+    _tc_write_file(path, c6, strlen(c6));
+    assert_eq(_sandhi_resolve_ns_in(path, &ns6), INADDR_LOOPBACK(), "resolv.conf v6: none listed, 127.0.0.1");
+    sys_unlink(path);
+    assert_eq(_sandhi_resolve_ns_in(path, &ns6), INADDR_LOOPBACK(), "resolv.conf v6: no file, 127.0.0.1");
+    return 0;
+}
+
+# Look svc.example.test up (`v6` 0: A, 1: AAAA) through the resolv.conf(5)
+# file at `path`, against a responder on [::1]:24535: the A address, the
+# AAAA address's last byte, -1 or 0 when the lookup failed, or -2 when the
+# fixture is unavailable.
+fn _tc_dns6_run(path, v6) {
+    var fd = sys_socket(AF_INET6, SOCK_DGRAM, 0);
+    if (fd < 0) { return 0 - 2; }
+    var one[16];
+    memset(&one, 0, 16);
+    store8(&one + 15, 1);
+    var sa = sockaddr_in6(&one, 24535);
+    if (sa == 0 || sys_bind(fd, sa, 28) < 0) { sock_close(fd); return 0 - 2; }
+    _tc_dns_fd = fd;
+    _tc_dns_mode = 4 * v6;
+    _tc_dns_n = 0;
+    var th = thread_create(&_tc_dns_server, 0);
+    var a = arena_allocator(65536);
+    var v = 0;
+    if (v6 == 0) {
+        v = _sandhi_resolve_ipv4_query_conf_a(a, "svc.example.test", 0x1234, 1500, path, 24535);
+    } else {
+        var p = _sandhi_resolve_ipv6_query_conf_a(a, "svc.example.test", 0x1234, 1500, path, 24535);
+        if (p != 0) {
+            v = load8(p + 15);
+            if (load8(p) != 0xFD) { v = 0; }
+        }
+    }
+    thread_join(th);
+    sock_close(fd);
+    return v;
+}
+
+# CLIENT-3 live: with only an IPv6 nameserver listed, the A and the AAAA
+# lookups ask it over IPv6. Mutation: as above (the queries go to 127.0.0.1,
+# where nothing answers).
+fn test_dns_ipv6_nameserver_live() {
+    #ifdef CYRIUS_TARGET_WIN
+    assert_eq(1, 1, "dns v6 live: Windows looks names up with the system resolver — skipped");
+    return 0;
+    #endif
+    if (THREADS_CONCURRENT != 1) { assert_eq(1, 1, "dns v6 live: threads unavailable — skipped"); return 0; }
+    var path = "_t_client_rc6l.tmp";
+    var rc = "nameserver ::1\n";
+    if (_tc_write_file(path, rc, strlen(rc)) == 0) {
+        assert_eq(1, 1, "dns v6 live: cannot write a temp file — skipped");
+        return 0;
+    }
+    var v = _tc_dns6_run(path, 0);
+    if (v == 0 - 2) {
+        sys_unlink(path);
+        assert_eq(1, 1, "dns v6 live: no IPv6 loopback — skipped");
+        return 0;
+    }
+    assert_eq(v, 0x0708090A, "dns v6 live: the A lookup asks the IPv6 nameserver");
+    assert_eq(_tc_dns6_run(path, 1), 7, "dns v6 live: and so does the AAAA lookup");
+    sys_unlink(path);
     return 0;
 }
 
@@ -1524,6 +1705,2563 @@ fn test_redirect_strip_live() {
     return 0;
 }
 
+# ================================================================
+# TLS timeouts (CLIENT-1, CLIENT-2, STREAM-1, STREAM-2)
+# ================================================================
+#
+# read_ms / write_ms bound each recv() / send(); total_ms bounds the whole
+# request, each TLS read and write as a whole included. The peers run on
+# threads: a TLS server on the fixture certificate, and a relay that passes
+# the server's bytes on a little at a time.
+
+var _tc_tls_cert = 0;
+var _tc_tls_cert_len = 0;
+var _tc_tls_key = 0;
+var _tc_tls_key_len = 0;
+var _tc_tls_lfd = 0 - 1;
+var _tc_tls_mode = 0;
+var _tc_tls_want = 0;
+var _tc_tls_got = 0;
+var _tc_tls_buf = 0;
+var _tc_tls_head = 0;
+var _tc_tls_body = 0;
+var _tc_tls_body_len = 16384;
+var _tc_tls_release = 0;
+var _tc_tls_gave_up = 0;
+var _tc_rl_lfd = 0 - 1;
+var _tc_rl_to = 0;
+var _tc_rl_buf = 0;
+var _tc_cs_n = 0;
+
+# 1 when TLS, threads and the fixture certificate and key are there (read
+# once, with the peers' buffers), else 0.
+fn _tc_tls_ready() {
+    if (tls_available() == 0 || THREADS_CONCURRENT != 1) { return 0; }
+    if (_tc_tls_cert != 0) { return 1; }
+    var c = alloc(8192);
+    var k = alloc(8192);
+    var cl = file_read_all("programs/_tls_fixtures/cert.der", c, 8192);
+    var kl = file_read_all("programs/_tls_fixtures/key.pem", k, 8192);
+    if (cl <= 0 || kl <= 0) { return 0; }
+    _tc_tls_buf = alloc(16384);
+    _tc_rl_buf = alloc(4096);
+    _tc_tls_body = alloc(_tc_tls_body_len);
+    memset(_tc_tls_body, 98, _tc_tls_body_len);
+    _tc_tls_head = alloc(128);
+    var o = _tc_cat(_tc_tls_head, 0, "HTTP/1.1 200 OK\r\nContent-Length: ");
+    o = _tc_int(_tc_tls_head, o, _tc_tls_body_len);
+    _tc_cat(_tc_tls_head, o, "\r\nConnection: close\r\n\r\n");
+    _tc_tls_cert_len = cl;
+    _tc_tls_key = k;
+    _tc_tls_key_len = kl;
+    _tc_tls_cert = c;
+    return 1;
+}
+
+# Options trusting the fixture, with `read_ms`, `write_ms` and `total_ms`.
+fn _tc_tls_opts(read_ms, write_ms, total_ms) {
+    var o = sandhi_http_options_new();
+    sandhi_http_options_tls_policy(o, sandhi_tls_policy_new_trust_store("programs/_tls_fixtures/cert.pem"));
+    sandhi_http_options_read_ms(o, read_ms);
+    sandhi_http_options_write_ms(o, write_ms);
+    sandhi_http_options_total_ms(o, total_ms);
+    return o;
+}
+
+# "https://127.0.0.1:<port>/x" on the heap.
+fn _tc_https(port) {
+    var u = alloc(64);
+    var o = _tc_cat(u, 0, "https://127.0.0.1:");
+    o = _tc_int(u, o, port);
+    _tc_cat(u, o, "/x");
+    return u;
+}
+
+# Hold the send (`snd` 1) or receive buffer of `fd` to about `n` bytes:
+# SO_SNDBUF / SO_RCVBUF, which the stdlib does not name.
+fn _tc_sockbuf(fd, snd, n) {
+    #ifdef CYRIUS_TARGET_AGNOS
+    return 0 - 38;
+    #endif
+    var opt = 8;
+    if (snd == 1) { opt = 7; }
+    #ifdef CYRIUS_TARGET_MACOS
+    opt = 0x1002;
+    if (snd == 1) { opt = 0x1001; }
+    #endif
+    #ifdef CYRIUS_TARGET_WIN
+    opt = 0x1002;
+    if (snd == 1) { opt = 0x1001; }
+    #endif
+    return _net_setopt_int(fd, SOL_SOCKET, opt, n);
+}
+
+# Read the request head on `t`, then `want` body bytes, sleeping `gap` ms
+# after each read: the body bytes read, or -1 when the conn ended first.
+fn _tc_tls_take(t, want, gap) {
+    var m = 0;
+    var got = 0;
+    while (m < 4 || got < want) {
+        var n = tls_read(t, _tc_tls_buf, 16384);
+        if (n <= 0) { return 0 - 1; }
+        var i = 0;
+        while (i < n && m < 4) {
+            var ch = load8(_tc_tls_buf + i);
+            if (ch == 10 && (m == 1 || m == 3)) { m = m + 1; }
+            elif (ch == 13 && m == 2) { m = 3; }
+            elif (ch == 13) { m = 1; }
+            else { m = 0; }
+            i = i + 1;
+        }
+        if (m == 4) { got = got + n - i; }
+        if (gap > 0) { sleep_ms(gap); }
+    }
+    return got;
+}
+
+# One TLS conn on `_tc_tls_lfd`. After the request head, by `_tc_tls_mode`:
+#   0  read `_tc_tls_want` body bytes a record at a time, 4 ms apart, then
+#      answer 200
+#   1  answer 200 with `_tc_tls_body`, then wait for the client to go
+#   2  neither say nor read anything more until `_tc_tls_release` is set
+#      (30 s at most; `_tc_tls_gave_up` is then 1)
+#   3  send a 16 KiB record's header, then a byte every 250 ms for 3 s, or
+#      until the client has gone
+fn _tc_tls_server(arg) {
+    if (fd_wait_ready(_tc_tls_lfd, 0, 5000) != 1) { return 0; }
+    var at, c = sock_accept(_tc_tls_lfd);
+    if (is_err_result(at) == 1) { return 0; }
+    _sandhi_conn_set_timeout_ms(c, 5000, _SANDHI_SO_RCVTIMEO);
+    _sandhi_conn_set_timeout_ms(c, 5000, _SANDHI_SO_SNDTIMEO);
+    var t = tls_accept(c, _tc_tls_cert, _tc_tls_cert_len, _tc_tls_key, _tc_tls_key_len);
+    if (t == 0) { sock_close(c); return 0; }
+    if (_tc_tls_mode == 0) {
+        var got = _tc_tls_take(t, _tc_tls_want, 4);
+        _tc_tls_got = got;
+        if (got >= _tc_tls_want) {
+            var ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+            tls_write(t, ok, strlen(ok));
+        }
+    } elif (_tc_tls_take(t, 0, 0) >= 0) {
+        if (_tc_tls_mode == 1) {
+            tls_write(t, _tc_tls_head, strlen(_tc_tls_head));
+            tls_write(t, _tc_tls_body, _tc_tls_body_len);
+            fd_wait_ready(c, 0, 5000);
+        } elif (_tc_tls_mode == 2) {
+            var end = clock_now_ms() + 30000;
+            while (atomic_load(&_tc_tls_release) == 0 && clock_now_ms() < end) { sleep_ms(10); }
+            if (atomic_load(&_tc_tls_release) == 0) { atomic_store(&_tc_tls_gave_up, 1); }
+        } else {
+            var hdr[8];
+            store8(&hdr, 23);
+            store8(&hdr + 1, 3);
+            store8(&hdr + 2, 3);
+            store8(&hdr + 3, 0x40);
+            store8(&hdr + 4, 0);
+            sock_send(c, &hdr, 5);
+            var k = 0;
+            while (k < 12) {
+                sleep_ms(250);
+                var st, sn = sock_send(c, &hdr, 1);
+                if (is_err_result(st) == 1) { k = 12; }
+                k = k + 1;
+            }
+        }
+    }
+    tls_close(t);
+    sock_close(c);
+    return 0;
+}
+
+# Listen on `port` and start the TLS server in `mode`: its thread, or 0.
+fn _tc_tls_start(port, mode) {
+    _tc_tls_lfd = _tc_listen(port);
+    if (_tc_tls_lfd < 0) { return 0; }
+    if (mode == 0 || mode == 2) { _tc_sockbuf(_tc_tls_lfd, 0, 16384); }
+    _tc_tls_mode = mode;
+    atomic_store(&_tc_tls_release, 0);
+    atomic_store(&_tc_tls_gave_up, 0);
+    return thread_create(&_tc_tls_server, 0);
+}
+
+# One client on `_tc_rl_lfd`, relayed to the server on `_tc_rl_to`: the
+# client's bytes go on at once, the server's 512 bytes per 10 ms, so a 16 KiB
+# record takes 320 ms to arrive and no 10 ms pass without a byte. Ends when
+# either side closes, or after 10 s.
+fn _tc_relay(arg) {
+    if (fd_wait_ready(_tc_rl_lfd, 0, 5000) != 1) { return 0; }
+    var at, cfd = sock_accept(_tc_rl_lfd);
+    if (is_err_result(at) == 1) { return 0; }
+    var st, sfd = tcp_socket();
+    if (is_err_result(st) == 1) { sock_close(cfd); return 0; }
+    var go = 1;
+    if (is_err_result(sock_connect(sfd, INADDR_LOOPBACK(), _tc_rl_to)) == 1) { go = 0; }
+    var end = clock_now_ms() + 10000;
+    while (go == 1 && clock_now_ms() < end) {
+        if (fd_wait_ready(cfd, 0, 0) == 1) {
+            var ct, cn = sock_recv(cfd, _tc_rl_buf, 4096);
+            if (is_err_result(ct) == 1 || cn <= 0) { go = 0; }
+            elif (sock_send_all(sfd, _tc_rl_buf, cn) < 0) { go = 0; }
+        }
+        if (go == 1 && fd_wait_ready(sfd, 0, 5) == 1) {
+            var rt, rn = sock_recv(sfd, _tc_rl_buf, 512);
+            if (is_err_result(rt) == 1 || rn <= 0) { go = 0; }
+            elif (sock_send_all(cfd, _tc_rl_buf, rn) < 0) { go = 0; }
+            else { sleep_ms(10); }
+        }
+    }
+    sock_close(cfd);
+    sock_close(sfd);
+    return 0;
+}
+
+# A download sink that counts.
+fn _tc_count_sink(ctx, p, n) {
+    _tc_cs_n = _tc_cs_n + n;
+    return 1;
+}
+
+# CLIENT-1 / STREAM-1: write_ms bounds each send(), not a TLS write as a
+# whole. The 1.14.1 TLS bound as first written armed now + write_ms as each
+# write's TLS deadline, and a write is the whole buffer handed to it, a
+# request body included: an HTTPS body that took longer than write_ms to
+# drain failed as TIMEOUT, however steadily the peer read. Mutation: arming
+# now + write_ms in `_sandhi_conn_send_dl` fails each row.
+fn test_tls_upload_write_ms() {
+    if (_tc_tls_ready() == 0) {
+        assert_eq(1, 1, "tls upload: TLS, threads or the fixtures unavailable — skipped");
+        return 0;
+    }
+    var n = 3145728;
+    var body = alloc(n);
+    memset(body, 120, n);
+    _tc_tls_want = n;
+    _tc_tls_got = 0;
+    var th = _tc_tls_start(24551, 0);
+    if (th == 0) { assert_eq(1, 1, "tls upload: loopback unavailable — skipped"); return 0; }
+    var r = sandhi_http_post_opts(_tc_https(24551), 0, body, n, _tc_tls_opts(0, 150, 0));
+    thread_join(th);
+    sock_close(_tc_tls_lfd);
+    assert_eq(sandhi_http_err_kind(r), SANDHI_OK, "tls upload: a body draining for longer than write_ms is sent");
+    assert_eq(sandhi_http_status(r), 200, "tls upload: and answered");
+    assert_eq(_tc_tls_got, n, "tls upload: all of it");
+
+    _tc_tls_got = 0;
+    th = _tc_tls_start(24552, 0);
+    var s = sandhi_http_stream_opts(_tc_https(24552), "POST", 0, body, n, &_tc_on_event, 0, _tc_tls_opts(0, 150, 30000));
+    thread_join(th);
+    sock_close(_tc_tls_lfd);
+    assert_eq(sandhi_stream_err(s), SANDHI_OK, "tls upload: a stream's body too, under total_ms");
+    assert_eq(_tc_tls_got, n, "tls upload: all of the stream's");
+
+    # The write itself, on a conn whose send buffer is held small, so that it
+    # waits on the peer's reads however the platform sizes its buffers.
+    n = 1048576;
+    var trust = sandhi_tls_policy_new_trust_store("programs/_tls_fixtures/cert.pem");
+    var sent[8];
+    var dl = 0;
+    var k = 0;
+    while (k < 2) {
+        _tc_tls_want = n;
+        _tc_tls_got = 0;
+        th = _tc_tls_start(24553 + k, 0);
+        var c = 0;
+        if (th != 0) { c = sandhi_conn_open_with_policy(INADDR_LOOPBACK(), 24553 + k, 1, "127.0.0.1", trust); }
+        assert_neq(c, 0, "tls upload: a TLS conn for the write");
+        if (c != 0) {
+            _tc_sockbuf(sandhi_conn_fd(c), 1, 16384);
+            _sandhi_conn_set_timeout_ms(sandhi_conn_fd(c), 100, _SANDHI_SO_SNDTIMEO);
+            store64(&sent, 0);
+            var head = "POST /x HTTP/1.1\r\nHost: x\r\n\r\n";
+            if (k == 1) { dl = clock_now_ms() + 30000; }
+            var w = _sandhi_conn_send_all_dl(c, head, strlen(head), 100, dl, &sent);
+            if (w == 0) { w = _sandhi_conn_send_all_dl(c, body, n, 100, dl, &sent); }
+            assert_eq(w, 0, "tls upload: a write outlasting write_ms is whole (no deadline, then one)");
+            assert_eq(load64(&sent), strlen(head) + n, "tls upload: and writes it all");
+            sandhi_conn_close(c);
+        }
+        if (th != 0) {
+            thread_join(th);
+            sock_close(_tc_tls_lfd);
+        }
+        k = k + 1;
+    }
+
+    # A peer that stops reading still ends the upload at write_ms, as a
+    # TIMEOUT: the TLS layer reports the expired SO_SNDTIMEO as a failed
+    # write, and the elapsed check in `_sandhi_conn_send_dl` reads it
+    # (dropping that check fails this row). The peer records whether it was
+    # still holding when the call returned, which no clock bound can tell on a
+    # slow or emulated target (encrypting the body there takes seconds).
+    th = _tc_tls_start(24565, 2);
+    if (th != 0) {
+        r = sandhi_http_post_opts(_tc_https(24565), 0, body, 3145728, _tc_tls_opts(0, 300, 0));
+        atomic_store(&_tc_tls_release, 1);
+        thread_join(th);
+        sock_close(_tc_tls_lfd);
+        assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_TIMEOUT, "tls upload: a peer that stops reading is a TIMEOUT");
+        assert_eq(atomic_load(&_tc_tls_gave_up), 0, "tls upload: at write_ms, not when the peer gives up");
+    }
+    return 0;
+}
+
+# R5 C4: write_ms as the buffered verbs arm it. The row above can tell a
+# write that timed out only from a peer that gave up (encrypting its 3 MiB
+# body takes seconds on an emulated target), so a send timeout armed 20 times
+# too long by the client's open passed every suite. This conn is opened by the
+# open the buffered verbs use (`_sandhi_http_open_a`, write_ms 300), its send
+# buffer held small, and written 1 MiB the peer never reads: the write blocks
+# once its own and the peer's small buffers are full, whatever the cipher's
+# speed (the TLS layer seals a record at a time), and ends at write_ms (~0.7 s
+# here, ~1.1 s under qemu-aarch64). Mutation: arming write_ms * 20 in
+# `_sandhi_conn_finalize_with_early_data_a`, or clamping write_ms * 40 in
+# `_sandhi_http_open_a`, fails the timing row.
+fn test_tls_open_write_ms() {
+    if (_tc_tls_ready() == 0) {
+        assert_eq(1, 1, "tls open write_ms: TLS, threads or the fixtures unavailable — skipped");
+        return 0;
+    }
+    var th = _tc_tls_start(24583, 2);
+    if (th == 0) { assert_eq(1, 1, "tls open write_ms: loopback unavailable — skipped"); return 0; }
+    var a = default_alloc();
+    var ctx = _sandhi_reqctx_new_a(a);
+    store64(ctx + SANDHI_REQCTX_OFF_TLS_POLICY, sandhi_tls_policy_new_trust_store("programs/_tls_fixtures/cert.pem"));
+    var oe[8];
+    var c = _sandhi_http_open_a(a, sandhi_url_parse(_tc_https(24583)), "POST", 0, 0, 0, 300, 0, 1, ctx, &oe);
+    assert_neq(c, 0, "tls open write_ms: the client's open, with write_ms 300");
+    if (c != 0) {
+        _tc_sockbuf(sandhi_conn_fd(c), 1, 16384);
+        var n = 1048576;
+        var body = alloc(n);
+        memset(body, 120, n);
+        var sent[8];
+        store64(&sent, 0);
+        var head = "POST /x HTTP/1.1\r\nHost: x\r\nContent-Length: 1048576\r\n\r\n";
+        var t0 = clock_now_ms();
+        var w = _sandhi_conn_send_all_dl(c, head, strlen(head), 300, 0, &sent);
+        if (w == 0) { w = _sandhi_conn_send_all_dl(c, body, n, 300, 0, &sent); }
+        var ms = clock_now_ms() - t0;
+        sandhi_conn_close(c);
+        assert_eq(w, 0 - _SANDHI_EAGAIN, "tls open write_ms: a peer that stops reading is a timeout");
+        assert_lt(load64(&sent), n, "tls open write_ms: before the body is all out");
+        assert_lt(ms, 2500, "tls open write_ms: at write_ms as the open armed it, not 20 times it");
+    }
+    atomic_store(&_tc_tls_release, 1);
+    thread_join(th);
+    sock_close(_tc_tls_lfd);
+    return 0;
+}
+
+# Start the TLS server (mode 1) on `port` behind the relay on `port` + 1:
+# the server's thread, with the relay's at `rl_cell`; 0 when unavailable.
+fn _tc_slow_start(port, rl_cell) {
+    var th = _tc_tls_start(port, 1);
+    if (th == 0) { return 0; }
+    _tc_rl_lfd = _tc_listen(port + 1);
+    if (_tc_rl_lfd < 0) {
+        sock_close(_tc_tls_lfd);
+        thread_join(th);
+        return 0;
+    }
+    _tc_rl_to = port;
+    store64(rl_cell, thread_create(&_tc_relay, 0));
+    return th;
+}
+
+fn _tc_slow_end(th, rl) {
+    thread_join(rl);
+    thread_join(th);
+    sock_close(_tc_rl_lfd);
+    sock_close(_tc_tls_lfd);
+    return 0;
+}
+
+# CLIENT-2 / STREAM-2: read_ms bounds each recv(), not a TLS record read as
+# a whole. The 1.14.1 TLS bound as first written armed now + read_ms as each
+# read's TLS deadline, and the record reader takes in a whole record before
+# it returns any of it: a response whose 16 KiB records each took longer
+# than read_ms to arrive failed as TIMEOUT, though no 10 ms passed without a
+# byte. Mutation: arming now + read_ms in `_sandhi_conn_recv_dl` fails each
+# row.
+fn test_tls_slow_response_read_ms() {
+    if (_tc_tls_ready() == 0) {
+        assert_eq(1, 1, "tls slow read: TLS, threads or the fixtures unavailable — skipped");
+        return 0;
+    }
+    var rl[8];
+    var th = _tc_slow_start(24555, &rl);
+    if (th == 0) { assert_eq(1, 1, "tls slow read: loopback unavailable — skipped"); return 0; }
+    var r = sandhi_http_get_opts(_tc_https(24556), 0, _tc_tls_opts(150, 0, 0));
+    _tc_slow_end(th, load64(&rl));
+    assert_eq(sandhi_http_err_kind(r), SANDHI_OK, "tls slow read: records slower than read_ms, bytes never are");
+    assert_eq(sandhi_http_body_len(r), _tc_tls_body_len, "tls slow read: the whole body");
+
+    th = _tc_slow_start(24557, &rl);
+    r = sandhi_http_get_opts(_tc_https(24558), 0, _tc_tls_opts(150, 0, 30000));
+    _tc_slow_end(th, load64(&rl));
+    assert_eq(sandhi_http_err_kind(r), SANDHI_OK, "tls slow read: under total_ms too, which bounds the read");
+    assert_eq(sandhi_http_body_len(r), _tc_tls_body_len, "tls slow read: the whole body under total_ms");
+
+    th = _tc_slow_start(24559, &rl);
+    _tc_cs_n = 0;
+    var d = sandhi_http_download_sink(_tc_https(24560), &_tc_count_sink, 0, _tc_tls_opts(150, 0, 0));
+    _tc_slow_end(th, load64(&rl));
+    assert_eq(sandhi_download_err(d), SANDHI_OK, "tls slow read: a download");
+    assert_eq(_tc_cs_n, _tc_tls_body_len, "tls slow read: the whole download");
+
+    th = _tc_slow_start(24561, &rl);
+    var s = sandhi_http_stream_opts(_tc_https(24562), "GET", 0, 0, 0, &_tc_on_event, 0, _tc_tls_opts(150, 0, 0));
+    _tc_slow_end(th, load64(&rl));
+    assert_eq(sandhi_stream_err(s), SANDHI_OK, "tls slow read: a stream");
+    return 0;
+}
+
+# read_ms still ends a TLS read the peer is silent for, with no total_ms, as
+# a TIMEOUT (1.14.0's classification: the TLS layer reports an expired
+# SO_RCVTIMEO as a failed read). Under total_ms a dribbled record, never
+# silent for read_ms, still ends at total_ms. Mutations: dropping the elapsed
+# check in `_sandhi_conn_recv_dl` fails the first row; arming no TLS deadline
+# there, or now + read_ms, the second.
+fn test_tls_read_timeouts() {
+    if (_tc_tls_ready() == 0) {
+        assert_eq(1, 1, "tls read timeouts: TLS, threads or the fixtures unavailable — skipped");
+        return 0;
+    }
+    var th = _tc_tls_start(24563, 2);
+    if (th == 0) { assert_eq(1, 1, "tls read timeouts: loopback unavailable — skipped"); return 0; }
+    var t0 = clock_now_ms();
+    var r = sandhi_http_get_opts(_tc_https(24563), 0, _tc_tls_opts(300, 0, 0));
+    var ms = clock_now_ms() - t0;
+    atomic_store(&_tc_tls_release, 1);
+    thread_join(th);
+    sock_close(_tc_tls_lfd);
+    assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_TIMEOUT, "tls read timeouts: a silent peer is a TIMEOUT");
+    assert(ms >= 250 && ms < 2000, "tls read timeouts: at read_ms, not when the peer gives up");
+
+    th = _tc_tls_start(24564, 3);
+    t0 = clock_now_ms();
+    r = sandhi_http_get_opts(_tc_https(24564), 0, _tc_tls_opts(600, 0, 1000));
+    ms = clock_now_ms() - t0;
+    thread_join(th);
+    sock_close(_tc_tls_lfd);
+    assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_TIMEOUT, "tls read timeouts: a dribbled record is a TIMEOUT");
+    assert(ms >= 900 && ms < 2000, "tls read timeouts: at total_ms, not read_ms nor when the peer stops");
+    return 0;
+}
+
+# ================================================================
+# Head ends, rooted names, TE, EINTR, obs-fold (1.14.1, round 4)
+# ================================================================
+
+# R3-CLIENT-1: `head` then `body` in one buffer: the head ends at its first
+# empty line, as the parser and the framing read's resumable search (fed a
+# byte at a time) both find, and the body is all of `body`.
+fn _tc_head_case(head, body, tag) {
+    var hl = strlen(head);
+    var bl = strlen(body);
+    var m = alloc(hl + bl + 1);
+    memcpy(m, head, hl);
+    memcpy(m + hl, body, bl + 1);
+    var n = hl + bl;
+    assert_eq(_sandhi_resp_headers_end(m, n), hl, tag);
+    var hs[16];
+    store64(&hs, 0);
+    store64(&hs + 8, 0);
+    var l = 1;
+    var found = 0 - 1;
+    var bad = 0;
+    while (l <= n && found < 0) {
+        found = _sandhi_pool_hdr_scan(m, l, &hs);
+        if (found != _sandhi_resp_headers_end(m, l)) { bad = bad + 1; }
+        l = l + 1;
+    }
+    assert_eq(found, hl, tag);
+    assert_eq(bad, 0, tag);
+    var r = sandhi_http_response_parse(m, n);
+    assert_eq(sandhi_http_err_kind(r), SANDHI_OK, tag);
+    assert_eq(sandhi_http_body_len(r), bl, tag);
+    if (sandhi_http_body_len(r) == bl && bl > 0) {
+        assert_eq(memeq(sandhi_http_body(r), body, bl), 1, tag);
+    }
+    return 0;
+}
+
+# R3-CLIENT-1: the first CRLFCRLF anywhere ended a head before any LFLF, so a
+# bare-LF head (or a CRLF one with a bare-LF blank line) ended inside a body
+# holding CRLFCRLF, and LF lines closed by a CRLF blank line never ended.
+# Mutation: restoring that two-pass search in `_sandhi_resp_head_end_from`
+# fails the bare-LF rows.
+fn test_head_ends_at_first_blank_line() {
+    _tc_head_case("HTTP/1.1 200 OK\nContent-Length: 10\n\n", "ab\r\n\r\ncdef",
+      "head end: a bare-LF head, a body holding CRLFCRLF");
+    _tc_head_case("HTTP/1.1 200 OK\nContent-Length: 2\n\r\n", "ok",
+      "head end: bare-LF lines closed by a CRLF blank line");
+    _tc_head_case("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\n", "ab\r\n\r\ncdef",
+      "head end: CRLF lines closed by a bare-LF blank line");
+    _tc_head_case("HTTP/1.1 200 OK\nContent-Length: 9\n\n", "a\n\nb\r\n\r\nc",
+      "head end: a body holding both blank-line forms");
+    _tc_head_case("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n", "ab\r\n\r\ncdef",
+      "head end: a CRLF head, as before");
+    _tc_head_case("HTTP/1.1 204 No Content\n\r\n", "", "head end: a status line alone");
+    return 0;
+}
+
+var _tc_raw_lfd = 0 - 1;
+var _tc_raw_p1 = 0;
+var _tc_raw_p2 = 0;
+var _tc_raw_idle = 0;
+
+# One conn on `_tc_raw_lfd`, accepted within 3 s: read the request head (2 s
+# at most), write `_tc_raw_p1`, and `_tc_raw_p2` 100 ms later when set, then
+# hold the conn until the client closes it, 1.5 s at most.
+fn _tc_raw_server(arg) {
+    if (fd_wait_ready(_tc_raw_lfd, 0, 3000) != 1) { return 0; }
+    var at, c = sock_accept(_tc_raw_lfd);
+    if (is_err_result(at) == 1) { return 0; }
+    var buf[4096];
+    var have = 0;
+    var end = clock_now_ms() + 2000;
+    while (clock_now_ms() < end && have < 4000) {
+        if (fd_wait_ready(c, 0, 50) == 1) {
+            var rt, n = sock_recv(c, &buf + have, 4000 - have);
+            if (is_err_result(rt) == 1 || n <= 0) {
+                end = 0;
+            } else {
+                have = have + n;
+                store8(&buf + have, 0);
+                if (strstr(&buf, "\r\n\r\n") >= 0) { end = 0; }
+            }
+        }
+    }
+    sock_send_all(c, _tc_raw_p1, strlen(_tc_raw_p1));
+    if (_tc_raw_p2 != 0) {
+        sleep_ms(100);
+        sock_send_all(c, _tc_raw_p2, strlen(_tc_raw_p2));
+    }
+    fd_wait_ready(c, 0, 1500);
+    sock_close(c);
+    return 0;
+}
+
+# GET from the raw server on `port`, through a pool when `pooled` is 1, with
+# read_ms 2000: the response (the pool's idle count after it in
+# `_tc_raw_idle`), or 0 when loopback or threads are unavailable.
+fn _tc_raw_get(port, pooled) {
+    if (THREADS_CONCURRENT != 1) { return 0; }
+    _tc_raw_lfd = _tc_listen(port);
+    if (_tc_raw_lfd < 0) { return 0; }
+    var th = thread_create(&_tc_raw_server, 0);
+    if (th == 0) {
+        sock_close(_tc_raw_lfd);
+        return 0;
+    }
+    var o = sandhi_http_options_new();
+    sandhi_http_options_read_ms(o, 2000);
+    var p = 0;
+    if (pooled == 1) {
+        p = sandhi_http_pool_new(2, 60000);
+        sandhi_http_options_pool(o, p);
+    }
+    var r = sandhi_http_get_opts(_tc_url(port, "/x"), 0, o);
+    _tc_raw_idle = sandhi_http_pool_idle_count(p);
+    if (p != 0) { sandhi_http_pool_close(p); }
+    thread_join(th);
+    sock_close(_tc_raw_lfd);
+    return r;
+}
+
+# 1 when `r` is OK with the body `want`.
+fn _tc_body_is(r, want) {
+    if (sandhi_http_err_kind(r) != SANDHI_OK) { return 0; }
+    var n = strlen(want);
+    if (sandhi_http_body_len(r) != n) { return 0; }
+    return memeq(sandhi_http_body(r), want, n);
+}
+
+# R3-CLIENT-1 live: the buffered client, pooled or not, over the bare-LF and
+# mixed heads. Split, the body came back as "cdef" (SANDHI_OK); in one segment
+# the framing read waited for bytes after the body's CRLFCRLF (PROTOCOL at the
+# peer's close, TIMEOUT pooled); `\n\r\n` ended no head. Mutation: as above.
+fn test_head_end_live() {
+    _tc_raw_p1 = "HTTP/1.1 200 OK\nContent-Length: 10\n\n";
+    _tc_raw_p2 = "ab\r\n\r\ncdef";
+    var r = _tc_raw_get(24566, 0);
+    if (r == 0) { assert_eq(1, 1, "head end live: loopback or threads unavailable — skipped"); return 0; }
+    assert_eq(_tc_body_is(r, "ab\r\n\r\ncdef"), 1, "head end live: a bare-LF head, the body in a later read: all of it");
+    r = _tc_raw_get(24567, 1);
+    assert_eq(_tc_body_is(r, "ab\r\n\r\ncdef"), 1, "head end live: the same, pooled");
+    assert_eq(_tc_raw_idle, 1, "head end live: and the conn goes back to the pool");
+    _tc_raw_p1 = "HTTP/1.1 200 OK\nContent-Length: 10\n\nab\r\n\r\ncdef";
+    _tc_raw_p2 = 0;
+    r = _tc_raw_get(24568, 1);
+    assert_eq(_tc_body_is(r, "ab\r\n\r\ncdef"), 1, "head end live: head and body in one read, pooled");
+    assert_eq(_tc_raw_idle, 1, "head end live: framed at once, the conn pooled");
+    _tc_raw_p1 = "HTTP/1.1 200 OK\nContent-Length: 2\n\r\nok";
+    r = _tc_raw_get(24569, 1);
+    assert_eq(_tc_body_is(r, "ok"), 1, "head end live: bare-LF lines closed by a CRLF blank line");
+    _tc_raw_p1 = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\nab\r\n\r\ncdef";
+    r = _tc_raw_get(24570, 0);
+    assert_eq(_tc_body_is(r, "ab\r\n\r\ncdef"), 1, "head end live: CRLF lines closed by a bare-LF blank line");
+    return 0;
+}
+
+# The value of `name` in the header block `h`, or "" when it has none.
+fn _tc_hv(h, name) {
+    var v = sandhi_headers_get(h, name);
+    if (v == 0) { return ""; }
+    return v;
+}
+
+# C6 (RFC 9112 §5.2): an obs-fold line was kept as a field of its own whose
+# name began with a space, so the smuggling checks never saw it: a folded
+# Content-Length framed by its first line. It is unfolded into the field
+# before it, one SP; a fold opening the head is PROTOCOL. Mutation: taking
+# fold lines as field lines again in `_sandhi_headers_parse_x_a` fails the
+# unfold and PROTOCOL rows.
+fn test_obs_fold_unfolded() {
+    var raw = "X: a\r\n b\r\n\tc\r\nY: d\r\n\r\n";
+    var h = sandhi_headers_parse(raw, strlen(raw));
+    assert_eq(sandhi_headers_count(h), 2, "obs-fold: two fields");
+    assert_streq(_tc_hv(h, "X"), "a b c", "obs-fold: each fold is one SP");
+    assert_streq(_tc_hv(h, "Y"), "d", "obs-fold: the next field is its own");
+    var r1 = "X:\r\n b\r\nZ: e\r\n \r\n\r\n";
+    h = sandhi_headers_parse(r1, strlen(r1));
+    assert_streq(_tc_hv(h, "X"), "b", "obs-fold: onto an empty value, no leading SP");
+    assert_streq(_tc_hv(h, "Z"), "e", "obs-fold: a fold of whitespace alone adds nothing");
+    var bad[8];
+    var r2 = " X: a\r\nY: b\r\n\r\n";
+    h = _sandhi_headers_parse_x_a(default_alloc(), r2, strlen(r2), &bad);
+    assert_eq(load64(&bad), 1, "obs-fold: one opening the block is reported");
+    assert_eq(sandhi_headers_count(h), 1, "obs-fold: and left out");
+    var r3 = "nocolon\r\n X: a\r\nY: b\r\n\r\n";
+    h = _sandhi_headers_parse_x_a(default_alloc(), r3, strlen(r3), &bad);
+    assert_eq(load64(&bad), 0, "obs-fold: after a line left out, not reported");
+    assert_eq(sandhi_headers_count(h), 1, "obs-fold: and left out with it");
+    var r4 = "X: a\r\n b\rc\r\nY: d\r\n\r\n";
+    h = sandhi_headers_parse(r4, strlen(r4));
+    assert_eq(sandhi_headers_count(h), 1, "obs-fold: a continuation holding a CR drops its field");
+    assert_streq(_tc_hv(h, "Y"), "d", "obs-fold: and keeps the next");
+    var r5 = alloc(32);
+    var o = _tc_cat(r5, 0, "X: a\r\n bQc\r\nY: d\r\n\r\n");
+    store8(r5 + 8, 0);
+    h = sandhi_headers_parse(r5, o);
+    assert_eq(sandhi_headers_count(h), 1, "obs-fold: a continuation holding a NUL drops its field");
+
+    var c1 = _tc_parse("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n 7\r\n\r\nok");
+    assert_eq(sandhi_http_err_kind(c1), SANDHI_ERR_PROTOCOL, "obs-fold: a folded Content-Length is PROTOCOL");
+    var c2 = _tc_parse("HTTP/1.1 200 OK\r\n Content-Length: 5\r\nContent-Length: 2\r\n\r\nok");
+    assert_eq(sandhi_http_err_kind(c2), SANDHI_ERR_PROTOCOL, "obs-fold: a head opening with a fold is PROTOCOL");
+    var c3 = _tc_parse("HTTP/1.1 200 OK\r\nX-A: 1\r\n Transfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\nok");
+    assert_eq(_tc_body_is(c3, "ok"), 1, "obs-fold: a folded field name is part of the value before it");
+    assert_streq(_tc_hv(sandhi_http_headers(c3), "X-A"), "1 Transfer-Encoding: chunked",
+      "obs-fold: X-A holds it");
+
+    var t1 = _tc_parse("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nX-Sum: abc\r\n def\r\n\r\n");
+    assert_eq(_tc_body_is(t1, "ok"), 1, "obs-fold trailers: the body");
+    assert_streq(_tc_hv(sandhi_http_headers(t1), "X-Sum"), "abc def", "obs-fold trailers: a folded trailer is unfolded");
+    var t2 = _tc_parse(
+      "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n x: y\r\nContent-Type: e\r\n z\r\nX-T: 1\r\n\r\n");
+    var th = sandhi_http_headers(t2);
+    assert_streq(_tc_hv(th, "X-T"), "1", "obs-fold trailers: the trailer after a folded forbidden one is merged");
+    assert_streq(_tc_hv(th, "Transfer-Encoding"), "chunked", "obs-fold trailers: no fold reaches a head field");
+    assert_eq(sandhi_headers_get(th, "Content-Type"), 0, "obs-fold trailers: nor a forbidden trailer");
+    return 0;
+}
+
+# C6 live: the keep-alive framing read takes its framing from the same parse,
+# so a folded Content-Length, or a head opening with a fold, ends the read at
+# the head and is PROTOCOL; the conn is not pooled. Both were framed by the
+# lines the fold followed: OK. Mutation: as above.
+fn test_obs_fold_live() {
+    _tc_raw_p1 = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n 7\r\n\r\nok";
+    _tc_raw_p2 = 0;
+    var r = _tc_raw_get(24571, 1);
+    if (r == 0) { assert_eq(1, 1, "obs-fold live: loopback or threads unavailable — skipped"); return 0; }
+    assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_PROTOCOL, "obs-fold live: a folded Content-Length is PROTOCOL");
+    assert_eq(_tc_raw_idle, 0, "obs-fold live: and its conn is not pooled");
+    _tc_raw_p1 = "HTTP/1.1 200 OK\r\n X: y\r\nContent-Length: 2\r\n\r\nok";
+    r = _tc_raw_get(24572, 1);
+    assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_PROTOCOL, "obs-fold live: a head opening with a fold is PROTOCOL");
+    assert_eq(_tc_raw_idle, 0, "obs-fold live: not pooled either");
+    return 0;
+}
+
+# ================================================================
+# Obs-fold cost, a head `a` cannot hold (1.14.1, round 5)
+# ================================================================
+
+# `pre`, then "X: a" and `n` fold lines " b", then `tail`, on the heap; its
+# length at `lcell`.
+fn _tc_fold_block(pre, n, tail, lcell) {
+    var b = alloc(strlen(pre) + n * 4 + strlen(tail) + 16);
+    var o = _tc_cat(b, 0, pre);
+    o = _tc_cat(b, o, "X: a\r\n");
+    var i = 0;
+    while (i < n) {
+        o = _tc_cat(b, o, " b\r\n");
+        i = i + 1;
+    }
+    o = _tc_cat(b, o, tail);
+    store64(lcell, o);
+    return b;
+}
+
+# 1 when the value of X in `h` is "a" and `n` times " b".
+fn _tc_fold_value_is(h, n) {
+    var v = sandhi_headers_get(h, "X");
+    if (v == 0 || strlen(v) != 1 + 2 * n || load8(v) != 97) { return 0; }
+    var i = 0;
+    while (i < n) {
+        if (load8(v + 1 + 2 * i) != 32 || load8(v + 2 + 2 * i) != 98) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# R5 C1: each obs-fold line allocated the joined value again and copied it,
+# so N folds on one field cost ~N^2 bytes of a bump allocator (a 64 KB head:
+# 256 MB a parse, twice per buffered request), and in an arena they ran it out
+# and the fields after them were lost. A field's folds are joined in one
+# allocation now. Mutation: allocating and copying the value again for each
+# fold line fails the heap rows and the arena row.
+fn test_obs_fold_linear() {
+    var l[8];
+    var blk = _tc_fold_block("", 8000, "Content-Length: 2\r\nY: z\r\n\r\n", &l);
+    var n = load64(&l);
+    var u0 = alloc_used();
+    var h = sandhi_headers_parse(blk, n);
+    var grew = alloc_used() - u0;
+    assert_eq(sandhi_headers_count(h), 3, "fold cost: three fields");
+    assert_eq(_tc_fold_value_is(h, 8000), 1, "fold cost: 8000 folds unfolded, one SP each");
+    assert_streq(_tc_hv(h, "Content-Length"), "2", "fold cost: the field after them is intact");
+    assert_streq(_tc_hv(h, "Y"), "z", "fold cost: and the next");
+    assert_lt(grew, 4 * n, "fold cost: the parse takes memory linear in the block");
+
+    var rb = _tc_fold_block("HTTP/1.1 200 OK\r\n", 8000,
+      "Transfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n", &l);
+    var rn = load64(&l);
+    u0 = alloc_used();
+    var r = sandhi_http_response_parse(rb, rn);
+    grew = alloc_used() - u0;
+    assert_eq(_tc_body_is(r, "ok"), 1, "fold cost: the response decodes");
+    assert_lt(grew, 4 * rn, "fold cost: and its parse takes memory linear in it");
+    r = sandhi_http_response_parse_a(arena_allocator(1048576), rb, rn);
+    assert_eq(_tc_body_is(r, "ok"), 1, "fold cost: a 32 KB folded head parses in a 1 MiB arena, chunked");
+    assert_eq(_tc_fold_value_is(sandhi_http_headers(r), 8000), 1, "fold cost: with X unfolded");
+
+    # Trailers: 250 fold lines of 1000 bytes on one trailer field.
+    var tb = alloc(300000);
+    var o = _tc_cat(tb, 0, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nX-T: a\r\n");
+    var line = alloc(1008);
+    store8(line, 32);
+    memset(line + 1, 98, 1000);
+    _tc_cat(line, 1001, "\r\n");
+    var i = 0;
+    while (i < 250) {
+        o = _tc_cat(tb, o, line);
+        i = i + 1;
+    }
+    o = _tc_cat(tb, o, "X-U: 1\r\n\r\n");
+    u0 = alloc_used();
+    r = sandhi_http_response_parse(tb, o);
+    grew = alloc_used() - u0;
+    assert_eq(_tc_body_is(r, "ok"), 1, "fold cost trailers: the body");
+    var xt = sandhi_headers_get(sandhi_http_headers(r), "X-T");
+    assert_eq(xt != 0 && strlen(xt) == 1 + 250 * 1001, 1, "fold cost trailers: 250 folds unfolded");
+    assert_streq(_tc_hv(sandhi_http_headers(r), "X-U"), "1", "fold cost trailers: the trailer after them");
+    assert_lt(grew, 4 * o, "fold cost trailers: memory linear in the section");
+    return 0;
+}
+
+# `blk` (`n` bytes) parsed into `a`: 0 for no block, 1 for the whole block (20
+# fields, X unfolded, Transfer-Encoding last), 2 for anything else.
+fn _tc_oom_parse(a, blk, n) {
+    var h = sandhi_headers_parse_a(a, blk, n);
+    if (h == 0) { return 0; }
+    if (sandhi_headers_count(h) != 20 || _tc_fold_value_is(h, 3) == 0) { return 2; }
+    if (_sandhi_resp_is_chunked(h) == 0) { return 2; }
+    return 1;
+}
+
+# R5 C2: when `a` could not hold a field of a header block the parser
+# returned the fields before it (a field whose entry could not be pushed was
+# skipped and the parse went on), and the response paths framed the body
+# without a Transfer-Encoding or Content-Length that came after it, as
+# SANDHI_OK. A block `a` cannot hold whole is 0 now. Mutation: returning the
+# partial block at the field's early return fails the first two rows.
+fn test_head_parse_oom_is_zero() {
+    # 20 fields: a long one, one folded three times, the 17th past the vec's
+    # first 16 slots, Transfer-Encoding last.
+    var blk = alloc(8192);
+    var o = _tc_cat(blk, 0, "X-Long: ");
+    memset(blk + o, 118, 3000);
+    o = o + 3000;
+    o = _tc_cat(blk, o, "\r\nX: a\r\n b\r\n b\r\n b\r\n");
+    var i = 0;
+    while (i < 17) {
+        o = _tc_cat(blk, o, "F");
+        o = _tc_int(blk, o, i);
+        o = _tc_cat(blk, o, ": v\r\n");
+        i = i + 1;
+    }
+    o = _tc_cat(blk, o, "Transfer-Encoding: chunked\r\n\r\n");
+    var parts = 0;
+    var whole = 0;
+    var k = 0;
+    while (k <= 70) {
+        var c = _tc_oom_parse(fail_after_n_allocs(k), blk, o);
+        if (c == 1) { whole = whole + 1; }
+        if (c == 2) { parts = parts + 1; }
+        k = k + 1;
+    }
+    assert_eq(parts, 0, "head parse OOM: allocations failing at each point: never a partial block");
+    assert_gt(whole, 0, "head parse OOM: and the sweep reaches the whole one");
+    var sz = 128;
+    var aparts = 0;
+    var awhole = 0;
+    while (sz <= 6144) {
+        var ca = _tc_oom_parse(arena_allocator(sz), blk, o);
+        if (ca == 1) { awhole = awhole + 1; }
+        if (ca == 2) { aparts = aparts + 1; }
+        sz = sz + 16;
+    }
+    assert_eq(aparts, 0, "head parse OOM: fixed arenas of each size: never a partial block");
+    assert_gt(awhole, 0, "head parse OOM: and the larger ones hold it");
+    return 0;
+}
+
+# R5 C1 live: the buffered GET parses a head twice (the framing read and the
+# parser), so one 64 KB folded head cost 512 MB of global heap; in a fixed
+# arena the Content-Length after the folds was lost and the body framed to
+# the peer's close. Mutation: as test_obs_fold_linear.
+fn test_obs_fold_linear_live() {
+    if (THREADS_CONCURRENT != 1) { assert_eq(1, 1, "fold cost live: threads unavailable — skipped"); return 0; }
+    var l[8];
+    _tc_raw_p1 = _tc_fold_block("HTTP/1.1 200 OK\r\n", 8000, "Content-Length: 2\r\n\r\nok", &l);
+    _tc_raw_p2 = 0;
+    var hl = load64(&l);
+    var o = sandhi_http_options_new();
+    sandhi_http_options_read_ms(o, 2000);
+    var k = 0;
+    while (k < 2) {
+        _tc_raw_lfd = _tc_listen(24580 + k);
+        if (_tc_raw_lfd < 0) { assert_eq(1, 1, "fold cost live: loopback unavailable — skipped"); return 0; }
+        var th = thread_create(&_tc_raw_server, 0);
+        if (th == 0) {
+            sock_close(_tc_raw_lfd);
+            return 0;
+        }
+        var url = _tc_url(24580 + k, "/x");
+        var r = 0;
+        if (k == 0) {
+            var u0 = alloc_used();
+            r = sandhi_http_get_opts(url, 0, o);
+            var grew = alloc_used() - u0;
+            assert_lt(grew, 6 * hl, "fold cost live: a 32 KB folded head takes the GET memory linear in it");
+        } else {
+            r = sandhi_http_get_opts_a(arena_allocator(1048576), url, 0, o);
+        }
+        thread_join(th);
+        sock_close(_tc_raw_lfd);
+        assert_eq(_tc_body_is(r, "ok"), 1, "fold cost live: the GET is OK (default heap, then a 1 MiB arena)");
+        assert_eq(_tc_fold_value_is(sandhi_http_headers(r), 8000), 1, "fold cost live: X unfolded");
+        assert_streq(_tc_hv(sandhi_http_headers(r), "Content-Length"), "2",
+          "fold cost live: with the Content-Length after the folds");
+        k = k + 1;
+    }
+    return 0;
+}
+
+# GETs of /big-head from the scripted server on `port` (through `pool` when
+# not 0), each in a fixed arena of `lo`, `lo + step`, ... <= `hi` bytes:
+# counts of OK with the body "hello" at `out`, OK with any other body at
+# `out + 8`, INTERNAL at `out + 16`, any other answer at `out + 24`.
+fn _tc_big_head_sweep(port, pool, lo, hi, step, out) {
+    var i = 0;
+    while (i < 32) { store64(out + i, 0); i = i + 8; }
+    var o = sandhi_http_options_new();
+    sandhi_http_options_total_ms(o, 3000);
+    if (pool != 0) { sandhi_http_options_pool(o, pool); }
+    var url = _tc_url(port, "/big-head");
+    var sz = lo;
+    while (sz <= hi) {
+        var r = sandhi_http_get_opts_a(arena_allocator(sz), url, 0, o);
+        var ek = sandhi_http_err_kind(r);
+        var slot = 24;
+        if (ek == SANDHI_OK && _tc_body_is(r, "hello") == 1) { slot = 0; }
+        elif (ek == SANDHI_OK) { slot = 8; }
+        elif (ek == SANDHI_ERR_INTERNAL) { slot = 16; }
+        store64(out + slot, load64(out + slot) + 1);
+        sz = sz + step;
+    }
+    return 0;
+}
+
+# R5 C2 live: sandhi_http_get_a in a fixed arena that ran out in either parse
+# of a head (a 3000-byte field before its Transfer-Encoding) came back OK with
+# the raw chunk framing as its body. Mutation: as test_head_parse_oom_is_zero.
+fn test_head_oom_never_ok_wrong_live() {
+    if (_tc_big_head == 0) {
+        _tc_big_head = alloc(3200);
+        var o = _tc_cat(_tc_big_head, 0, "HTTP/1.1 200 OK\r\nX-Big: ");
+        memset(_tc_big_head + o, 118, 3000);
+        o = o + 3000;
+        _tc_cat(_tc_big_head, o, "\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
+    }
+    var th = _tc_start(24582);
+    if (th == 0) { assert_eq(1, 1, "head OOM live: loopback or threads unavailable — skipped"); return 0; }
+    var c[32];
+    _tc_big_head_sweep(24582, 0, 16384, 32768, 32, &c);
+    assert_eq(load64(&c + 8), 0, "head OOM live: never OK with a body other than the one sent");
+    assert_eq(load64(&c + 24), 0, "head OOM live: each ends OK or INTERNAL");
+    assert_gt(load64(&c), 0, "head OOM live: the larger arenas get the body");
+    assert_gt(load64(&c + 16), 0, "head OOM live: the smaller run out (INTERNAL)");
+    var p = sandhi_http_pool_new(2, 60000);
+    _tc_big_head_sweep(24582, p, 16384, 32768, 64, &c);
+    sandhi_http_pool_close(p);
+    _tc_end(th);
+    assert_eq(load64(&c + 8), 0, "head OOM live: pooled, never OK with another body");
+    assert_eq(load64(&c + 24), 0, "head OOM live: pooled, OK or INTERNAL");
+    assert_gt(load64(&c), 0, "head OOM live: pooled, the larger arenas get the body");
+    return 0;
+}
+
+# R3-CLIENT-2: a rooted name ("svc.example.", its trailing dot the root label)
+# built no query: the encoder refused the empty last label. Mutation: dropping
+# the trailing-dot step in `_sandhi_resolve_encode_labels` fails the build
+# rows; dropping `_sandhi_conn_tls_name_a`'s fails the name rows.
+fn test_rooted_names() {
+    var q1[512];
+    var q2[512];
+    var n1 = _sandhi_resolve_build_query(0x1234, "svc.example.test", &q1);
+    var n2 = _sandhi_resolve_build_query(0x1234, "svc.example.test.", &q2);
+    assert(n1 > 0, "rooted: the unrooted A query builds");
+    assert_eq(n2, n1, "rooted: the rooted one builds");
+    assert_eq(memeq(&q1, &q2, n1), 1, "rooted: as the same query");
+    n1 = _sandhi_resolve_build_query_aaaa(0x1234, "svc.example.test", &q1);
+    n2 = _sandhi_resolve_build_query_aaaa(0x1234, "svc.example.test.", &q2);
+    assert_eq(n2, n1, "rooted: the AAAA query too");
+    assert_eq(memeq(&q1, &q2, n1), 1, "rooted: the same AAAA query");
+    assert_eq(_sandhi_resolve_encode_labels("a.b.", &q1), 5, "rooted: a.b. is 01 a 01 b 00");
+    assert_eq(_sandhi_resolve_encode_labels("", &q1), 0 - 1, "rooted: an empty name is refused");
+    assert_eq(_sandhi_resolve_encode_labels(".", &q1), 0 - 1, "rooted: the root alone is refused");
+    assert_eq(_sandhi_resolve_encode_labels("a..b", &q1), 0 - 1, "rooted: an empty label is refused");
+    assert_eq(_sandhi_resolve_encode_labels("a..", &q1), 0 - 1, "rooted: two trailing dots are refused");
+    var a = arena_allocator(4096);
+    var nm = _sandhi_conn_tls_name_a(a, "svc.example.");
+    assert_neq(nm, 0, "tls name: a rooted host has one");
+    if (nm != 0) { assert_streq(nm, "svc.example", "tls name: without its trailing dot"); }
+    var plain = "svc.example";
+    assert_eq(_sandhi_conn_tls_name_a(a, plain), plain, "tls name: an unrooted host is itself");
+    var ip = "127.0.0.1";
+    assert_eq(_sandhi_conn_tls_name_a(a, ip), ip, "tls name: an address is itself");
+    return 0;
+}
+
+# Look `name` up against the responder on 24530 (`v6` 0: A, 1: AAAA): the A
+# address, the AAAA address's last byte, -1 or 0 when the lookup failed, or -2
+# when the fixture is unavailable. `_tc_dns_n` counts the queries it saw.
+fn _tc_dns_ask(name, v6) {
+    var ft, fd = udp_socket();
+    if (is_err_result(ft) == 1) { return 0 - 2; }
+    if (is_err_result(sock_bind(fd, INADDR_LOOPBACK(), 24530)) == 1) { sock_close(fd); return 0 - 2; }
+    _tc_dns_fd = fd;
+    _tc_dns_mode = 4 * v6;
+    _tc_dns_n = 0;
+    var th = thread_create(&_tc_dns_server, 0);
+    var a = arena_allocator(65536);
+    var v = 0;
+    if (v6 == 0) {
+        v = _sandhi_resolve_ipv4_query_ns_a(a, name, 0x1234, 1500, INADDR_LOOPBACK(), 24530);
+    } else {
+        var p = _sandhi_resolve_ipv6_query_ns_a(a, name, 0x1234, 1500, INADDR_LOOPBACK(), 24530);
+        if (p != 0) {
+            v = load8(p + 15);
+            if (load8(p) != 0xFD) { v = 0; }
+        }
+    }
+    thread_join(th);
+    sock_close(fd);
+    return v;
+}
+
+var _tc_hello = 0;
+var _tc_hello_n = 0;
+
+# One conn on `_tc_raw_lfd`, accepted within 3 s: keep the first TLS record
+# the client sends (its ClientHello) in `_tc_hello`, reading 2 s at most, and
+# close.
+fn _tc_hello_server(arg) {
+    if (fd_wait_ready(_tc_raw_lfd, 0, 3000) != 1) { return 0; }
+    var at, c = sock_accept(_tc_raw_lfd);
+    if (is_err_result(at) == 1) { return 0; }
+    var end = clock_now_ms() + 2000;
+    while (clock_now_ms() < end && _tc_hello_n < 4096) {
+        if (fd_wait_ready(c, 0, 50) == 1) {
+            var rt, n = sock_recv(c, _tc_hello + _tc_hello_n, 4096 - _tc_hello_n);
+            if (is_err_result(rt) == 1 || n <= 0) {
+                end = 0;
+            } else {
+                _tc_hello_n = _tc_hello_n + n;
+                var rl = (load8(_tc_hello + 3) << 8) | load8(_tc_hello + 4);
+                if (_tc_hello_n >= 5 && _tc_hello_n >= 5 + rl) { end = 0; }
+            }
+        }
+    }
+    sock_close(c);
+    return 0;
+}
+
+# The offset of the `pn` bytes at `pat` in buf[0, n), or -1.
+fn _tc_find(buf, n, pat, pn) {
+    var i = 0;
+    while (i + pn <= n) {
+        if (memeq(buf + i, pat, pn) == 1) { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+# R3-CLIENT-2 live: the rooted name is asked as the name (A and AAAA), and a
+# TLS open to it sends the server name without the dot (RFC 6066 §3; the
+# certificate check reads the same name). The lookups failed with no query
+# sent; the ClientHello named "localhost." (10 bytes). Mutations: as above.
+fn test_rooted_names_live() {
+    if (THREADS_CONCURRENT != 1) { assert_eq(1, 1, "rooted live: threads unavailable — skipped"); return 0; }
+    #ifndef CYRIUS_TARGET_WIN
+    var v = _tc_dns_ask("a.b.", 0);
+    if (v == 0 - 2) {
+        assert_eq(1, 1, "rooted live: no loopback UDP — skipped");
+    } else {
+        assert_eq(v, 0x0708090A, "rooted live: an A lookup of a.b. is answered");
+        assert_eq(_tc_dns_n, 1, "rooted live: after one query");
+        assert_eq(_tc_dns_ask("a.b.", 1), 7, "rooted live: and an AAAA lookup");
+    }
+    #endif
+    if (tls_available() == 0) { assert_eq(1, 1, "rooted live: TLS unavailable — skipped"); return 0; }
+    if (_tc_hello == 0) { _tc_hello = alloc(4097); }
+    _tc_hello_n = 0;
+    _tc_raw_lfd = _tc_listen(24573);
+    if (_tc_raw_lfd < 0) { assert_eq(1, 1, "rooted live: loopback unavailable — skipped"); return 0; }
+    var th = thread_create(&_tc_hello_server, 0);
+    if (th == 0) {
+        sock_close(_tc_raw_lfd);
+        assert_eq(1, 1, "rooted live: no thread for the peer — skipped");
+        return 0;
+    }
+    var c = sandhi_conn_open_fully_timed(INADDR_LOOPBACK(), 24573, 1, "localhost.", 2000, 2000, 2000);
+    thread_join(th);
+    sock_close(_tc_raw_lfd);
+    assert_eq(c, 0, "rooted live: the peer that only reads the hello fails the handshake");
+    if (c != 0) { sandhi_conn_close(c); }
+    var p = _tc_find(_tc_hello, _tc_hello_n, "localhost", 9);
+    assert(p >= 2, "rooted live: the ClientHello names the host");
+    if (p >= 2) {
+        assert_eq(load8(_tc_hello + p - 1), 9, "rooted live: as localhost, 9 bytes");
+        assert_eq(load8(_tc_hello + p - 2), 0, "rooted live: (its length's high byte)");
+    }
+    return 0;
+}
+
+# C4 (RFC 9110 §10.1.4): every request carries TE, and a sender of TE lists
+# the TE option in Connection. The builder sent `Connection: close` alone, or
+# no Connection on a kept conn. Mutation: the 1.14.0 Connection lines fail
+# each row.
+fn test_request_connection_te() {
+    var a = arena_allocator(65536);
+    var r = _sandhi_client_build_request_va(a, "GET", "/k", "h.example", 0, 0, 1);
+    var rd = str_data(r);
+    assert(strstr(rd, "\r\nTE: trailers\r\n") >= 0, "conn te: the request carries TE");
+    assert(strstr(rd, "\r\nConnection: TE\r\n\r\n") >= 0, "conn te: kept alive, Connection: TE");
+    r = _sandhi_client_build_request_va(a, "GET", "/c", "h.example", 0, 0, 0);
+    rd = str_data(r);
+    assert(strstr(rd, "\r\nConnection: close, TE\r\n\r\n") >= 0, "conn te: closing, Connection: close, TE");
+    var h = sandhi_headers_new_a(a);
+    sandhi_headers_add_a(a, h, "TE", "trailers, deflate;q=0.5");
+    sandhi_headers_add_a(a, h, "Connection", "keep-alive");
+    r = _sandhi_client_build_request_va(a, "GET", "/u", "h.example", h, 0, 0);
+    rd = str_data(r);
+    assert(strstr(rd, "\r\nTE: trailers, deflate;q=0.5\r\n") >= 0, "conn te: the caller's TE goes out");
+    assert(strstr(rd, "\r\nConnection: close, TE\r\n\r\n") >= 0, "conn te: and Connection lists TE for it");
+    var ci = strstr(rd, "Connection:");
+    assert_eq(strstr(rd + ci + 1, "Connection:"), 0 - 1, "conn te: one Connection field, the caller's not sent");
+    r = _sandhi_client_build_request_va(a, "GET", "/u", "h.example", h, 0, 1);
+    rd = str_data(r);
+    assert(strstr(rd, "\r\nConnection: TE\r\n\r\n") >= 0, "conn te: kept alive with the caller's TE");
+    return 0;
+}
+
+#ifdef CYRIUS_TARGET_LINUX
+# C5 — EINTR. On Linux a socket read with SO_RCVTIMEO set (or a write with
+# SO_SNDTIMEO) that a stop and continue of the process catches comes back
+# EINTR, as one a handler installed without SA_RESTART interrupts does
+# (signal(7)); a child process stops this one for the rows.
+
+var _tc_sig_rd = 0 - 1;
+var _tc_sig_wr = 0 - 1;
+var _tc_sig_done_rd = 0 - 1;
+var _tc_sig_done_wr = 0 - 1;
+var _tc_sig_stops = 1;
+var _tc_drained = 0;
+
+# Wait up to `ms` for `fd` to be readable, through EINTR: 1, or 0.
+fn _tc_wait_fd(fd, ms) {
+    var end = clock_now_ms() + ms;
+    while (clock_now_ms() < end) {
+        var r = fd_wait_ready(fd, 0, end - clock_now_ms());
+        if (r == 1) { return 1; }
+        if (r < 0 && r != 0 - 4) { return 0; }
+    }
+    return 0;
+}
+
+# The child: once told to go (a byte on the first pipe, within 5 s), stop
+# process `pid` for 30 ms `_tc_sig_stops` times, 100 ms apart; then say it is
+# done (a byte on the second pipe). Not told, it stops nothing.
+fn _tc_stopper(pid) {
+    var b[8];
+    if (_tc_wait_fd(_tc_sig_rd, 5000) == 1) {
+        sys_read(_tc_sig_rd, &b, 1);
+        var k = 0;
+        while (k < _tc_sig_stops) {
+            sleep_ms(100);
+            sys_kill(pid, SIGSTOP);
+            sleep_ms(30);
+            sys_kill(pid, SIGCONT);
+            k = k + 1;
+        }
+    }
+    sys_write(_tc_sig_done_wr, &b, 1);
+    return 0;
+}
+
+# Fork the stopper for this process, its pipes in the `_tc_sig_*` fds: its
+# pid, or -1.
+fn _tc_stopper_start(stops) {
+    var p1[16];
+    var p2[16];
+    if (sys_pipe(&p1) < 0) { return 0 - 1; }
+    if (sys_pipe(&p2) < 0) {
+        sys_close(load32(&p1));
+        sys_close(load32(&p1 + 4));
+        return 0 - 1;
+    }
+    _tc_sig_rd = load32(&p1);
+    _tc_sig_wr = load32(&p1 + 4);
+    _tc_sig_done_rd = load32(&p2);
+    _tc_sig_done_wr = load32(&p2 + 4);
+    _tc_sig_stops = stops;
+    var me = sys_getpid();
+    var pid = sys_fork();
+    if (pid == 0) {
+        _tc_stopper(me);
+        sys_exit(0);
+    }
+    if (pid < 0) { _tc_stopper_end(0); }
+    return pid;
+}
+
+# Reap the stopper `pid` (when > 0) and close its pipes.
+fn _tc_stopper_end(pid) {
+    if (pid > 0) {
+        var st[8];
+        sys_waitpid(pid, &st, 0);
+    }
+    sys_close(_tc_sig_rd);
+    sys_close(_tc_sig_wr);
+    sys_close(_tc_sig_done_rd);
+    sys_close(_tc_sig_done_wr);
+    return 0;
+}
+
+# Tell the stopper to go; wait until it is done (5 s at most).
+fn _tc_stopper_go() {
+    var b[8];
+    store8(&b, 1);
+    sys_write(_tc_sig_wr, &b, 1);
+    return 0;
+}
+
+fn _tc_stopper_wait() {
+    var b[8];
+    if (_tc_wait_fd(_tc_sig_done_rd, 5000) == 1) { sys_read(_tc_sig_done_rd, &b, 1); }
+    return 0;
+}
+
+# One conn on `_tc_raw_lfd`: read the request head, have the stopper stop
+# this process while the client waits for the answer, then answer 200 "ok"
+# and hold the conn until the client closes it (1.5 s at most).
+fn _tc_eintr_server(arg) {
+    if (_tc_wait_fd(_tc_raw_lfd, 3000) != 1) { return 0; }
+    var at, c = sock_accept(_tc_raw_lfd);
+    if (is_err_result(at) == 1) { return 0; }
+    var buf[4096];
+    var have = 0;
+    var end = clock_now_ms() + 2000;
+    while (clock_now_ms() < end && have < 4000) {
+        if (_tc_wait_fd(c, 50) == 1) {
+            var rt, n = sock_recv(c, &buf + have, 4000 - have);
+            if (is_err_result(rt) == 1 || n <= 0) {
+                end = 0;
+            } else {
+                have = have + n;
+                store8(&buf + have, 0);
+                if (strstr(&buf, "\r\n\r\n") >= 0) { end = 0; }
+            }
+        }
+    }
+    _tc_stopper_go();
+    _tc_stopper_wait();
+    _tc_send(c, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    _tc_wait_fd(c, 1500);
+    sock_close(c);
+    return 0;
+}
+
+# GET from the stopping server on `port` with options `o`: the response, or 0
+# when the fixture is unavailable.
+fn _tc_eintr_get(port, o) {
+    _tc_raw_lfd = _tc_listen(port);
+    if (_tc_raw_lfd < 0) { return 0; }
+    var pid = _tc_stopper_start(1);
+    if (pid < 0) {
+        sock_close(_tc_raw_lfd);
+        return 0;
+    }
+    var th = thread_create(&_tc_eintr_server, 0);
+    if (th == 0) {
+        _tc_stopper_end(pid);
+        sock_close(_tc_raw_lfd);
+        return 0;
+    }
+    var r = sandhi_http_get_opts(_tc_url(port, "/x"), 0, o);
+    thread_join(th);
+    _tc_stopper_end(pid);
+    sock_close(_tc_raw_lfd);
+    return r;
+}
+
+# The peer of the direct rows, on fd `arg`: wait until the stopper is done,
+# then (with `_tc_drained` -1) send "hello" and close, or read until EOF (5 s
+# at most), counting the bytes into `_tc_drained`.
+fn _tc_eintr_peer(arg) {
+    _tc_stopper_wait();
+    if (_tc_drained < 0) {
+        _tc_send(arg, "hello");
+        sock_close(arg);
+        return 0;
+    }
+    var buf = alloc(65536);
+    var end = clock_now_ms() + 5000;
+    while (clock_now_ms() < end) {
+        if (_tc_wait_fd(arg, 50) == 1) {
+            var rt, n = sock_recv(arg, buf, 65536);
+            if (is_err_result(rt) == 1 || n <= 0) { end = 0; } else { _tc_drained = _tc_drained + n; }
+        }
+    }
+    sock_close(arg);
+    return 0;
+}
+
+# A loopback pair through the listener on `port`: the client fd, its peer's at
+# `peer_cell`; -1 when unavailable. `small` holds both ends' buffers small.
+fn _tc_pair(port, peer_cell, small) {
+    var lfd = _tc_listen(port);
+    if (lfd < 0) { return 0 - 1; }
+    if (small == 1) { _tc_sockbuf(lfd, 0, 16384); }
+    var ct, c = tcp_socket();
+    if (is_err_result(ct) == 1) { sock_close(lfd); return 0 - 1; }
+    if (small == 1) { _tc_sockbuf(c, 1, 16384); }
+    if (is_err_result(sock_connect(c, INADDR_LOOPBACK(), port)) == 1) {
+        sock_close(c);
+        sock_close(lfd);
+        return 0 - 1;
+    }
+    var at, s = sock_accept(lfd);
+    sock_close(lfd);
+    if (is_err_result(at) == 1) { sock_close(c); return 0 - 1; }
+    store64(peer_cell, s);
+    return c;
+}
+
+# C5: a plaintext read or write a signal interrupted before it moved a byte
+# came back -4, which the request, stream and drain loops took for a failed
+# connection: CONNECT, or -1. Mutation: dropping the EINTR retry in
+# `_sandhi_conn_recv_dl` fails the two GET rows; in
+# `sandhi_conn_recv_all_deadline` the drain row; in `_sandhi_conn_send_dl`
+# and `sandhi_conn_send_all` the write rows.
+fn test_eintr_retried() {
+    if (THREADS_CONCURRENT != 1) { assert_eq(1, 1, "eintr: threads unavailable — skipped"); return 0; }
+    var o = sandhi_http_options_new();
+    sandhi_http_options_read_ms(o, 3000);
+    var r = _tc_eintr_get(24574, o);
+    if (r == 0) { assert_eq(1, 1, "eintr: loopback, pipes or fork unavailable — skipped"); return 0; }
+    assert_eq(_tc_body_is(r, "ok"), 1, "eintr: a read interrupted under read_ms is made again");
+    var od = sandhi_http_options_new();
+    sandhi_http_options_total_ms(od, 5000);
+    r = _tc_eintr_get(24575, od);
+    assert_eq(_tc_body_is(r, "ok"), 1, "eintr: and under total_ms");
+
+    # sandhi_conn_recv_all_deadline, on a conn whose fd has SO_RCVTIMEO. The
+    # stopper is forked first, so it holds no copy of the pair.
+    var peer[8];
+    var pid = _tc_stopper_start(1);
+    if (pid < 0) { return 0; }
+    var c = _tc_pair(24576, &peer, 0);
+    if (c < 0) {
+        _tc_stopper_end(pid);
+        return 0;
+    }
+    _sandhi_conn_set_timeout_ms(c, 3000, _SANDHI_SO_RCVTIMEO);
+    _tc_drained = 0 - 1;
+    var th = thread_create(&_tc_eintr_peer, load64(&peer));
+    if (th == 0) {
+        sock_close(load64(&peer));
+        sock_close(c);
+        _tc_stopper_end(pid);
+        return 0;
+    }
+    _tc_stopper_go();
+    var buf[64];
+    var n = sandhi_conn_recv_all_deadline(_tc_plain_conn(c, 0), &buf, 32, 0);
+    thread_join(th);
+    _tc_stopper_end(pid);
+    sock_close(c);
+    assert_eq(n, 5, "eintr: the drain reads on after the interruption");
+    assert_eq(memeq(&buf, "hello", 5), 1, "eintr: and gets the bytes");
+
+    # The writes: a send that waits on a full buffer, stopped three times so a
+    # write that has moved nothing yet is interrupted.
+    var body = alloc(1048576);
+    memset(body, 120, 1048576);
+    var k = 0;
+    while (k < 2) {
+        pid = _tc_stopper_start(3);
+        if (pid < 0) { return 0; }
+        c = _tc_pair(24577 + k, &peer, 1);
+        if (c < 0) {
+            _tc_stopper_end(pid);
+            return 0;
+        }
+        _sandhi_conn_set_timeout_ms(c, 3000, _SANDHI_SO_SNDTIMEO);
+        _tc_drained = 0;
+        th = thread_create(&_tc_eintr_peer, load64(&peer));
+        if (th == 0) {
+            sock_close(load64(&peer));
+            sock_close(c);
+            _tc_stopper_end(pid);
+            return 0;
+        }
+        _tc_stopper_go();
+        var w = 0;
+        var sent[8];
+        store64(&sent, 0);
+        var conn = _tc_plain_conn(c, 0);
+        if (k == 0) {
+            w = _sandhi_conn_send_all_dl(conn, body, 1048576, 3000, 0, &sent);
+        } else {
+            w = sandhi_conn_send_all(conn, body, 1048576);
+            store64(&sent, 1048576);
+        }
+        sock_close(c);
+        thread_join(th);
+        _tc_stopper_end(pid);
+        if (k == 0) {
+            assert_eq(w, 0, "eintr: an interrupted write is made again (the request path)");
+            assert_eq(load64(&sent), 1048576, "eintr: all of it sent");
+        } else {
+            assert_eq(w, 0, "eintr: sandhi_conn_send_all too");
+        }
+        assert_eq(_tc_drained, 1048576, "eintr: and all of it received");
+        k = k + 1;
+    }
+    return 0;
+}
+
+# R5 C3: SO_RCVTIMEO / SO_SNDTIMEO bound each recv / send of the public
+# helpers, and one a signal interrupts is made again with the socket's whole
+# timeout, as TEMP_FAILURE_RETRY makes it (documented on sandhi_conn_send_all,
+# sandhi_conn_recv_all and sandhi_conn_recv_all_deadline): a stream of signals
+# faster than the timeout holds recv_all or send_all until it stops. A caller
+# wanting a bound on the whole call passes a deadline to
+# sandhi_conn_recv_all_deadline, which the signals never stretch: the deadline
+# is checked again after each interruption. Here the process is stopped and
+# continued 20 times, 130 ms apart (2.6 s), while a drain with a 500 ms
+# deadline waits on a silent peer with SO_RCVTIMEO 300 ms. Mutation: a
+# plaintext wait not bounded by what is left of the deadline fails the bound
+# row, as does, with that wait dropped, making an interrupted read again
+# without checking the deadline. (With the wait in place a plaintext read
+# under a deadline starts only once bytes are there, so no signal reaches it.)
+fn test_eintr_deadline_not_stretched() {
+    var peer[8];
+    var pid = _tc_stopper_start(20);
+    if (pid < 0) { assert_eq(1, 1, "eintr deadline: pipes or fork unavailable — skipped"); return 0; }
+    var c = _tc_pair(24584, &peer, 0);
+    if (c < 0) {
+        _tc_stopper_end(pid);
+        assert_eq(1, 1, "eintr deadline: loopback unavailable — skipped");
+        return 0;
+    }
+    _sandhi_conn_set_timeout_ms(c, 300, _SANDHI_SO_RCVTIMEO);
+    _tc_stopper_go();
+    var buf[64];
+    var t0 = clock_now_ms();
+    var n = sandhi_conn_recv_all_deadline(_tc_plain_conn(c, 0), &buf, 32, t0 + 500);
+    var ms = clock_now_ms() - t0;
+    _tc_stopper_wait();
+    _tc_stopper_end(pid);
+    sock_close(load64(&peer));
+    sock_close(c);
+    assert_eq(n, 0 - _SANDHI_EAGAIN, "eintr deadline: a silent peer under signals is a timeout");
+    assert_lt(ms, 1800, "eintr deadline: at the deadline, not after the signals stop");
+    return 0;
+}
+
+# One TLS conn on `_tc_tls_lfd`: read the request head, have the stopper stop
+# this process while the client waits for the answer, then answer 200 "ok"
+# and wait for the client to go (1.5 s at most).
+fn _tc_tls_eintr_server(arg) {
+    if (fd_wait_ready(_tc_tls_lfd, 0, 5000) != 1) { return 0; }
+    var at, c = sock_accept(_tc_tls_lfd);
+    if (is_err_result(at) == 1) { return 0; }
+    _sandhi_conn_set_timeout_ms(c, 5000, _SANDHI_SO_RCVTIMEO);
+    _sandhi_conn_set_timeout_ms(c, 5000, _SANDHI_SO_SNDTIMEO);
+    var t = tls_accept(c, _tc_tls_cert, _tc_tls_cert_len, _tc_tls_key, _tc_tls_key_len);
+    if (t != 0) { _tc_tls_take(t, 0, 0); }
+    _tc_stopper_go();
+    _tc_stopper_wait();
+    if (t != 0) {
+        var ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+        tls_write(t, ok, strlen(ok));
+        fd_wait_ready(c, 0, 1500);
+        tls_close(t);
+    }
+    sock_close(c);
+    return 0;
+}
+
+# R7-CLIENT-4: over TLS a read a signal interrupts is made again only under a
+# deadline, where the TLS layer waits on the socket itself; without one the
+# native TLS layer fails it, a stdlib limit the timeouts guide states. This
+# row holds the guide to its other half: an HTTPS GET under total_ms survives
+# a stop and continue while it waits for the answer.
+fn test_tls_eintr_total_ms() {
+    if (_tc_tls_ready() == 0) { assert_eq(1, 1, "tls eintr: TLS or threads unavailable — skipped"); return 0; }
+    var pid = _tc_stopper_start(1);
+    if (pid < 0) { assert_eq(1, 1, "tls eintr: pipes or fork unavailable — skipped"); return 0; }
+    _tc_tls_lfd = _tc_listen(24591);
+    if (_tc_tls_lfd < 0) {
+        _tc_stopper_end(pid);
+        assert_eq(1, 1, "tls eintr: loopback unavailable — skipped");
+        return 0;
+    }
+    var th = thread_create(&_tc_tls_eintr_server, 0);
+    if (th == 0) {
+        sock_close(_tc_tls_lfd);
+        _tc_stopper_end(pid);
+        assert_eq(1, 1, "tls eintr: threads unavailable — skipped");
+        return 0;
+    }
+    var r = sandhi_http_get_opts(_tc_https(24591), 0, _tc_tls_opts(3000, 3000, 6000));
+    thread_join(th);
+    _tc_stopper_end(pid);
+    sock_close(_tc_tls_lfd);
+    _tc_tls_lfd = 0 - 1;
+    assert_eq(_tc_body_is(r, "ok"), 1, "tls eintr: a read under total_ms survives a stop and continue");
+    return 0;
+}
+#endif
+#ifndef CYRIUS_TARGET_LINUX
+fn test_eintr_retried() {
+    assert_eq(1, 1, "eintr: the stop-and-continue trigger is Linux's — skipped");
+    return 0;
+}
+
+fn test_eintr_deadline_not_stretched() {
+    assert_eq(1, 1, "eintr deadline: the stop-and-continue trigger is Linux's — skipped");
+    return 0;
+}
+
+fn test_tls_eintr_total_ms() {
+    assert_eq(1, 1, "tls eintr: the stop-and-continue trigger is Linux's — skipped");
+    return 0;
+}
+#endif
+
+# ================================================================
+# Round 7: the drain deadline, chunk framing kinds
+# ================================================================
+
+var _tc_dl_lfd = 0 - 1;
+var _tc_dl_p1 = 0;
+var _tc_dl_p2 = 0;
+var _tc_dl_hold = 0;
+
+# One conn on `_tc_dl_lfd`, accepted within 3 s: write `_tc_dl_p1` when set,
+# and `_tc_dl_p2` 100 ms later when set, then hold the conn silent until the
+# client closes it or `_tc_dl_hold` ms pass, and close it.
+fn _tc_dl_peer(arg) {
+    if (fd_wait_ready(_tc_dl_lfd, 0, 3000) != 1) { return 0; }
+    var at, c = sock_accept(_tc_dl_lfd);
+    if (is_err_result(at) == 1) { return 0; }
+    if (_tc_dl_p1 != 0) { _tc_send(c, _tc_dl_p1); }
+    if (_tc_dl_p2 != 0) {
+        sleep_ms(100);
+        _tc_send(c, _tc_dl_p2);
+    }
+    if (_tc_dl_hold > 0) { fd_wait_ready(c, 0, _tc_dl_hold); }
+    sock_close(c);
+    return 0;
+}
+
+# Drain a plaintext conn to the peer above on `port` with
+# sandhi_conn_recv_all_deadline, the deadline `dl_ms` from now, into `buf` (32
+# bytes and its NUL). The conn is a bare sandhi_conn_open (no SO_RCVTIMEO)
+# when `read_ms` is 0, else sandhi_conn_open_timed with it. The drain's
+# result, its time in ms at `ms_cell`; -999 when loopback or threads are
+# unavailable.
+fn _tc_dl_drain(port, read_ms, dl_ms, buf, ms_cell) {
+    if (THREADS_CONCURRENT != 1) { return 0 - 999; }
+    _tc_dl_lfd = _tc_listen(port);
+    if (_tc_dl_lfd < 0) { return 0 - 999; }
+    var th = thread_create(&_tc_dl_peer, 0);
+    if (th == 0) {
+        sock_close(_tc_dl_lfd);
+        return 0 - 999;
+    }
+    var conn = 0;
+    if (read_ms > 0) {
+        conn = sandhi_conn_open_timed(INADDR_LOOPBACK(), port, 0, 0, read_ms, 0);
+    } else {
+        conn = sandhi_conn_open(INADDR_LOOPBACK(), port, 0, 0);
+    }
+    var n = 0 - 999;
+    if (conn != 0) {
+        var t0 = clock_now_ms();
+        n = sandhi_conn_recv_all_deadline(conn, buf, 32, t0 + dl_ms);
+        store64(ms_cell, clock_now_ms() - t0);
+        sandhi_conn_close(conn);
+    }
+    thread_join(th);
+    sock_close(_tc_dl_lfd);
+    return n;
+}
+
+# R7-CLIENT-1: sandhi_conn_recv_all_deadline checked its deadline only before
+# each recv, and a plaintext recv in progress ran to the socket's SO_RCVTIMEO:
+# with none (sandhi_conn_open) a silent peer held the drain until it closed,
+# and its late EOF came back as success, 0 bytes; with one the drain overran
+# the deadline by up to that timeout. Each plaintext read now waits for the
+# socket up to the deadline. The peer here holds a silent conn for 3 s.
+# Mutation: dropping that wait fails every silent row (0 after 3 s untimed,
+# -EAGAIN after 2.5 s timed, 5 after 3 s for the bytes-then-silence row).
+fn test_recv_all_deadline_plain() {
+    var buf[64];
+    var ms[8];
+    _tc_dl_p1 = 0;
+    _tc_dl_p2 = 0;
+    _tc_dl_hold = 3000;
+    var n = _tc_dl_drain(24585, 0, 300, &buf, &ms);
+    if (n == 0 - 999) { assert_eq(1, 1, "drain deadline: loopback or threads unavailable — skipped"); return 0; }
+    assert_eq(n, 0 - _SANDHI_EAGAIN, "drain deadline: no SO_RCVTIMEO, a silent peer: -EAGAIN");
+    assert_lt(load64(&ms), 2000, "drain deadline: at the deadline, not when the peer closes");
+    assert_gt(load64(&ms), 299, "drain deadline: and not before it");
+
+    # SO_RCVTIMEO 2500: the deadline ends the wait, not the socket's timeout.
+    n = _tc_dl_drain(24586, 2500, 300, &buf, &ms);
+    assert_eq(n, 0 - _SANDHI_EAGAIN, "drain deadline: SO_RCVTIMEO 2.5 s, a silent peer: -EAGAIN");
+    assert_lt(load64(&ms), 2000, "drain deadline: at the deadline, not at SO_RCVTIMEO");
+
+    # Bytes, then silence: -EAGAIN at the deadline, the bytes read NUL-terminated.
+    _tc_dl_p1 = "hello";
+    n = _tc_dl_drain(24587, 0, 800, &buf, &ms);
+    assert_eq(n, 0 - _SANDHI_EAGAIN, "drain deadline: bytes, then silence: -EAGAIN");
+    assert_lt(load64(&ms), 2500, "drain deadline: bytes, then silence: at the deadline");
+    assert_streq(&buf, "hello", "drain deadline: with the bytes read, NUL-terminated");
+
+    # Bytes in two writes, then the peer closes, all before the deadline.
+    _tc_dl_p1 = "hel";
+    _tc_dl_p2 = "lo";
+    _tc_dl_hold = 0;
+    store8(&buf, 0);
+    n = _tc_dl_drain(24588, 0, 3000, &buf, &ms);
+    assert_eq(n, 5, "drain deadline: a peer that sends and closes in time: all of it");
+    assert_streq(&buf, "hello", "drain deadline: its bytes");
+    _tc_dl_p1 = 0;
+    _tc_dl_p2 = 0;
+    return 0;
+}
+
+# A heap message "<tag>: <what>".
+fn _tc_msg(tag, what) {
+    var m = alloc(strlen(tag) + strlen(what) + 4);
+    var o = _tc_cat(m, 0, tag);
+    o = _tc_cat(m, o, ": ");
+    _tc_cat(m, o, what);
+    return m;
+}
+
+# GET `path` from the scripted server buffered, pooled and through get_retry,
+# and PUT it through put_retry (`rp`): each reads PROTOCOL, the retry verbs
+# send it once, and no conn is pooled.
+fn _tc_bad_chunk_case(path, tag, rp) {
+    var url = _tc_url(_tc_port, path);
+    var o = sandhi_http_options_new();
+    sandhi_http_options_read_ms(o, 2000);
+    var r = sandhi_http_get_opts(url, 0, o);
+    assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_PROTOCOL, _tc_msg(tag, "the buffered GET is PROTOCOL"));
+    var p = sandhi_http_pool_new(2, 60000);
+    var op = sandhi_http_options_new();
+    sandhi_http_options_read_ms(op, 2000);
+    sandhi_http_options_pool(op, p);
+    r = sandhi_http_get_opts(url, 0, op);
+    assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_PROTOCOL, _tc_msg(tag, "the pooled GET is PROTOCOL"));
+    assert_eq(sandhi_http_pool_idle_count(p), 0, _tc_msg(tag, "and its conn is closed, not pooled"));
+    sandhi_http_pool_close(p);
+    var c0 = atomic_load(&_tc_count);
+    r = sandhi_http_get_retry(url, 0, o, rp);
+    _tc_barrier();
+    assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_PROTOCOL, _tc_msg(tag, "get_retry reads PROTOCOL"));
+    assert_eq(atomic_load(&_tc_count) - c0, 1, _tc_msg(tag, "get_retry sends it once"));
+    c0 = atomic_load(&_tc_count);
+    r = sandhi_http_put_retry(url, 0, "data", 4, o, rp);
+    _tc_barrier();
+    assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_PROTOCOL, _tc_msg(tag, "put_retry reads PROTOCOL"));
+    assert_eq(atomic_load(&_tc_count) - c0, 1, _tc_msg(tag, "put_retry sends it once"));
+    return 0;
+}
+
+# R7-CLIENT-2: a chunk size with no hex digit, or over 0x7FFFFFFF, made the
+# framing read answer the -1 of a failed read, so the buffered and the pooled
+# exchange reported CONNECT and the _retry verbs sent the request again (3
+# times in all by default), while the parser, the stream and the download
+# report PROTOCOL for the same bytes. Mutation: answering 0 - 1 for it again in
+# `_sandhi_http_recv_framed_a` fails every row.
+fn test_bad_chunk_size_is_protocol_live() {
+    var th = _tc_start(24589);
+    if (th == 0) { assert_eq(1, 1, "bad chunk: loopback or threads unavailable — skipped"); return 0; }
+    var rp = sandhi_retry_new();
+    sandhi_retry_max_attempts(rp, 3);
+    sandhi_retry_initial_backoff_ms(rp, 1);
+    sandhi_retry_max_backoff_ms(rp, 2);
+    _tc_bad_chunk_case("/chunk-zz", "bad chunk zz", rp);
+    _tc_bad_chunk_case("/chunk-big", "bad chunk 80000000", rp);
+    _tc_bad_chunk_case("/chunk-late", "bad chunk after a good one", rp);
+    _tc_end(th);
+    return 0;
+}
+
+# Count a response that should be the 4000-byte chunked body into `st`:
+# st[0] PROTOCOL, st[8] INTERNAL, st[16] OK with the whole body, st[24] other.
+fn _tc_c4k_tally(r, st) {
+    var k = sandhi_http_err_kind(r);
+    var slot = 24;
+    if (k == SANDHI_ERR_PROTOCOL) {
+        slot = 0;
+    } elif (k == SANDHI_ERR_INTERNAL) {
+        slot = 8;
+    } elif (k == SANDHI_OK && sandhi_http_body_len(r) == 4000 && sandhi_http_body(r) != 0) {
+        slot = 16;
+    }
+    store64(st + slot, load64(st + slot) + 1);
+    return 0;
+}
+
+# R7-CLIENT-3: the chunked decode answered an allocation failure with the -1
+# of malformed framing, so a well-formed chunked response that `a` could not
+# decode read PROTOCOL ("malformed response"), not INTERNAL as the same body
+# under Content-Length did. A fail-after-N allocator cannot show it (the error
+# response then fails too, which reads INTERNAL); arenas that run out can.
+# Swept from 64 bytes to past what the parse uses. Mutation: answering 0 - 1
+# again for the decode's allocation failure fails the PROTOCOL rows here and
+# in the live sweep.
+fn test_chunked_oom_is_internal() {
+    var raw = _tc_chunk4k_init();
+    var rlen = strlen(raw);
+    var big = arena_allocator(1048576);
+    var r = sandhi_http_response_parse_a(big, raw, rlen);
+    assert_eq(sandhi_http_body_len(r), 4000, "chunked oom: the response parses in a large arena");
+    var used = arena_used(allocator_state(big));
+    var st[32];
+    memset(&st, 0, 32);
+    var s = 64;
+    while (s <= used + 64) {
+        _tc_c4k_tally(sandhi_http_response_parse_a(arena_allocator(s), raw, rlen), &st);
+        s = s + 16;
+    }
+    assert_eq(load64(&st), 0, "chunked oom: a well-formed body the arena cannot hold is never PROTOCOL");
+    assert_eq(load64(&st + 24), 0, "chunked oom: nor anything but INTERNAL or OK with the whole body");
+    assert_gt(load64(&st + 8), 0, "chunked oom: it is INTERNAL");
+    assert_gt(load64(&st + 16), 0, "chunked oom: an arena that holds it reads OK");
+    # Bad framing is still PROTOCOL in an arena that holds everything.
+    var zz = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nhello\r\n0\r\n\r\n";
+    r = sandhi_http_response_parse_a(arena_allocator(65536), zz, strlen(zz));
+    assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_PROTOCOL, "chunked oom: a size with no hex digit is PROTOCOL");
+    var cut = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel";
+    r = sandhi_http_response_parse_a(arena_allocator(65536), cut, strlen(cut));
+    assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_PROTOCOL, "chunked oom: a truncated chunk is PROTOCOL");
+    return 0;
+}
+
+# R7-CLIENT-3 live: sandhi_http_get_opts_a of the same chunked 200 in fixed
+# arenas from 4800 bytes short of what one GET uses to just past it.
+fn test_chunked_oom_is_internal_live() {
+    _tc_chunk4k_init();
+    var th = _tc_start(24590);
+    if (th == 0) { assert_eq(1, 1, "chunked oom live: loopback or threads unavailable — skipped"); return 0; }
+    var url = _tc_url(24590, "/chunk-4k");
+    var o = sandhi_http_options_new();
+    sandhi_http_options_read_ms(o, 2000);
+    var big = arena_allocator(1048576);
+    var r = sandhi_http_get_opts_a(big, url, 0, o);
+    assert_eq(sandhi_http_body_len(r), 4000, "chunked oom live: the GET reads it in a large arena");
+    var used = arena_used(allocator_state(big));
+    var st[32];
+    memset(&st, 0, 32);
+    var s = used - 4800;
+    while (s <= used + 64) {
+        _tc_c4k_tally(sandhi_http_get_opts_a(arena_allocator(s), url, 0, o), &st);
+        s = s + 64;
+    }
+    _tc_end(th);
+    assert_eq(load64(&st), 0, "chunked oom live: a well-formed body the arena cannot hold is never PROTOCOL");
+    assert_eq(load64(&st + 24), 0, "chunked oom live: nor anything but INTERNAL or OK with the whole body");
+    assert_gt(load64(&st + 8), 0, "chunked oom live: it is INTERNAL");
+    assert_gt(load64(&st + 16), 0, "chunked oom live: an arena that holds it reads OK");
+    return 0;
+}
+
+# ================================================================
+# Round 10: what a failed TLS handshake reads as (R9-CLIENT-1)
+# ================================================================
+#
+# A failed native handshake reads as the failure the TLS layer recorded: its
+# socket failing is CONNECT (TIMEOUT when, with no total_ms, it lasted read_ms
+# or write_ms), the deadline TIMEOUT, a refusal TLS. Every failed handshake
+# read TLS, which the _retry verbs do not retry. The peer runs on a thread
+# and counts the conns it takes.
+
+var _tc_hs_mode = 0;
+var _tc_hs_conns = 0;
+var _tc_hs_done = 0;
+var _tc_hs_gave_up = 0;
+
+# Read the first TLS record the client sends (its ClientHello) off `c`, 2 s
+# at most: 1 once it is all in, else 0.
+fn _tc_hs_hello(c) {
+    var buf[4096];
+    var have = 0;
+    var end = clock_now_ms() + 2000;
+    while (clock_now_ms() < end && have < 4096) {
+        if (fd_wait_ready(c, 0, 50) == 1) {
+            var rt, n = sock_recv(c, &buf + have, 4096 - have);
+            if (is_err_result(rt) == 1 || n <= 0) { return 0; }
+            have = have + n;
+            if (have >= 5 && have >= 5 + ((load8(&buf + 3) << 8) | load8(&buf + 4))) { return 1; }
+        }
+    }
+    return 0;
+}
+
+# One conn `c` of the peer, by `mode`:
+#   0  once the ClientHello is in, hold the conn silent until the client is
+#      done (5 s at most; `_tc_hs_gave_up` is then 1)
+#   1  read the ClientHello and close
+#   2  once the ClientHello is in, have the stopper stop and continue this
+#      process (Linux), then answer as 3
+#   3  answer one request 200 "ok" on the fixture certificate
+fn _tc_hs_one(c, mode) {
+    if (mode == 0) {
+        fd_wait_ready(c, 0, 3000);
+        var hold = clock_now_ms() + 5000;
+        while (atomic_load(&_tc_hs_done) == 0 && clock_now_ms() < hold) { sleep_ms(10); }
+        if (atomic_load(&_tc_hs_done) == 0) { atomic_store(&_tc_hs_gave_up, 1); }
+        return 0;
+    }
+    if (mode == 1) {
+        _tc_hs_hello(c);
+        return 0;
+    }
+    if (mode == 2) {
+        #ifdef CYRIUS_TARGET_LINUX
+        _tc_wait_fd(c, 3000);
+        _tc_stopper_go();
+        _tc_stopper_wait();
+        #endif
+    }
+    _sandhi_conn_set_timeout_ms(c, 5000, _SANDHI_SO_RCVTIMEO);
+    _sandhi_conn_set_timeout_ms(c, 5000, _SANDHI_SO_SNDTIMEO);
+    var t = tls_accept(c, _tc_tls_cert, _tc_tls_cert_len, _tc_tls_key, _tc_tls_key_len);
+    if (t == 0) { return 0; }
+    if (_tc_tls_take(t, 0, 0) >= 0) {
+        var ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+        tls_write(t, ok, strlen(ok));
+        fd_wait_ready(c, 0, 1500);
+    }
+    tls_close(t);
+    return 0;
+}
+
+# The peer on `_tc_tls_lfd`: each conn it takes is counted in `_tc_hs_conns`
+# and served in `_tc_hs_mode` (mode 2's later conns, a retry's, as 3), until
+# the client is done and no conn is waiting (10 s at most).
+fn _tc_hs_server(arg) {
+    var end = clock_now_ms() + 10000;
+    while (clock_now_ms() < end) {
+        if (fd_wait_ready(_tc_tls_lfd, 0, 50) == 1) {
+            var at, c = sock_accept(_tc_tls_lfd);
+            if (is_err_result(at) == 0) {
+                var mode = _tc_hs_mode;
+                if (atomic_fetch_add(&_tc_hs_conns, 1) > 0 && mode == 2) { mode = 3; }
+                _tc_hs_one(c, mode);
+                sock_close(c);
+            }
+        } elif (atomic_load(&_tc_hs_done) == 1) {
+            end = 0;
+        }
+    }
+    return 0;
+}
+
+# Listen on `port` and start the peer in `mode`: its thread, or 0.
+fn _tc_hs_start(port, mode) {
+    _tc_tls_lfd = _tc_listen(port);
+    if (_tc_tls_lfd < 0) { return 0; }
+    _tc_hs_mode = mode;
+    atomic_store(&_tc_hs_conns, 0);
+    atomic_store(&_tc_hs_done, 0);
+    atomic_store(&_tc_hs_gave_up, 0);
+    var th = thread_create(&_tc_hs_server, 0);
+    if (th == 0) {
+        sock_close(_tc_tls_lfd);
+        _tc_tls_lfd = 0 - 1;
+    }
+    return th;
+}
+
+# Tell the peer the client is done, wait for it and close its listener: the
+# conns it took.
+fn _tc_hs_end(th) {
+    atomic_store(&_tc_hs_done, 1);
+    thread_join(th);
+    sock_close(_tc_tls_lfd);
+    _tc_tls_lfd = 0 - 1;
+    return atomic_load(&_tc_hs_conns);
+}
+
+# A retry policy of three attempts, 10 ms apart at most.
+fn _tc_hs_retry() {
+    var rp = sandhi_retry_new();
+    sandhi_retry_max_attempts(rp, 3);
+    sandhi_retry_initial_backoff_ms(rp, 10);
+    return rp;
+}
+
+# R9-CLIENT-1 (timeouts.md: read_ms "on fire ... SANDHI_ERR_TIMEOUT"): a peer
+# that never answers the ClientHello is a TIMEOUT at read_ms with no total_ms,
+# as one silent after the handshake is (test_tls_read_timeouts), through the
+# request and the public open alike, and at total_ms with one. Both read_ms
+# rows read TLS. The peer holds the first conn and leaves the others in its
+# backlog. Mutation: recording SANDHI_CONN_OPEN_TLS for every failed handshake
+# in `_sandhi_conn_finalize_tls` fails the read_ms rows.
+fn test_tls_handshake_silent_is_timeout() {
+    if (_tc_tls_ready() == 0) {
+        assert_eq(1, 1, "hs silent: TLS, threads or the fixtures unavailable — skipped");
+        return 0;
+    }
+    var th = _tc_hs_start(24592, 0);
+    if (th == 0) { assert_eq(1, 1, "hs silent: loopback unavailable — skipped"); return 0; }
+    var t0 = clock_now_ms();
+    var r = sandhi_http_get_opts(_tc_https(24592), 0, _tc_tls_opts(300, 0, 0));
+    var ms = clock_now_ms() - t0;
+    t0 = clock_now_ms();
+    var c = sandhi_conn_open_timed(INADDR_LOOPBACK(), 24592, 1, "127.0.0.1", 300, 0);
+    var ms_open = clock_now_ms() - t0;
+    var oe = sandhi_conn_last_open_err();
+    if (c != 0) { sandhi_conn_close(c); }
+    t0 = clock_now_ms();
+    var rt = sandhi_http_get_opts(_tc_https(24592), 0, _tc_tls_opts(0, 0, 600));
+    var ms_total = clock_now_ms() - t0;
+    _tc_hs_end(th);
+    assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_TIMEOUT, "hs silent: read_ms ends the handshake as a TIMEOUT");
+    assert(ms >= 250 && ms < 2500, "hs silent: at read_ms");
+    assert_eq(c, 0, "hs silent: sandhi_conn_open_timed fails");
+    assert_eq(oe, SANDHI_CONN_OPEN_TIMEOUT, "hs silent: as SANDHI_CONN_OPEN_TIMEOUT");
+    assert(ms_open >= 250 && ms_open < 2500, "hs silent: the open at read_ms");
+    assert_eq(sandhi_http_err_kind(rt), SANDHI_ERR_TIMEOUT, "hs silent: total_ms ends it as a TIMEOUT");
+    assert(ms_total >= 500 && ms_total < 2500, "hs silent: at total_ms");
+    assert_eq(atomic_load(&_tc_hs_gave_up), 0, "hs silent: each before the peer gives up");
+    return 0;
+}
+
+# R9-CLIENT-1: a peer that closes mid-handshake (it reads the ClientHello and
+# goes) is CONNECT, as one that closes before the response is, and get_retry
+# makes all its attempts: the request, a stream, a download and the public
+# policied open alike, through the policy's bracket. Each read TLS, and
+# get_retry stopped after one. Mutation: as above, every row fails but two that
+# hold either way: "on one conn" and "sandhi_conn_open_with_policy fails".
+fn test_tls_handshake_closed_is_connect() {
+    if (_tc_tls_ready() == 0) {
+        assert_eq(1, 1, "hs closed: TLS, threads or the fixtures unavailable — skipped");
+        return 0;
+    }
+    var th = _tc_hs_start(24593, 1);
+    if (th == 0) { assert_eq(1, 1, "hs closed: loopback unavailable — skipped"); return 0; }
+    var o = _tc_tls_opts(3000, 3000, 0);
+    var r = sandhi_http_get_opts(_tc_https(24593), 0, o);
+    var n1 = atomic_load(&_tc_hs_conns);
+    var rr = sandhi_http_get_retry(_tc_https(24593), 0, o, _tc_hs_retry());
+    var n2 = atomic_load(&_tc_hs_conns);
+    var s = sandhi_http_stream_opts(_tc_https(24593), "GET", 0, 0, 0, &_tc_on_event, 0, o);
+    _tc_cs_n = 0;
+    var d = sandhi_http_download_sink(_tc_https(24593), &_tc_count_sink, 0, o);
+    var c = sandhi_conn_open_with_policy(INADDR_LOOPBACK(), 24593, 1, "127.0.0.1",
+      sandhi_tls_policy_new_trust_store("programs/_tls_fixtures/cert.pem"));
+    var oe = sandhi_conn_last_open_err();
+    if (c != 0) { sandhi_conn_close(c); }
+    var n = _tc_hs_end(th);
+    assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_CONNECT, "hs closed: the request is CONNECT");
+    assert_eq(n1, 1, "hs closed: on one conn");
+    assert_eq(sandhi_http_err_kind(rr), SANDHI_ERR_CONNECT, "hs closed: get_retry ends CONNECT");
+    assert_eq(n2 - n1, 3, "hs closed: after all three attempts");
+    assert_eq(sandhi_stream_err(s), SANDHI_ERR_CONNECT, "hs closed: a stream is CONNECT");
+    assert_eq(sandhi_download_err(d), SANDHI_ERR_CONNECT, "hs closed: a download too");
+    assert_eq(c, 0, "hs closed: sandhi_conn_open_with_policy fails");
+    assert_eq(oe, SANDHI_CONN_OPEN_CONNECT, "hs closed: as SANDHI_CONN_OPEN_CONNECT");
+    assert_eq(n, 7, "hs closed: seven conns in all");
+    return 0;
+}
+
+# A refusal stays TLS and is not tried again: a certificate the client does
+# not trust (no policy, so the system's roots), through get_retry and the
+# public open, and a pin that does not match. Mutation: reading every failure
+# but the deadline as the socket's (`code != TLS_ERR_TIMEOUT` for
+# `code == TLS_ERR_IO` in `_sandhi_conn_hs_err`) fails the certificate rows.
+fn test_tls_handshake_refusal_is_tls() {
+    if (_tc_tls_ready() == 0) {
+        assert_eq(1, 1, "hs refusal: TLS, threads or the fixtures unavailable — skipped");
+        return 0;
+    }
+    var th = _tc_hs_start(24594, 3);
+    if (th == 0) { assert_eq(1, 1, "hs refusal: loopback unavailable — skipped"); return 0; }
+    var o = sandhi_http_options_new();
+    sandhi_http_options_read_ms(o, 3000);
+    var r = sandhi_http_get_retry(_tc_https(24594), 0, o, _tc_hs_retry());
+    var n1 = atomic_load(&_tc_hs_conns);
+    var c = sandhi_conn_open_timed(INADDR_LOOPBACK(), 24594, 1, "127.0.0.1", 3000, 3000);
+    var oe = sandhi_conn_last_open_err();
+    if (c != 0) { sandhi_conn_close(c); }
+    var n2 = atomic_load(&_tc_hs_conns);
+    var op = _tc_tls_opts(3000, 3000, 0);
+    sandhi_http_options_tls_policy(op, sandhi_tls_policy_combine(
+        sandhi_tls_policy_new_trust_store("programs/_tls_fixtures/cert.pem"),
+        sandhi_tls_policy_new_pinned("0000000000000000000000000000000000000000000000000000000000000000")));
+    var rp = sandhi_http_get_retry(_tc_https(24594), 0, op, _tc_hs_retry());
+    var n = _tc_hs_end(th);
+    assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_TLS, "hs refusal: an untrusted certificate is TLS");
+    assert_eq(n1, 1, "hs refusal: get_retry does not try it again");
+    assert_eq(c, 0, "hs refusal: sandhi_conn_open_timed fails");
+    assert_eq(oe, SANDHI_CONN_OPEN_TLS, "hs refusal: as SANDHI_CONN_OPEN_TLS");
+    assert_eq(n2 - n1, 1, "hs refusal: on one conn");
+    assert_eq(sandhi_http_err_kind(rp), SANDHI_ERR_TLS, "hs refusal: a pin that does not match is TLS");
+    assert_eq(n - n2, 1, "hs refusal: not tried again either");
+    return 0;
+}
+
+#ifdef CYRIUS_TARGET_LINUX
+# R9-CLIENT-1 (timeouts.md, Signals): a stop and continue of the process while
+# the client's handshake reads, with read_ms set and no total_ms, fails the
+# handshake, the TLS layer taking the EINTR for a failed read: CONNECT, which
+# get_retry retries to OK on a second conn. Under total_ms the handshake waits
+# on the socket itself and survives it. The first two read TLS, and get_retry
+# stopped after one conn. The stopper is forked before each peer. Mutation: as
+# above, the first two rows fail.
+fn test_tls_handshake_eintr() {
+    if (_tc_tls_ready() == 0) {
+        assert_eq(1, 1, "hs eintr: TLS, threads or the fixtures unavailable — skipped");
+        return 0;
+    }
+    var k = 0;
+    while (k < 3) {
+        var pid = _tc_stopper_start(1);
+        if (pid < 0) { assert_eq(1, 1, "hs eintr: pipes or fork unavailable — skipped"); return 0; }
+        var th = _tc_hs_start(24595 + k, 2);
+        if (th == 0) {
+            _tc_stopper_end(pid);
+            assert_eq(1, 1, "hs eintr: loopback unavailable — skipped");
+            return 0;
+        }
+        var r = 0;
+        if (k == 0) {
+            r = sandhi_http_get_opts(_tc_https(24595), 0, _tc_tls_opts(3000, 3000, 0));
+        } elif (k == 1) {
+            r = sandhi_http_get_retry(_tc_https(24596), 0, _tc_tls_opts(3000, 3000, 0), _tc_hs_retry());
+        } else {
+            r = sandhi_http_get_opts(_tc_https(24597), 0, _tc_tls_opts(3000, 3000, 6000));
+        }
+        var n = _tc_hs_end(th);
+        _tc_stopper_end(pid);
+        if (k == 0) {
+            assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_CONNECT, "hs eintr: an interrupted handshake is CONNECT");
+            assert_eq(n, 1, "hs eintr: on one conn");
+        } elif (k == 1) {
+            assert_eq(_tc_body_is(r, "ok"), 1, "hs eintr: get_retry tries again and gets the answer");
+            assert_eq(n, 2, "hs eintr: on a second conn");
+        } else {
+            assert_eq(_tc_body_is(r, "ok"), 1, "hs eintr: under total_ms the handshake survives it");
+            assert_eq(n, 1, "hs eintr: on its one conn");
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+#endif
+#ifndef CYRIUS_TARGET_LINUX
+fn test_tls_handshake_eintr() {
+    assert_eq(1, 1, "hs eintr: the stop-and-continue trigger is Linux's — skipped");
+    return 0;
+}
+#endif
+
+# ================================================================
+# Round 12: a TLS refusal after the handshake (R11-TLS-1)
+# ================================================================
+#
+# A TLS 1.3 server that requires a client certificate judges it once the
+# client's handshake has completed, so its fatal alert (certificate_required,
+# bad_certificate) is the client's first read. A read the TLS layer refused
+# reads TLS, as a refused handshake does, and the _retry verbs do not retry
+# it; a read whose socket failed stays CONNECT. The refusal read CONNECT too,
+# and was retried. The peer runs on a thread and counts the conns it takes
+# and the ones it refused. A relay in front of it can hand its TLS layer a
+# ChangeCipherSpec after the handshake, which it answers with a sealed fatal
+# alert (unexpected_message): a server that has completed its handshake
+# refusing a request.
+
+var _tc_al_mode = 0;
+var _tc_al_conns = 0;
+var _tc_al_refused = 0;
+var _tc_al_done = 0;
+var _tc_al_lfd = 0 - 1;
+var _tc_al_rl_lfd = 0 - 1;
+var _tc_al_port = 0;
+var _tc_al_inject = 0;
+var _tc_al_first = 0;
+var _tc_al_ans1 = 0;
+var _tc_al_ansn = 0;
+var _tc_al_idle = 0;
+var _tc_al_408 = 0;
+var _tc_al_closed = 0;
+
+# The peer's TLS setup in modes 0 and 1: a client certificate required
+# (verify mode 3, PEER | FAIL_IF_NO_PEER_CERT), the fixture its one trusted
+# issuer in mode 0 and no issuer at all in mode 1. Nonzero refuses the conn.
+fn _tc_al_hook(hctx, handle) {
+    if (_tc_al_mode == 0
+      && tls_ctx_load_verify_locations(handle, "programs/_tls_fixtures/cert.pem", 0) != 1) {
+        return 1;
+    }
+    if (tls_set_verify(handle, 3, 0) != 0) { return 1; }
+    return 0;
+}
+
+# Read what the client sends on `c` until it has gone or been quiet for
+# 300 ms (2 s at most), so the close that follows is a FIN, not a reset over
+# unread bytes.
+fn _tc_al_drain(c) {
+    var buf[4096];
+    var end = clock_now_ms() + 2000;
+    while (clock_now_ms() < end) {
+        if (fd_wait_ready(c, 0, 300) != 1) { return 0; }
+        var rt, n = sock_recv(c, &buf, 4096);
+        if (is_err_result(rt) == 1 || n <= 0) { return 0; }
+    }
+    return 0;
+}
+
+# One conn `c` of the peer, number `idx`, by `_tc_al_mode`:
+#   0, 1  a client certificate required (`_tc_al_hook`): the handshake the
+#         TLS 1.3 client has already completed fails here, and the peer's
+#         TLS layer sends the alert; one that passes is answered 200 "ok"
+#   2     read the request, send a head promising 100 body bytes and 10 of
+#         them, and close with no close_notify
+#   3     the same without reading the request, closed once it is in: a reset
+#   4     behind the relay: answer `_tc_al_ans1` requests on conn number
+#         `_tc_al_first` and `_tc_al_ansn` on any other, 200 "ok" kept alive,
+#         then have the relay send a ChangeCipherSpec, which the peer's TLS
+#         layer answers with a sealed fatal alert
+#   5     conn `_tc_al_first`: answer one request 200 "ok" kept alive, wait
+#         (3 s at most) for the client to set `_tc_al_idle`, send an unasked
+#         408 with Connection: close when `_tc_al_408` is 1, close_notify,
+#         set `_tc_al_closed` and close; any other conn: answer 200 "ok2"
+#         with Connection: close
+fn _tc_al_one(c, idx) {
+    _sandhi_conn_set_timeout_ms(c, 5000, _SANDHI_SO_RCVTIMEO);
+    _sandhi_conn_set_timeout_ms(c, 5000, _SANDHI_SO_SNDTIMEO);
+    var mode = _tc_al_mode;
+    var t = 0;
+    if (mode <= 1) {
+        var creds[32];
+        store64(&creds, _tc_tls_cert);
+        store64(&creds + 8, _tc_tls_cert_len);
+        store64(&creds + 16, _tc_tls_key);
+        store64(&creds + 24, _tc_tls_key_len);
+        t = tls_accept_alloc(c, &creds, &_tc_al_hook, 0);
+        if (t == 0) { return 0; }
+        if (tls_accept_complete(t) != 1) {
+            atomic_fetch_add(&_tc_al_refused, 1);
+        } elif (_tc_tls_take(t, 0, 0) >= 0) {
+            var ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+            tls_write(t, ok, strlen(ok));
+        }
+        _tc_al_drain(c);
+        tls_close(t);
+        return 0;
+    }
+    t = tls_accept(c, _tc_tls_cert, _tc_tls_cert_len, _tc_tls_key, _tc_tls_key_len);
+    if (t == 0) { return 0; }
+    var part = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n0123456789";
+    if (mode == 2) {
+        if (_tc_tls_take(t, 0, 0) >= 0) { tls_write(t, part, strlen(part)); }
+        return 0;
+    }
+    if (mode == 3) {
+        tls_write(t, part, strlen(part));
+        fd_wait_ready(c, 0, 2000);
+        return 0;
+    }
+    if (mode == 5) {
+        if (_tc_tls_take(t, 0, 0) < 0) {
+            tls_close(t);
+            return 0;
+        }
+        if (idx != _tc_al_first) {
+            var ok2 = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nok2";
+            tls_write(t, ok2, strlen(ok2));
+            _tc_al_drain(c);
+            tls_close(t);
+            return 0;
+        }
+        var ok1 = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        tls_write(t, ok1, strlen(ok1));
+        var iend = clock_now_ms() + 3000;
+        while (atomic_load(&_tc_al_idle) == 0 && clock_now_ms() < iend) { sleep_ms(5); }
+        if (_tc_al_408 == 1) {
+            var late = "HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            tls_write(t, late, strlen(late));
+        }
+        tls_close(t);
+        atomic_store(&_tc_al_closed, 1);
+        return 0;
+    }
+    var limit = _tc_al_ansn;
+    if (idx == _tc_al_first) { limit = _tc_al_ans1; }
+    var k = 0;
+    while (_tc_tls_take(t, 0, 0) >= 0) {
+        if (k >= limit) {
+            atomic_store(&_tc_al_inject, 1);
+            var b[64];
+            tls_read(t, &b, 64);
+            atomic_fetch_add(&_tc_al_refused, 1);
+            _tc_al_drain(c);
+            return 0;
+        }
+        var ka = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        tls_write(t, ka, strlen(ka));
+        k = k + 1;
+    }
+    tls_close(t);
+    return 0;
+}
+
+# The peer on `_tc_al_lfd`: each conn it takes is numbered in `_tc_al_conns`
+# and served by `_tc_al_one`, until the client is done and no conn is
+# waiting (15 s at most).
+fn _tc_al_server(arg) {
+    var end = clock_now_ms() + 15000;
+    while (clock_now_ms() < end) {
+        if (fd_wait_ready(_tc_al_lfd, 0, 50) == 1) {
+            var at, c = sock_accept(_tc_al_lfd);
+            if (is_err_result(at) == 0) {
+                _tc_al_one(c, atomic_fetch_add(&_tc_al_conns, 1));
+                sock_close(c);
+            }
+        } elif (atomic_load(&_tc_al_done) == 1) {
+            end = 0;
+        }
+    }
+    return 0;
+}
+
+# Relay each client on `_tc_al_rl_lfd` in turn to the peer on `_tc_al_port`,
+# both ways as the bytes come (5 s a client at most), and send the peer a
+# ChangeCipherSpec record (14 03 03 00 01 01) when `_tc_al_inject` is set.
+# Until the client is done and no client is waiting (15 s at most).
+fn _tc_al_relay(arg) {
+    var buf[4096];
+    var ccs[8];
+    store8(&ccs, 20);
+    store8(&ccs + 1, 3);
+    store8(&ccs + 2, 3);
+    store8(&ccs + 3, 0);
+    store8(&ccs + 4, 1);
+    store8(&ccs + 5, 1);
+    var end = clock_now_ms() + 15000;
+    while (clock_now_ms() < end) {
+        if (fd_wait_ready(_tc_al_rl_lfd, 0, 50) == 1) {
+            var at, cfd = sock_accept(_tc_al_rl_lfd);
+            if (is_err_result(at) == 0) {
+                var go = 1;
+                var st, sfd = tcp_socket();
+                if (is_err_result(st) == 1) {
+                    go = 0;
+                    sfd = 0 - 1;
+                } elif (is_err_result(sock_connect(sfd, INADDR_LOOPBACK(), _tc_al_port)) == 1) {
+                    go = 0;
+                }
+                var cend = clock_now_ms() + 5000;
+                while (go == 1 && clock_now_ms() < cend) {
+                    if (atomic_cas(&_tc_al_inject, 1, 0) == 1 && sock_send_all(sfd, &ccs, 6) < 0) { go = 0; }
+                    if (go == 1 && fd_wait_ready(cfd, 0, 0) == 1) {
+                        var ct, cn = sock_recv(cfd, &buf, 4096);
+                        if (is_err_result(ct) == 1 || cn <= 0) { go = 0; }
+                        elif (sock_send_all(sfd, &buf, cn) < 0) { go = 0; }
+                    }
+                    if (go == 1 && fd_wait_ready(sfd, 0, 5) == 1) {
+                        var rt, rn = sock_recv(sfd, &buf, 4096);
+                        if (is_err_result(rt) == 1 || rn <= 0) { go = 0; }
+                        elif (sock_send_all(cfd, &buf, rn) < 0) { go = 0; }
+                    }
+                }
+                sock_close(cfd);
+                if (sfd >= 0) { sock_close(sfd); }
+            }
+        } elif (atomic_load(&_tc_al_done) == 1) {
+            end = 0;
+        }
+    }
+    return 0;
+}
+
+# Start the peer in `mode` on `port`, with the relay on `rport` in front of
+# it when `rport` > 0: the peer's thread, the relay's at `rl_cell` (0 when
+# none); 0 when they cannot be started.
+fn _tc_al_start(port, mode, rport, rl_cell) {
+    store64(rl_cell, 0);
+    _tc_al_lfd = _tc_listen(port);
+    if (_tc_al_lfd < 0) { return 0; }
+    if (rport > 0) {
+        _tc_al_rl_lfd = _tc_listen(rport);
+        if (_tc_al_rl_lfd < 0) {
+            sock_close(_tc_al_lfd);
+            return 0;
+        }
+    }
+    _tc_al_mode = mode;
+    _tc_al_port = port;
+    atomic_store(&_tc_al_conns, 0);
+    atomic_store(&_tc_al_refused, 0);
+    atomic_store(&_tc_al_done, 0);
+    atomic_store(&_tc_al_inject, 0);
+    var th = thread_create(&_tc_al_server, 0);
+    var rl = 0;
+    if (th != 0 && rport > 0) { rl = thread_create(&_tc_al_relay, 0); }
+    if (th == 0 || (rport > 0 && rl == 0)) {
+        atomic_store(&_tc_al_done, 1);
+        if (th != 0) { thread_join(th); }
+        sock_close(_tc_al_lfd);
+        if (rport > 0) { sock_close(_tc_al_rl_lfd); }
+        return 0;
+    }
+    store64(rl_cell, rl);
+    return th;
+}
+
+# Tell the peer and the relay the client is done, wait for them and close
+# their listeners: the conns the peer took.
+fn _tc_al_end(th, rl) {
+    atomic_store(&_tc_al_done, 1);
+    if (rl != 0) { thread_join(rl); }
+    thread_join(th);
+    sock_close(_tc_al_lfd);
+    _tc_al_lfd = 0 - 1;
+    if (rl != 0) {
+        sock_close(_tc_al_rl_lfd);
+        _tc_al_rl_lfd = 0 - 1;
+    }
+    return atomic_load(&_tc_al_conns);
+}
+
+# R11-TLS-1: a client with no certificate, refused with certificate_required
+# after its handshake completed, reads TLS: the request on one conn,
+# get_retry not trying it again, a stream, a download and an MCP stream; the
+# public sandhi_conn_recv keeps its -1 (its contract). Each read CONNECT, and
+# get_retry made all its attempts. Mutation: not asking the failed ctx in
+# `_sandhi_conn_recv_dl` fails every TLS row and the conn count.
+fn test_tls_refused_after_handshake() {
+    if (_tc_tls_ready() == 0) {
+        assert_eq(1, 1, "tls refused: TLS, threads or the fixtures unavailable — skipped");
+        return 0;
+    }
+    var rl[8];
+    var th = _tc_al_start(24541, 0, 0, &rl);
+    if (th == 0) { assert_eq(1, 1, "tls refused: loopback unavailable — skipped"); return 0; }
+    var url = _tc_https(24541);
+    var o = _tc_tls_opts(3000, 3000, 0);
+    var r = sandhi_http_get_opts(url, 0, o);
+    var n1 = atomic_load(&_tc_al_conns);
+    var rr = sandhi_http_get_retry(url, 0, o, _tc_hs_retry());
+    var n2 = atomic_load(&_tc_al_conns);
+    var s = sandhi_http_stream_opts(url, "GET", 0, 0, 0, &_tc_on_event, 0, o);
+    _tc_cs_n = 0;
+    var d = sandhi_http_download_sink(url, &_tc_count_sink, 0, o);
+    var trust = sandhi_tls_policy_new_trust_store("programs/_tls_fixtures/cert.pem");
+    sandhi_rpc_set_default_tls_policy("https://127.0.0.1:24541", trust);
+    var m = sandhi_rpc_mcp_stream(url, "ping", "{}", &_tc_on_event, 0);
+    sandhi_rpc_clear_default_tls_policy("https://127.0.0.1:24541");
+    var c = sandhi_conn_open_with_policy(INADDR_LOOPBACK(), 24541, 1, "127.0.0.1", trust);
+    var rn = 0;
+    if (c != 0) {
+        _sandhi_conn_set_timeout_ms(sandhi_conn_fd(c), 3000, _SANDHI_SO_RCVTIMEO);
+        var req = "GET /x HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        sandhi_conn_send_all(c, req, strlen(req));
+        var b[64];
+        rn = sandhi_conn_recv(c, &b, 64);
+        sandhi_conn_close(c);
+    }
+    var n = _tc_al_end(th, 0);
+    assert_eq(atomic_load(&_tc_al_refused), n, "tls refused: the peer refused every client (the setup holds)");
+    assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_TLS, "tls refused: the request is TLS");
+    assert_eq(n1, 1, "tls refused: on one conn");
+    assert_eq(sandhi_http_err_kind(rr), SANDHI_ERR_TLS, "tls refused: get_retry ends TLS");
+    assert_eq(n2 - n1, 1, "tls refused: get_retry does not try it again");
+    assert_eq(sandhi_stream_err(s), SANDHI_ERR_TLS, "tls refused: a stream is TLS");
+    assert_eq(sandhi_download_err(d), SANDHI_ERR_TLS, "tls refused: a download too");
+    assert_eq(sandhi_stream_err(m), SANDHI_ERR_TLS, "tls refused: and an MCP stream");
+    assert_neq(c, 0, "tls refused: the public policied open succeeds");
+    assert_eq(rn, 0 - 1, "tls refused: and sandhi_conn_recv keeps its -1");
+    assert_eq(n, 6, "tls refused: six conns in all");
+    return 0;
+}
+
+# R11-TLS-1: an mTLS policy whose certificate the server does not trust (it
+# trusts no issuer at all here) is refused with bad_certificate after the
+# client's handshake: TLS on one conn through get_retry. It read CONNECT
+# after all three attempts. Mutation: as above.
+fn test_tls_untrusted_client_cert() {
+    if (_tc_tls_ready() == 0) {
+        assert_eq(1, 1, "untrusted cert: TLS, threads or the fixtures unavailable — skipped");
+        return 0;
+    }
+    var rl[8];
+    var th = _tc_al_start(24542, 1, 0, &rl);
+    if (th == 0) { assert_eq(1, 1, "untrusted cert: loopback unavailable — skipped"); return 0; }
+    var o = _tc_tls_opts(3000, 3000, 0);
+    sandhi_http_options_tls_policy(o, sandhi_tls_policy_combine(
+        sandhi_tls_policy_new_trust_store("programs/_tls_fixtures/cert.pem"),
+        sandhi_tls_policy_new_mtls("programs/_tls_fixtures/cert.pem", "programs/_tls_fixtures/key.pem")));
+    var r = sandhi_http_get_retry(_tc_https(24542), 0, o, _tc_hs_retry());
+    var n = _tc_al_end(th, 0);
+    assert_eq(atomic_load(&_tc_al_refused), n, "untrusted cert: the peer refused the certificate (the setup holds)");
+    assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_TLS, "untrusted cert: TLS");
+    assert_eq(n, 1, "untrusted cert: not tried again");
+    return 0;
+}
+
+# A read that fails on its socket stays CONNECT and is retried: after part of
+# its answer the peer closes with no close_notify (k 0) or resets the conn
+# (k 1). The request is CONNECT on one conn, and get_retry makes all three
+# attempts. Mutation: reading TLS_ERR_IO as a refusal in
+# `_sandhi_conn_tls_refused` fails every row but the two setup rows "on one
+# conn" and "on one conn too", which hold under any mutation:
+# sandhi_http_get_opts never sends a request again.
+fn test_tls_socket_failure_is_connect() {
+    if (_tc_tls_ready() == 0) {
+        assert_eq(1, 1, "tls socket: TLS, threads or the fixtures unavailable — skipped");
+        return 0;
+    }
+    var k = 0;
+    while (k < 2) {
+        var rl[8];
+        var th = _tc_al_start(24543 + k, 2 + k, 0, &rl);
+        if (th == 0) { assert_eq(1, 1, "tls socket: loopback unavailable — skipped"); return 0; }
+        var url = _tc_https(24543 + k);
+        var o = _tc_tls_opts(3000, 3000, 0);
+        var r = sandhi_http_get_opts(url, 0, o);
+        var n1 = atomic_load(&_tc_al_conns);
+        var rr = sandhi_http_get_retry(url, 0, o, _tc_hs_retry());
+        var n = _tc_al_end(th, 0);
+        if (k == 0) {
+            assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_CONNECT, "tls socket: a close with no close_notify is CONNECT");
+            assert_eq(n1, 1, "tls socket: on one conn");
+            assert_eq(sandhi_http_err_kind(rr), SANDHI_ERR_CONNECT, "tls socket: get_retry ends CONNECT");
+            assert_eq(n - n1, 3, "tls socket: after all three attempts");
+        } else {
+            assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_CONNECT, "tls socket: a reset is CONNECT");
+            assert_eq(n1, 1, "tls socket: on one conn too");
+            assert_eq(sandhi_http_err_kind(rr), SANDHI_ERR_CONNECT, "tls socket: get_retry ends CONNECT there too");
+            assert_eq(n - n1, 3, "tls socket: after all three attempts there too");
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
+# R11-TLS-1: a server that completed its handshake and then refuses the
+# request with a sealed fatal alert is TLS, through the request and get_retry
+# (not tried again). It read CONNECT, and get_retry made all its attempts.
+# Mutation: as above.
+fn test_tls_sealed_alert_after_handshake() {
+    if (_tc_tls_ready() == 0) {
+        assert_eq(1, 1, "sealed alert: TLS, threads or the fixtures unavailable — skipped");
+        return 0;
+    }
+    _tc_al_first = 0;
+    _tc_al_ans1 = 0;
+    _tc_al_ansn = 0;
+    var rl[8];
+    var th = _tc_al_start(24546, 4, 24545, &rl);
+    if (th == 0) { assert_eq(1, 1, "sealed alert: loopback unavailable — skipped"); return 0; }
+    var url = _tc_https(24545);
+    var o = _tc_tls_opts(3000, 3000, 0);
+    var r = sandhi_http_get_opts(url, 0, o);
+    var n1 = atomic_load(&_tc_al_conns);
+    var rr = sandhi_http_get_retry(url, 0, o, _tc_hs_retry());
+    var n = _tc_al_end(th, load64(&rl));
+    assert_eq(atomic_load(&_tc_al_refused), n, "sealed alert: the peer refused each request (the setup holds)");
+    assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_TLS, "sealed alert: the request is TLS");
+    assert_eq(n1, 1, "sealed alert: on one conn");
+    assert_eq(sandhi_http_err_kind(rr), SANDHI_ERR_TLS, "sealed alert: get_retry ends TLS");
+    assert_eq(n - n1, 1, "sealed alert: get_retry does not try it again");
+    return 0;
+}
+
+# A refusal on a reused pooled conn, before any of the response, is sent once
+# more on a fresh conn, as a reused conn the peer closed is (a server may
+# refuse a stale session a fresh handshake passes): answered there (k 0) it
+# is OK, refused there too (k 1) it is TLS, never a third conn. The conns
+# trust the fixture through the policy's hook, armed in the request context
+# by hand so they stay poolable. Mutation: leaving `0 - _SANDHI_RECV_TLS` out
+# of the keep-alive exchange's "send it again" fails both conn counts and
+# k 0's answer; before the fix k 1 read CONNECT.
+fn test_tls_refusal_on_reused_conn() {
+    if (_tc_tls_ready() == 0) {
+        assert_eq(1, 1, "reused refusal: TLS, threads or the fixtures unavailable — skipped");
+        return 0;
+    }
+    var k = 0;
+    while (k < 2) {
+        _tc_al_first = 0;
+        _tc_al_ans1 = 1;
+        _tc_al_ansn = 99;
+        if (k == 1) { _tc_al_ansn = 0; }
+        var rl[8];
+        var th = _tc_al_start(24548, 4, 24547, &rl);
+        if (th == 0) { assert_eq(1, 1, "reused refusal: loopback unavailable — skipped"); return 0; }
+        var a = arena_allocator(1048576);
+        var ctx = _sandhi_reqctx_new_a(a);
+        _sandhi_policy_pre_open_a(a, sandhi_tls_policy_new_trust_store("programs/_tls_fixtures/cert.pem"), ctx);
+        var pool = sandhi_http_pool_new(2, 60000);
+        var url = _tc_https(24547);
+        var r1 = _sandhi_http_do_impl_a(a, "GET", url, 0, 0, 0, 0, 0, 3000, 3000, 0, pool, ctx);
+        var n1 = atomic_load(&_tc_al_conns);
+        var r2 = _sandhi_http_do_impl_a(a, "GET", url, 0, 0, 0, 0, 0, 3000, 3000, 0, pool, ctx);
+        sandhi_http_pool_close(pool);
+        var n = _tc_al_end(th, load64(&rl));
+        if (k == 0) {
+            assert_eq(_tc_body_is(r1, "ok"), 1, "reused refusal: the first request is answered");
+            assert_eq(n1, 1, "reused refusal: on one conn, pooled");
+            assert_eq(_tc_body_is(r2, "ok"), 1, "reused refusal: sent again on a fresh conn and answered there");
+            assert_eq(n, 2, "reused refusal: on two conns");
+        } else {
+            assert_eq(_tc_body_is(r1, "ok"), 1, "reused refusal: the first request is answered again");
+            assert_eq(n1, 1, "reused refusal: on one conn again");
+            assert_eq(sandhi_http_err_kind(r2), SANDHI_ERR_TLS, "reused refusal: refused on the fresh conn too, TLS");
+            assert_eq(n, 2, "reused refusal: never a third conn");
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
+# R13-TLSREAD-1: a pooled TLS conn the server wrote on or closed while it sat
+# idle is not handed out again; the request is answered on a new conn, as
+# over plaintext. k 0: an unasked 408 with Connection: close, close_notify
+# and FIN, then a GET; k 1: close_notify and FIN, then a POST. k 2: a quiet
+# idle conn is still reused. The conns trust the fixture through the
+# policy's hook, armed in the request context by hand so they stay
+# poolable. Before the fix k 0's GET read the 408 (OK, status 408) and k 1's
+# POST failed CONNECT. Mutation: exempting TLS conns in
+# `_sandhi_pool_conn_dead` again fails k 0's and k 1's answer and conn
+# rows; judging every TLS conn dead fails k 2's conn row.
+fn test_tls_pooled_conn_closed_while_idle() {
+    if (_tc_tls_ready() == 0) {
+        assert_eq(1, 1, "tls idle close: TLS, threads or the fixtures unavailable — skipped");
+        return 0;
+    }
+    var k = 0;
+    while (k < 3) {
+        _tc_al_first = 0;
+        _tc_al_ans1 = 99;
+        _tc_al_ansn = 99;
+        _tc_al_408 = 0;
+        if (k == 0) { _tc_al_408 = 1; }
+        atomic_store(&_tc_al_idle, 0);
+        atomic_store(&_tc_al_closed, 0);
+        var mode = 5;
+        if (k == 2) { mode = 4; }
+        var rl[8];
+        var th = _tc_al_start(24549, mode, 0, &rl);
+        if (th == 0) { assert_eq(1, 1, "tls idle close: loopback unavailable — skipped"); return 0; }
+        var a = arena_allocator(1048576);
+        var ctx = _sandhi_reqctx_new_a(a);
+        _sandhi_policy_pre_open_a(a, sandhi_tls_policy_new_trust_store("programs/_tls_fixtures/cert.pem"), ctx);
+        var pool = sandhi_http_pool_new(2, 60000);
+        var url = _tc_https(24549);
+        var r1 = _sandhi_http_do_impl_a(a, "GET", url, 0, 0, 0, 0, 0, 3000, 3000, 0, pool, ctx);
+        var idle1 = sandhi_http_pool_idle_count(pool);
+        atomic_store(&_tc_al_idle, 1);
+        var cend = clock_now_ms() + 3000;
+        if (k < 2) {
+            while (atomic_load(&_tc_al_closed) == 0 && clock_now_ms() < cend) { sleep_ms(5); }
+        }
+        sleep_ms(50);
+        var m = "GET";
+        var body = 0;
+        var blen = 0;
+        if (k == 1) {
+            m = "POST";
+            body = "x";
+            blen = 1;
+        }
+        var r2 = _sandhi_http_do_impl_a(a, m, url, 0, body, blen, 0, 0, 3000, 3000, 0, pool, ctx);
+        sandhi_http_pool_close(pool);
+        var n = _tc_al_end(th, 0);
+        if (k == 0) {
+            assert_eq(_tc_body_is(r1, "ok"), 1, "tls idle close: the first request is answered");
+            assert_eq(idle1, 1, "tls idle close: its conn is pooled (the setup holds)");
+            assert_eq(atomic_load(&_tc_al_closed), 1, "tls idle close: the server sent its 408 and closed (the setup holds)");
+            assert_eq(sandhi_http_status(r2), 200, "tls idle close: the next GET is not answered by the unasked 408");
+            assert_eq(_tc_body_is(r2, "ok2"), 1, "tls idle close: the server answers it");
+            assert_eq(n, 2, "tls idle close: on a new conn");
+        } elif (k == 1) {
+            assert_eq(_tc_body_is(r1, "ok"), 1, "tls idle close: the first request is answered again");
+            assert_eq(idle1, 1, "tls idle close: its conn is pooled again (the setup holds)");
+            assert_eq(atomic_load(&_tc_al_closed), 1, "tls idle close: the server closed it (the setup holds)");
+            assert_eq(sandhi_http_err_kind(r2), SANDHI_OK, "tls idle close: a POST does not fail CONNECT");
+            assert_eq(_tc_body_is(r2, "ok2"), 1, "tls idle close: the server answers the POST");
+            assert_eq(n, 2, "tls idle close: on a new conn too");
+        } else {
+            assert_eq(_tc_body_is(r1, "ok"), 1, "tls idle close: a quiet server answers");
+            assert_eq(idle1, 1, "tls idle close: and its conn is pooled");
+            assert_eq(_tc_body_is(r2, "ok"), 1, "tls idle close: the next request is answered too");
+            assert_eq(n, 1, "tls idle close: on the same conn: a quiet idle conn is reused");
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
 fn main() {
     # Forked rows first, while no other thread exists.
     test_group("client/1141/location_oom_no_crash");
@@ -1552,12 +4290,31 @@ fn main() {
 
     test_group("client/1141/content_length_bound");
     test_content_length_bound();
+    test_content_length_clamp_no_overflow();
 
     test_group("client/1141/trailers_not_merged");
     test_trailers_not_merged();
 
     test_group("client/1141/error_response_headers");
     test_error_response_headers();
+
+    test_group("client/1141/head_ends_at_first_blank_line");
+    test_head_ends_at_first_blank_line();
+
+    test_group("client/1141/obs_fold_unfolded");
+    test_obs_fold_unfolded();
+
+    test_group("client/1141/obs_fold_linear");
+    test_obs_fold_linear();
+
+    test_group("client/1141/head_parse_oom_is_zero");
+    test_head_parse_oom_is_zero();
+
+    test_group("client/1141/rooted_names");
+    test_rooted_names();
+
+    test_group("client/1141/request_connection_te");
+    test_request_connection_te();
 
     test_group("client/1141/url_authority");
     test_url_authority();
@@ -1621,6 +4378,68 @@ fn main() {
 
     test_group("client/1141/redirect_strip_live");
     test_redirect_strip_live();
+
+    test_group("client/1141/head_end_live");
+    test_head_end_live();
+
+    test_group("client/1141/obs_fold_live");
+    test_obs_fold_live();
+
+    test_group("client/1141/obs_fold_linear_live");
+    test_obs_fold_linear_live();
+
+    test_group("client/1141/head_oom_never_ok_wrong_live");
+    test_head_oom_never_ok_wrong_live();
+
+    test_group("client/1141/rooted_names_live");
+    test_rooted_names_live();
+
+    test_group("client/1141/eintr_retried");
+    test_eintr_retried();
+    test_eintr_deadline_not_stretched();
+    test_tls_eintr_total_ms();
+
+    test_group("client/1141/resolv_conf_ipv6_nameserver");
+    test_resolv_conf_ipv6_nameserver();
+
+    test_group("client/1141/dns_ipv6_nameserver_live");
+    test_dns_ipv6_nameserver_live();
+
+    test_group("client/1141/tls_upload_write_ms");
+    test_tls_upload_write_ms();
+    test_tls_open_write_ms();
+
+    test_group("client/1141/tls_slow_response_read_ms");
+    test_tls_slow_response_read_ms();
+
+    test_group("client/1141/tls_read_timeouts");
+    test_tls_read_timeouts();
+
+    test_group("client/1141/tls_handshake_kind");
+    test_tls_handshake_silent_is_timeout();
+    test_tls_handshake_closed_is_connect();
+    test_tls_handshake_refusal_is_tls();
+    test_tls_handshake_eintr();
+
+    test_group("client/1141/tls_refused_after_handshake");
+    test_tls_refused_after_handshake();
+    test_tls_untrusted_client_cert();
+    test_tls_socket_failure_is_connect();
+    test_tls_sealed_alert_after_handshake();
+    test_tls_refusal_on_reused_conn();
+
+    test_group("client/1141/tls_pooled_conn_closed_while_idle");
+    test_tls_pooled_conn_closed_while_idle();
+
+    test_group("client/1141/recv_all_deadline_plain");
+    test_recv_all_deadline_plain();
+
+    test_group("client/1141/bad_chunk_size_is_protocol_live");
+    test_bad_chunk_size_is_protocol_live();
+
+    test_group("client/1141/chunked_oom_is_internal");
+    test_chunked_oom_is_internal();
+    test_chunked_oom_is_internal_live();
 
     return assert_summary();
 }

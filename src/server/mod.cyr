@@ -129,10 +129,10 @@ fn sandhi_server_body_offset(buf, blen): i64 {
     return off + 4;
 }
 
-# Where header `name`'s value sits in `buf`, read in place: its offset (leading
-# SP skipped, one trailing CR trimmed), with its length stored through
-# `out_len`, or `0 - 1` if the header is absent. Case-insensitive.
-fn _hsv_header_span(buf, blen, name, out_len): i64 {
+# Where header `name`'s line holds its value in `buf`: the offset just past its
+# colon, with the line's end (its LF, or the end of the head) stored through
+# `out_end`, or `0 - 1` if the header is absent. Case-insensitive.
+fn _hsv_header_line(buf, blen, name, out_end): i64 {
     var nlen = strlen(name);
     var headers_end = _hsv_find(buf, blen, "\r\n\r\n", 4);
     if (headers_end < 0) { headers_end = blen; }
@@ -144,16 +144,34 @@ fn _hsv_header_span(buf, blen, name, out_len): i64 {
         if (line_start + nlen + 1 <= line_end
           && _hsv_iceq(buf + line_start, name, nlen) == 1
           && load8(buf + line_start + nlen) == 58) {
-            var vs = line_start + nlen + 1;
-            while (vs < line_end && load8(buf + vs) == 32) { vs = vs + 1; }
-            var ve = line_end;
-            if (ve > vs && load8(buf + ve - 1) == 13) { ve = ve - 1; }
-            store64(out_len, ve - vs);
-            return vs;
+            store64(out_end, line_end);
+            return line_start + nlen + 1;
         }
         line_start = line_end + 1;
     }
     return 0 - 1;
+}
+
+# Where header `name`'s field value sits in `buf`, read in place: its offset,
+# with its length stored through `out_len`, or `0 - 1` if the header is absent.
+# Case-insensitive. The value is the one RFC 9110 §5.5 defines: the line's CR
+# and the SP / HTAB before and after it are left out, as the head validator and
+# `_hsv_content_length_strict` read it.
+#
+# 1.14.1 — it skipped only SP before the value and trimmed only the CR after
+# it, so the request reads disagreed with the head validator, which accepts
+# HTAB there: `Expect:\t100-continue` got no 100 Continue, and a request framed
+# by `Transfer-Encoding:\tchunked` was answered 501 instead of being decoded.
+fn _hsv_header_span(buf, blen, name, out_len): i64 {
+    var le[8];
+    var vs = _hsv_header_line(buf, blen, name, &le);
+    if (vs < 0) { return 0 - 1; }
+    var ve = load64(&le);
+    if (ve > vs && load8(buf + ve - 1) == 13) { ve = ve - 1; }
+    while (vs < ve && (load8(buf + vs) == 32 || load8(buf + vs) == 9)) { vs = vs + 1; }
+    while (ve > vs && (load8(buf + ve - 1) == 32 || load8(buf + ve - 1) == 9)) { ve = ve - 1; }
+    store64(out_len, ve - vs);
+    return vs;
 }
 
 # Byte `i` of a span `n` bytes long, or 0 past its end: the NUL a copy of the
@@ -170,12 +188,18 @@ fn _hsv_has_header(buf, blen, name): bool {
 }
 
 # Case-insensitive header lookup. Returns the value cstr (trimmed of leading
-# SP and trailing CR), copied into `a`, or 0 if the header is absent.
+# SP and trailing CR), copied into `a`, or 0 if the header is absent. An HTAB
+# before the value, and SP / HTAB after it, stay in the copy, as
+# fuzz/server_request.fcyr pins; the request reads take the RFC 9110 §5.5
+# field value instead (`_hsv_header_span`).
 fn sandhi_server_find_header_a(a, buf, blen, name): i64 {
-    var vl[8];
-    var vs = _hsv_header_span(buf, blen, name, &vl);
+    var le[8];
+    var vs = _hsv_header_line(buf, blen, name, &le);
     if (vs < 0) { return 0; }
-    var vlen = load64(&vl);
+    var ve = load64(&le);
+    while (vs < ve && load8(buf + vs) == 32) { vs = vs + 1; }
+    if (ve > vs && load8(buf + ve - 1) == 13) { ve = ve - 1; }
+    var vlen = ve - vs;
     var out = alloc_via(a, vlen + 1);
     if (out == 0) { return 0; }
     memcpy(out, buf + vs, vlen);
@@ -350,6 +374,42 @@ fn sandhi_server_request_has_unsupported_te(buf, blen): i64 {
     return 1;
 }
 
+# 1 when chunked is not the final coding of the request's Transfer-Encoding,
+# applied once: a coding after chunked (`chunked, gzip`, `chunked, chunked`), a
+# list without chunked (`gzip`), or an empty one. The body then cannot be
+# framed, and RFC 9112 §6.3 has the server answer 400 and close. The value is a
+# comma list (RFC 9110 §5.6.1) whose empty elements do not count; a coding's
+# name ends at SP, HTAB or `;`. A list ending in chunked with a coding sandhi
+# cannot decode before it (`gzip, chunked`) stays 501, from
+# `sandhi_server_request_has_unsupported_te`. A lone `chunked` never reaches
+# here: the request read decodes it.
+#
+# 1.14.1 — through 1.14.0 such a request was answered 501 Not Implemented.
+fn _hsv_te_chunked_not_last(buf, blen): bool {
+    var tl[8];
+    var ts = _hsv_header_span(buf, blen, "Transfer-Encoding", &tl);
+    if (ts < 0) { return false; }
+    var v = buf + ts;
+    var vlen = load64(&tl);
+    var chunked = 0;
+    var last_chunked = 0;
+    var i = 0;
+    while (i < vlen) {
+        while (i < vlen && (load8(v + i) == 32 || load8(v + i) == 9)) { i = i + 1; }
+        var s = i;
+        while (i < vlen && load8(v + i) != 44 && load8(v + i) != 59
+          && load8(v + i) != 32 && load8(v + i) != 9) { i = i + 1; }
+        if (i > s) {
+            if (chunked == 1) { return true; }
+            last_chunked = 0;
+            if (i - s == 7 && _hsv_iceq(v + s, "chunked", 7) == 1) { chunked = 1; last_chunked = 1; }
+        }
+        while (i < vlen && load8(v + i) != 44) { i = i + 1; }
+        i = i + 1;
+    }
+    return last_chunked == 0;
+}
+
 # 0.9.0 P0 #2 — 1 if the request carries both `Content-Length` AND
 # `Transfer-Encoding: chunked`, which is malformed per RFC 7230
 # §3.3.3 and the canonical CL.TE smuggling vector. The accept-loop
@@ -413,9 +473,7 @@ fn _hsv_request_chunked(buf, blen): bool {
     var tl[8];
     var ts = _hsv_header_span(buf, blen, "Transfer-Encoding", &tl);
     if (ts < 0) { return false; }
-    var n = load64(&tl);
-    while (n > 0 && (load8(buf + ts + n - 1) == 32 || load8(buf + ts + n - 1) == 9)) { n = n - 1; }
-    if (n != 7) { return false; }
+    if (load64(&tl) != 7) { return false; }
     return _hsv_iceq(buf + ts, "chunked", 7);
 }
 
@@ -558,12 +616,167 @@ fn _hsv_is_tchar(c): bool {
     return false;
 }
 
+# 1 for an RFC 3986 `unreserved` byte: ALPHA, DIGIT, `-`, `.`, `_` or `~`.
+fn _hsv_is_unreserved(c): bool {
+    if (c >= 48 && c <= 57) { return true; }
+    if (c >= 65 && c <= 90) { return true; }
+    if (c >= 97 && c <= 122) { return true; }
+    if (c == 45 || c == 46 || c == 95 || c == 126) { return true; }
+    return false;
+}
+
+# 1 for an RFC 3986 `sub-delims` byte: ! $ & ' ( ) * + , ; =
+fn _hsv_is_subdelim(c): bool {
+    if (c == 33 || c == 36 || c == 38 || c == 39 || c == 40 || c == 41) { return true; }
+    if (c == 42 || c == 43 || c == 44 || c == 59 || c == 61) { return true; }
+    return false;
+}
+
+# 1 when `p[i, n)` starts with a pct-encoded byte: `%` and two hex digits.
+fn _hsv_pct_at(p, i, n): bool {
+    if (i + 2 >= n || load8(p + i) != 37) { return false; }
+    if (_hsv_hexval(load8(p + i + 1)) < 0 || _hsv_hexval(load8(p + i + 2)) < 0) { return false; }
+    return true;
+}
+
+# 1 when `p[0, n)` is an RFC 3986 IPv4address: four dec-octets (0-255, no
+# leading zero) between dots.
+fn _hsv_ipv4_ok(p, n): bool {
+    var i = 0;
+    var octet = 0;
+    while (octet < 4) {
+        if (octet > 0) {
+            if (i >= n || load8(p + i) != 46) { return false; }
+            i = i + 1;
+        }
+        var s = i;
+        var v = 0;
+        while (i < n && i - s < 3 && load8(p + i) >= 48 && load8(p + i) <= 57) {
+            v = v * 10 + load8(p + i) - 48;
+            i = i + 1;
+        }
+        if (i == s || v > 255) { return false; }
+        if (i - s > 1 && load8(p + s) == 48) { return false; }
+        octet = octet + 1;
+    }
+    return i == n;
+}
+
+# 1 when `p[0, n)` is an RFC 3986 IPv6address: eight pieces of 1-4 hex digits
+# between colons, or at most seven around one `::`, the last two of them
+# optionally written as an IPv4address.
+fn _hsv_ipv6_ok(p, n): bool {
+    var i = 0;
+    var pieces = 0;
+    var dc = 0;
+    if (n >= 2 && load8(p) == 58 && load8(p + 1) == 58) {
+        dc = 1;
+        i = 2;
+    }
+    while (i < n) {
+        var s = i;
+        while (i < n && i - s < 5 && _hsv_hexval(load8(p + i)) >= 0) { i = i + 1; }
+        if (i < n && load8(p + i) == 46) {
+            if (_hsv_ipv4_ok(p + s, n - s) == 0) { return false; }
+            pieces = pieces + 2;
+            i = n;
+        } else {
+            if (i == s || i - s > 4) { return false; }
+            pieces = pieces + 1;
+            if (i < n) {
+                if (load8(p + i) != 58) { return false; }
+                i = i + 1;
+                if (i >= n) { return false; }
+                if (load8(p + i) == 58) {
+                    if (dc == 1) { return false; }
+                    dc = 1;
+                    i = i + 1;
+                }
+            }
+        }
+    }
+    if (dc == 1) { return pieces <= 7; }
+    return pieces == 8;
+}
+
+# 1 when `p[0, n)`, what a Host value holds between `[` and `]`, is an RFC 3986
+# IP-literal: an IPv6address, one with an RFC 6874 zone (`%25` then unreserved
+# bytes and %HH), or an IPvFuture (`v` hex digits `.` then unreserved,
+# sub-delims and `:`).
+fn _hsv_ip_literal_ok(p, n): bool {
+    if (n <= 0) { return false; }
+    var i = 0;
+    var c0 = load8(p);
+    if (c0 == 118 || c0 == 86) {
+        i = 1;
+        while (i < n && _hsv_hexval(load8(p + i)) >= 0) { i = i + 1; }
+        if (i == 1 || i + 1 >= n || load8(p + i) != 46) { return false; }
+        i = i + 1;
+        while (i < n) {
+            var c = load8(p + i);
+            if (_hsv_is_unreserved(c) == 0 && _hsv_is_subdelim(c) == 0 && c != 58) { return false; }
+            i = i + 1;
+        }
+        return true;
+    }
+    var z = 0;
+    while (z < n && load8(p + z) != 37) { z = z + 1; }
+    if (_hsv_ipv6_ok(p, z) == 0) { return false; }
+    if (z == n) { return true; }
+    if (z + 3 >= n || load8(p + z + 1) != 50 || load8(p + z + 2) != 53) { return false; }
+    i = z + 3;
+    while (i < n) {
+        if (_hsv_pct_at(p, i, n) == 1) {
+            i = i + 3;
+        } elif (_hsv_is_unreserved(load8(p + i)) == 1) {
+            i = i + 1;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+# 1 when `p[0, n)`, a Host field value with its OWS trimmed, is
+# `uri-host [ ":" port ]` (RFC 9110 §7.2): empty (RFC 9112 §3.2), a bracketed
+# IP-literal, or a reg-name or IPv4address (unreserved, sub-delims and %HH; a
+# rooted name's trailing dot included), then optionally `:` and any digits, an
+# empty port included (port = *DIGIT).
+fn _hsv_host_value_ok(p, n): bool {
+    var i = 0;
+    if (n > 0 && load8(p) == 91) {
+        var e = 1;
+        while (e < n && load8(p + e) != 93) { e = e + 1; }
+        if (e >= n || _hsv_ip_literal_ok(p + 1, e - 1) == 0) { return false; }
+        i = e + 1;
+    } else {
+        while (i < n && load8(p + i) != 58) {
+            if (_hsv_pct_at(p, i, n) == 1) {
+                i = i + 3;
+            } elif (_hsv_is_unreserved(load8(p + i)) == 1 || _hsv_is_subdelim(load8(p + i)) == 1) {
+                i = i + 1;
+            } else {
+                return false;
+            }
+        }
+    }
+    if (i == n) { return true; }
+    if (load8(p + i) != 58) { return false; }
+    i = i + 1;
+    while (i < n) {
+        if (load8(p + i) < 48 || load8(p + i) > 57) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
 # 1 when the request head `buf[0, bo)` (`bo` just past its blank line) is well
 # formed, else 0: a request line `method SP target SP HTTP/d.d` (a token method,
 # a target with no control byte), every line ended by CRLF, field lines
 # `name:value` with a token name directly before the colon and no CR or NUL in
 # the value, no line folded onto the one before (obs-fold), a Host field on
-# HTTP/1.1 and no Transfer-Encoding on HTTP/1.0.
+# HTTP/1.1 whose value is `uri-host [ ":" port ]` (`_hsv_host_value_ok`) and no
+# Transfer-Encoding on HTTP/1.0.
 #
 # 1.14.1 — through 1.14.0 nothing checked the head before dispatch, though
 # RFC 9112 §2.2, §3.2, §5.1, §5.2, §6.1 and RFC 9110 §5.5 each say such a
@@ -573,6 +786,10 @@ fn _hsv_is_tchar(c): bool {
 # folded `chunked\r\n gzip` was decoded as chunked, `Content-Length: 5\0zz` read
 # as 5, and a bare-LF line ended the duplicate-field guard's scan while the
 # field lookups read on past it.
+#
+# 1.14.1 — a Host value was checked only for CR and NUL, so `Host: a b/c@d` or
+# `Host: user@evil.example` reached the handler (RFC 9112 §3.2: a Host field
+# with an invalid value is answered 400, as a missing or repeated one is).
 fn _hsv_head_valid(buf, bo): bool {
     var le = _hsv_next_nl(buf, 0, bo);
     if (le < 1 || load8(buf + le - 1) != 13) { return false; }
@@ -608,7 +825,14 @@ fn _hsv_head_valid(buf, bo): bool {
             if (load8(buf + j) == 0 || load8(buf + j) == 13) { return false; }
             j = j + 1;
         }
-        if (k - ls == 4 && _hsv_iceq(buf + ls, "Host", 4) == 1) { host = 1; }
+        if (k - ls == 4 && _hsv_iceq(buf + ls, "Host", 4) == 1) {
+            var hs = k + 1;
+            var he = fe;
+            while (hs < he && (load8(buf + hs) == 32 || load8(buf + hs) == 9)) { hs = hs + 1; }
+            while (he > hs && (load8(buf + he - 1) == 32 || load8(buf + he - 1) == 9)) { he = he - 1; }
+            if (_hsv_host_value_ok(buf + hs, he - hs) == 0) { return false; }
+            host = 1;
+        }
         if (k - ls == 17 && _hsv_iceq(buf + ls, "Transfer-Encoding", 17) == 1) { te = 1; }
         ls = e + 1;
     }
@@ -821,17 +1045,79 @@ fn sandhi_server_path_segment(path, n): i64 {
 # Response builders
 # ================================================================
 
-# 1 when a response with status `code` may carry Content-Length: not 1xx, 204
-# or 304 (RFC 9110 §8.6). 1.14.1
+# 1 when a response with status `code` carries content, and so may carry
+# Content-Length or Transfer-Encoding: not 1xx, 204 or 304 (RFC 9110 §6.4.1,
+# §8.6; RFC 9112 §6.1). 1.14.1
 fn _hsv_status_has_clen(code): bool {
     if (code < 200 || code == 204 || code == 304) { return false; }
     return true;
 }
 
+# The reason phrase RFC 9110 §15 registers for status `code` (413 as this
+# module's refusals spell it), or "" for a code it does not name: a status
+# line may carry an empty one (RFC 9112 §4). For the verbs that take no phrase
+# (send_chunked_start). 1.14.1
+fn _hsv_reason(code): i64 {
+    if (code == 100) { return "Continue"; }
+    if (code == 101) { return "Switching Protocols"; }
+    if (code == 103) { return "Early Hints"; }
+    if (code == 200) { return "OK"; }
+    if (code == 201) { return "Created"; }
+    if (code == 202) { return "Accepted"; }
+    if (code == 203) { return "Non-Authoritative Information"; }
+    if (code == 204) { return "No Content"; }
+    if (code == 205) { return "Reset Content"; }
+    if (code == 206) { return "Partial Content"; }
+    if (code == 300) { return "Multiple Choices"; }
+    if (code == 301) { return "Moved Permanently"; }
+    if (code == 302) { return "Found"; }
+    if (code == 303) { return "See Other"; }
+    if (code == 304) { return "Not Modified"; }
+    if (code == 307) { return "Temporary Redirect"; }
+    if (code == 308) { return "Permanent Redirect"; }
+    if (code == 400) { return "Bad Request"; }
+    if (code == 401) { return "Unauthorized"; }
+    if (code == 402) { return "Payment Required"; }
+    if (code == 403) { return "Forbidden"; }
+    if (code == 404) { return "Not Found"; }
+    if (code == 405) { return "Method Not Allowed"; }
+    if (code == 406) { return "Not Acceptable"; }
+    if (code == 407) { return "Proxy Authentication Required"; }
+    if (code == 408) { return "Request Timeout"; }
+    if (code == 409) { return "Conflict"; }
+    if (code == 410) { return "Gone"; }
+    if (code == 411) { return "Length Required"; }
+    if (code == 412) { return "Precondition Failed"; }
+    if (code == 413) { return "Payload Too Large"; }
+    if (code == 414) { return "URI Too Long"; }
+    if (code == 415) { return "Unsupported Media Type"; }
+    if (code == 416) { return "Range Not Satisfiable"; }
+    if (code == 417) { return "Expectation Failed"; }
+    if (code == 421) { return "Misdirected Request"; }
+    if (code == 422) { return "Unprocessable Content"; }
+    if (code == 426) { return "Upgrade Required"; }
+    if (code == 428) { return "Precondition Required"; }
+    if (code == 429) { return "Too Many Requests"; }
+    if (code == 431) { return "Request Header Fields Too Large"; }
+    if (code == 500) { return "Internal Server Error"; }
+    if (code == 501) { return "Not Implemented"; }  #skip-lint: HTTP 501 reason phrase, not a stub
+    if (code == 502) { return "Bad Gateway"; }
+    if (code == 503) { return "Service Unavailable"; }
+    if (code == 504) { return "Gateway Timeout"; }
+    if (code == 505) { return "HTTP Version Not Supported"; }
+    return "";
+}
+
 # The head of a whole response, built in `a`: status line, Content-Type,
-# Content-Length, the caller's CRLF-terminated `extra_headers` (or 0), then
-# `Connection: close` and the blank line. The cstr, or 0 when any piece could
-# not be built (OOM in `a`). Shared by the fd and the conn senders. 1.14.1
+# Content-Length (none for a status that carries no content: 1xx, 204, 304),
+# the caller's CRLF-terminated `extra_headers` (or 0), then `Connection: close`
+# and the blank line. The cstr, or 0 when any piece could not be built (OOM in
+# `a`). Shared by the fd and the conn senders. 1.14.1
+#
+# 1.14.1 — those statuses were sent `Content-Length: <body_len>`, which RFC
+# 9110 §8.6 forbids on a 204, and on a 304 allows only as the length the 200
+# would have had: a 304 for a non-empty representation said 0, and a cache
+# that freshens its stored headers from the 304 took that length.
 fn _hsv_response_head_a(a, code, msg, content_type, body_len, extra_headers): i64 {
     var sb = str_builder_new_a(a);
     if (sb == 0) { return 0; }
@@ -841,8 +1127,10 @@ fn _hsv_response_head_a(a, code, msg, content_type, body_len, extra_headers): i6
     e = e | str_builder_add_cstr_a(a, sb, msg);
     e = e | str_builder_add_cstr_a(a, sb, "\r\nContent-Type: ");
     e = e | str_builder_add_cstr_a(a, sb, content_type);
-    e = e | str_builder_add_cstr_a(a, sb, "\r\nContent-Length: ");
-    e = e | str_builder_add_int_a(a, sb, body_len);
+    if (_hsv_status_has_clen(code) == 1) {
+        e = e | str_builder_add_cstr_a(a, sb, "\r\nContent-Length: ");
+        e = e | str_builder_add_int_a(a, sb, body_len);
+    }
     e = e | str_builder_add_cstr_a(a, sb, "\r\n");
     if (extra_headers != 0) { e = e | str_builder_add_cstr_a(a, sb, extra_headers); }
     e = e | str_builder_add_cstr_a(a, sb, "Connection: close\r\n\r\n");
@@ -919,12 +1207,17 @@ fn sandhi_server_send_status(cfd, code, msg): i64 {
 
 # Full response. extra_headers is a cstr (each line CRLF-terminated) or 0.
 # e.g. sandhi_server_send_response(cfd, 200, "OK", "application/json", body, len, 0);
+# A status that carries no content (1xx, 204, 304; RFC 9110 §6.4.1) is sent
+# with no Content-Length and without `body`, as is the conn sender's.
+#
+# 1.14.1 — they were sent with `Content-Length: <body_len>` and the body,
+# which a client reads as the start of the next response.
 fn sandhi_server_send_response_a(a, cfd, code, msg, content_type, body, body_len, extra_headers): i64 {
     var head = _hsv_response_head_a(a, code, msg, content_type, body_len, extra_headers);
     if (head == 0) { return 0 - 1; }
     var w = sock_send_all(cfd, head, strlen(head));
     if (w < 0) { return w; }
-    if (body_len > 0) {
+    if (body_len > 0 && _hsv_status_has_clen(code) == 1) {
         w = sock_send_all(cfd, body, body_len);
         if (w < 0) { return w; }
     }
@@ -980,15 +1273,26 @@ fn sandhi_server_send_204(cfd, extra_headers): i64 {
 # Begin a chunked / SSE response. Sends the HTTP/1.1 status line plus
 # Transfer-Encoding: chunked. Follow with repeated sandhi_server_send_chunk calls
 # and finish with sandhi_server_send_chunked_end. extra_headers is a cstr of
-# CRLF-terminated header lines or 0.
+# CRLF-terminated header lines or 0. The status line carries the reason phrase
+# registered for `code` (`_hsv_reason`). A status that carries no content (1xx,
+# 204, 304) gets no Transfer-Encoding: its head is the whole response, so send
+# no chunks after it.
+#
+# 1.14.1 — every status was labelled "OK" (`404 OK`), and a 204 or a 304 was
+# sent `Transfer-Encoding: chunked`, which RFC 9112 §6.1 forbids on a 204.
 fn sandhi_server_send_chunked_start_a(a, cfd, code, content_type, extra_headers): i64 {
     var sb = str_builder_new_a(a);
     if (sb == 0) { return 0 - 1; }
     var e = str_builder_add_cstr_a(a, sb, "HTTP/1.1 ");
     e = e | str_builder_add_int_a(a, sb, code);
-    e = e | str_builder_add_cstr_a(a, sb, " OK\r\nContent-Type: ");
+    e = e | str_builder_add_cstr_a(a, sb, " ");
+    e = e | str_builder_add_cstr_a(a, sb, _hsv_reason(code));
+    e = e | str_builder_add_cstr_a(a, sb, "\r\nContent-Type: ");
     e = e | str_builder_add_cstr_a(a, sb, content_type);
-    e = e | str_builder_add_cstr_a(a, sb, "\r\nTransfer-Encoding: chunked\r\n");
+    e = e | str_builder_add_cstr_a(a, sb, "\r\n");
+    if (_hsv_status_has_clen(code) == 1) {
+        e = e | str_builder_add_cstr_a(a, sb, "Transfer-Encoding: chunked\r\n");
+    }
     if (extra_headers != 0) { e = e | str_builder_add_cstr_a(a, sb, extra_headers); }
     e = e | str_builder_add_cstr_a(a, sb, "Connection: close\r\n\r\n");
     if (e != 0) { return 0 - 1; }                # 1.14.1: a failed append
@@ -1007,43 +1311,50 @@ fn sandhi_server_send_chunked_start(cfd, code, content_type, extra_headers): i64
 # Send one chunk of a chunked-transfer response. Emits the chunk-length
 # as lowercase hex followed by CRLF, then `len` bytes of `data`, then
 # another CRLF. Use between sandhi_server_send_chunked_start and sandhi_server_send_chunked_end.
+# A `len` of 0 or less sends nothing and returns 0: a chunk of size 0 is the
+# last-chunk (RFC 9112 §7.1, chunk-data = 1*OCTET), so only
+# sandhi_server_send_chunked_end ends the body, as in Go and Node.
+#
+# 1.14.1 — `len` 0 wrote `0\r\n\r\n`, the last-chunk and an empty trailer
+# section, so a client ended the body at the first empty piece and every
+# later chunk fell outside the response while each call still returned 0; a
+# negative `len` wrote an empty chunk-size line, which broke the framing. A
+# stream that was ended with send_chunk(cfd, p, 0) is not ended now: call
+# sandhi_server_send_chunked_end.
 fn sandhi_server_send_chunk(cfd, data, len): i64 {
+    if (len <= 0) { return 0; }
     var hexbuf[32];
     var hi = 0;
     var n = len;
-    if (n == 0) { store8(&hexbuf, 48); hi = 1; }
-    else {
-        var tmp[32];
-        var ti = 0;
-        while (n > 0) {
-            var d = n & 15;
-            if (d < 10) { store8(&tmp + ti, 48 + d); }
-            else { store8(&tmp + ti, 87 + d); }
-            n = n >> 4;
-            ti = ti + 1;
-        }
-        var ri = ti;
-        while (ri > 0) {
-            ri = ri - 1;
-            store8(&hexbuf + hi, load8(&tmp + ri));
-            hi = hi + 1;
-        }
+    var tmp[32];
+    var ti = 0;
+    while (n > 0) {
+        var d = n & 15;
+        if (d < 10) { store8(&tmp + ti, 48 + d); }
+        else { store8(&tmp + ti, 87 + d); }
+        n = n >> 4;
+        ti = ti + 1;
+    }
+    var ri = ti;
+    while (ri > 0) {
+        ri = ri - 1;
+        store8(&hexbuf + hi, load8(&tmp + ri));
+        hi = hi + 1;
     }
     store8(&hexbuf + hi, 13);
     store8(&hexbuf + hi + 1, 10);
     var w = sock_send_all(cfd, &hexbuf, hi + 2);
     if (w < 0) { return w; }
-    if (len > 0) {
-        w = sock_send_all(cfd, data, len);
-        if (w < 0) { return w; }
-    }
+    w = sock_send_all(cfd, data, len);
+    if (w < 0) { return w; }
     w = sock_send_all(cfd, "\r\n", 2);
     if (w < 0) { return w; }
     return 0;
 }
 
 # Terminate a chunked-transfer response. Sends the zero-length chunk
-# that tells the client the body is complete ("0\r\n\r\n").
+# that tells the client the body is complete ("0\r\n\r\n"). The only verb that
+# ends the body: sandhi_server_send_chunk sends nothing for an empty piece.
 fn sandhi_server_send_chunked_end(cfd): i64 {
     var w = sock_send_all(cfd, "0\r\n\r\n", 5);
     if (w < 0) { return w; }
@@ -1160,9 +1471,7 @@ fn _hsv_expect_continue(buf, have, fr, max): i64 {
     var vl[8];
     var vs = _hsv_header_span(buf, bo, "Expect", &vl);
     if (vs < 0) { return 0; }
-    var n = load64(&vl);
-    while (n > 0 && (load8(buf + vs + n - 1) == 32 || load8(buf + vs + n - 1) == 9)) { n = n - 1; }
-    if (n != 12 || _hsv_iceq(buf + vs, "100-continue", 12) == 0) { return 0; }
+    if (load64(&vl) != 12 || _hsv_iceq(buf + vs, "100-continue", 12) == 0) { return 0; }
     if (need >= 0 && need > max) { return 2; }
     return 1;
 }
@@ -1285,32 +1594,67 @@ fn _sandhi_server_drain_refused(cfd, buf, buflen): i64 {
     return drained;
 }
 
-# The drain over a TLS session `shim` after a refusal was written on it, under
-# the same three bounds; each read is bounded by a session deadline. A read
-# that times out fails the session (lib/tls.cyr), which the caller then closes:
-# the drain is the session's last use. Returns the bytes discarded.
+# The drain over a TLS session `shim` on socket `fd` after a refusal was
+# written on it, under the same three bounds: quiet means `fd` had nothing to
+# read for SANDHI_SERVER_DRAIN_MS, and each read (one TLS record) is bounded by
+# the drain's 1 s, armed as the session's deadline. Where the wait fails (agnos
+# has no poll: -38), quiet cannot be seen before a read, so that read is armed
+# with the quiet bound instead, now + SANDHI_SERVER_DRAIN_MS or the drain's end
+# if sooner: a peer that goes quiet ends the drain there after 100 ms too. A
+# read that times out fails the session (lib/tls.cyr), which the caller then
+# closes: the drain is the session's last use. Returns the bytes discarded.
 #
 # 1.14.1 — the TLS loops refused with no drain at all (413, 400, 501), so a
 # client still sending its body met unread bytes at close, a reset, and often
 # never read the status: a 300 KB POST over the 64 KiB cap failed CONNECT
 # instead of answering 413. Its 1.9.4 note called it "tracked for the inbound
-# transfer-coding work", which shipped at 1.14.0 without it.
-fn _sandhi_server_tls_drain(shim, buf, buflen): i64 {
+# transfer-coding work", which shipped at 1.14.0 without it. The quiet bound
+# waits on the socket: arming now + 100 ms as the deadline instead would make
+# each whole record (up to 16 KiB) arrive within 100 ms, and end the drain of a
+# peer still sending at once. The wait cannot see plaintext the session still
+# holds from the refused read, which is no longer in the socket: the drain may
+# end with it unread, which costs nothing, as the drain is there to empty the
+# socket.
+#
+# 1.14.1 — where the wait failed, each read ran under the drain's whole 1 s, so
+# on agnos a refused peer that kept its connection open and sent nothing held
+# the drain for 1 s instead of 100 ms, and with it the whole TLS server: run_tls
+# serves one connection at a time, and the pooled loops serve on the accept
+# thread there. The quiet bound armed for the read costs what the wait avoids
+# elsewhere: there a record that takes longer than 100 ms to arrive ends the
+# drain.
+fn _sandhi_server_tls_drain(shim, fd, buf, buflen): i64 {
     if (shim == 0 || buf == 0 || buflen <= 0) { return 0; }
     var until = clock_now_ms() + _SANDHI_SERVER_DRAIN_TOTAL_MS;
+    if (tls_set_deadline(shim, until * 1000000) != 0) { return 0; }
+    var armed = until;
     var drained = 0;
     while (drained < SANDHI_SERVER_DRAIN_MAX) {
-        var now = clock_now_ms();
-        if (now >= until) { return drained; }
-        var dl = now + SANDHI_SERVER_DRAIN_MS;
-        if (dl > until) { dl = until; }
-        if (tls_set_deadline(shim, dl * 1000000) != 0) { return drained; }
-        var want = buflen;
-        var left = SANDHI_SERVER_DRAIN_MAX - drained;
-        if (left < want) { want = left; }
-        var n = tls_read(shim, buf, want);
-        if (n <= 0) { return drained; }
-        drained = drained + n;
+        var left_ms = until - clock_now_ms();
+        if (left_ms <= 0) { return drained; }
+        var wait = SANDHI_SERVER_DRAIN_MS;
+        if (left_ms < wait) { wait = left_ms; }
+        # Quiet for `wait` ms ends it. A wait error reads anyway, under the
+        # quiet bound (see above); EINTR waits again.
+        var r = fd_wait_ready(fd, 0, wait);
+        if (r == 0) { return drained; }
+        if (r != 0 - 4) {
+            var dl = until;
+            if (r < 0) {
+                dl = clock_now_ms() + SANDHI_SERVER_DRAIN_MS;
+                if (dl > until) { dl = until; }
+            }
+            if (dl != armed) {
+                tls_set_deadline(shim, dl * 1000000);
+                armed = dl;
+            }
+            var want = buflen;
+            var left = SANDHI_SERVER_DRAIN_MAX - drained;
+            if (left < want) { want = left; }
+            var n = tls_read(shim, buf, want);
+            if (n <= 0) { return drained; }
+            drained = drained + n;
+        }
     }
     return drained;
 }
@@ -1611,11 +1955,14 @@ fn sandhi_server_options_get_idle_ms(opts): i64 {
 # policy covers that. With `request_ms` > 0 every serve loop gives a
 # connection that long from accept to a complete request, the TLS handshake
 # included. Past it a plaintext request is answered 408 Request Timeout and
-# closed; a TLS one is closed (the session has failed, so nothing can be
-# written on it). Default 60000; 0 disables it, which is the pre-1.10.7
-# behaviour. A legitimate client must send a whole request within the budget,
-# so a server that accepts large bodies from slow links raises it with
-# `max_request`. On agnos, which has no poll, only the TLS half applies.
+# closed; a TLS one is closed without an answer: after a TLS close_notify when
+# the budget ran out while the server waited for more of the request after the
+# handshake (the session is sound), with nothing more sent when it ran out
+# before the handshake was done or inside a TLS read, which fails the session.
+# Default 60000; 0 disables it, which is the pre-1.10.7 behaviour. A legitimate
+# client must send a whole request within the budget, so a server that accepts
+# large bodies from slow links raises it with `max_request`. On agnos, which
+# has no poll, only the TLS half applies.
 fn sandhi_server_options_request_ms(opts, ms): i64 {
     if (opts == 0) { return 0; }
     store64(opts + SANDHI_SERVER_OPT_OFF_REQUEST_MS, ms);
@@ -1705,6 +2052,10 @@ fn sandhi_server_options_get_backlog(opts): i64 {
 # cooperative loop one per in-flight connection, so budget
 # `max_request × max_conns`. Raising this to 10 MiB without also lowering
 # `max_conns` from its 128 default asks for 1.28 GiB of buffers.
+#
+# 1.14.1 — a request of exactly `max_request` bytes is served. Every loop read
+# one byte less, keeping the last byte of its buffer for the NUL, and answered
+# it 413; each buffer is one byte longer now.
 fn sandhi_server_options_max_request(opts, bytes): i64 {
     if (opts == 0) { return 0; }
     store64(opts + SANDHI_SERVER_OPT_OFF_MAX_REQUEST, bytes);
@@ -2227,14 +2578,117 @@ fn _sandhi_accept_step(st, err): i64 {
     return SANDHI_ACCEPT_BACKOFF;
 }
 
+# ================================================================
+# A serve loop's own buffers (1.14.1)
+# ================================================================
+# Each serve loop, and each pooled worker, takes its request buffer and its
+# arenas once it is listening and gives them back when it returns. The request
+# buffer comes from lib/freelist.cyr and is freed. An arena cannot be freed
+# (lib/alloc.cyr draws its memory from the global heap, which has no free), so
+# it is rewound and kept on the list below, and the next loop that wants one of
+# the same size takes it.
+#
+# 1.14.1 — run_opts, run_tls and run_async took them from the global heap at
+# every start, before binding: each start that failed to bind (a restart while
+# the old instance still held the port) kept max_request + 4 KiB, 64 KiB by
+# default and 10 MiB with a 10 MiB cap, and 100 failed binds grew the heap by
+# 6.9 MB under run_opts. Each stop kept them too, as each pooled worker kept
+# its own, and run_async its batch arena (8.4 MB at the defaults).
+
+# Arenas given back: { next @0, allocator @8, capacity @16 } nodes, each in its arena.
+var _sandhi_server_arena_free = 0;
+# The list's mutex, made on first use.
+var _sandhi_server_arena_mtx = 0;
+
+# The list's mutex, made on first use, or 0 on OOM.
+fn _sandhi_server_arena_mutex(): i64 {
+    var m = atomic_load(&_sandhi_server_arena_mtx);
+    if (m != 0) { return m; }
+    m = mutex_new();
+    if (m == 0) { return 0; }
+    if (atomic_cas(&_sandhi_server_arena_mtx, 0, m) == 1) { return m; }
+    return atomic_load(&_sandhi_server_arena_mtx);
+}
+
+# An empty arena allocator of `cap` bytes: one a returned serve loop gave back,
+# else a new one; 0 on OOM.
+fn _sandhi_server_arena_take(cap): i64 {
+    var al = 0;
+    var m = _sandhi_server_arena_mutex();
+    if (m != 0) {
+        mutex_lock(m);
+        var prev = 0;
+        var nd = _sandhi_server_arena_free;
+        while (nd != 0 && load64(nd + 16) != cap) {
+            prev = nd;
+            nd = load64(nd);
+        }
+        if (nd != 0) {
+            if (prev == 0) { _sandhi_server_arena_free = load64(nd); }
+            else { store64(prev, load64(nd)); }
+            al = load64(nd + 8);
+        }
+        mutex_unlock(m);
+    }
+    if (al == 0) { return arena_allocator(cap); }
+    reset_via(al);                           # its node goes with the rest
+    return al;
+}
+
+# Give back arena allocator `al` (0 = none) once nothing uses it: it is rewound
+# and listed under its capacity for the next `_sandhi_server_arena_take`.
+fn _sandhi_server_arena_give(al): i64 {
+    if (al == 0) { return 0; }
+    var cap = arena_capacity_total(allocator_state(al));
+    reset_via(al);
+    var nd = alloc_via(al, 24);
+    var m = _sandhi_server_arena_mutex();
+    if (nd == 0 || m == 0) { return 0; }
+    store64(nd + 8, al);
+    store64(nd + 16, cap);
+    mutex_lock(m);
+    store64(nd, _sandhi_server_arena_free);
+    _sandhi_server_arena_free = nd;
+    mutex_unlock(m);
+    return 0;
+}
+
+# A serve loop's request buffer for the cap `max_req`, from lib/freelist.cyr,
+# or 0 on OOM: `max_req + 1` bytes, the NUL after a request of exactly
+# `max_req` bytes included. A size past the global heap's ALLOC_MAX is
+# refused, as alloc() refused the buffer before it came from here.
+fn _sandhi_server_reqbuf_new(max_req): i64 {
+    if (max_req + 1 > ALLOC_MAX) { return 0; }
+    return fl_alloc(max_req + 1);
+}
+
+# Give back a returned loop's request buffer `reqbuf` (`_sandhi_server_reqbuf_new`)
+# and its arenas `a1` and `a2`; any of them may be 0.
+fn _sandhi_server_give_back(reqbuf, a1, a2): i64 {
+    fl_free(reqbuf);
+    _sandhi_server_arena_give(a1);
+    _sandhi_server_arena_give(a2);
+    return 0;
+}
+
+# The same for a pooled worker, or the inline pool, whose request arena
+# `harena` (0 = none) is published in the calling thread's slot: it is taken out
+# first, so `sandhi_server_request_arena` on this thread no longer answers it.
+fn _sandhi_server_worker_give_back(reqbuf, a1, harena): i64 {
+    if (harena != 0) { thread_local_set(_sandhi_req_arena_slot, 0); }
+    return _sandhi_server_give_back(reqbuf, a1, harena);
+}
+
 # Serve one accepted plaintext connection: rewind the reject arena `rarena`
 # (and the request arena `harena`, 0 = none), arm `idle_ms`, read the request
-# into `reqbuf` (`max_req` bytes: at most `max_req - 1` read, then the NUL) by
-# `deadline_ms` (0 = no budget), refuse it or dispatch it to `fp`, release it
-# from the peer table `peers` (0 = none) and close it. Every plaintext loop
-# serves through this: run_opts, a run_async task, a pooled worker and the
-# inline pool. 1.14.1, from the 1.10.7 pool body: the cap, the budget and the
-# buffer are the caller's own, never read from a process global.
+# into `reqbuf` (the buffer for a cap of `max_req`, `max_req + 1` bytes: at
+# most `max_req` read, then the NUL) by `deadline_ms` (0 = no budget), refuse
+# it or dispatch it to `fp`, release it from the peer table `peers` (0 = none)
+# and close it. Every plaintext loop serves through this: run_opts, a run_async
+# task, a pooled worker and the inline pool. 1.14.1, from the 1.10.7 pool body:
+# the cap, the budget and the buffer are the caller's own, never read from a
+# process global. And a request of exactly `max_req` bytes is served: the read
+# stopped one byte short of the cap, so it was answered 413.
 fn _sandhi_server_serve_plain(fp, ctx, idle_ms, cfd, reqbuf, max_req, rarena, harena, peers, deadline_ms): i64 {
     reset_via(rarena);
     # Rewound before the request, not after: a handler that stashed a
@@ -2242,7 +2696,7 @@ fn _sandhi_server_serve_plain(fp, ctx, idle_ms, cfd, reqbuf, max_req, rarena, ha
     # the same lifetime the reject arena already promises.
     if (harena != 0) { reset_via(harena); }
     _sandhi_server_arm_idle(cfd, idle_ms);           # 1.14.0: and the send
-    var n = _sandhi_server_recv_request_dli(cfd, reqbuf, max_req - 1, deadline_ms, idle_ms);
+    var n = _sandhi_server_recv_request_dli(cfd, reqbuf, max_req, deadline_ms, idle_ms);
     # 1.9.4 — answer the "not a whole request" outcomes instead of dispatching
     # them. 1.9.6 — build every refusal on the reject arena.
     if (n == SANDHI_SERVER_ERR_TOO_LARGE) {
@@ -2264,6 +2718,9 @@ fn _sandhi_server_serve_plain(fp, ctx, idle_ms, cfd, reqbuf, max_req, rarena, ha
             sandhi_server_send_status_a(rarena, cfd, 400, "Bad Request");
         } elif (sandhi_server_request_has_dup_smuggling_header(reqbuf, n) == 1) {
             sandhi_server_send_status_a(rarena, cfd, 400, "Bad Request");
+        } elif (_hsv_te_chunked_not_last(reqbuf, n) == 1) {   # 1.14.1
+            sandhi_server_send_status_a(rarena, cfd, HTTP_BAD_REQUEST, "Bad Request");
+            _sandhi_server_drain_refused(cfd, reqbuf, max_req);
         } elif (sandhi_server_request_has_unsupported_te(reqbuf, n) == 1) {
             sandhi_server_send_status_a(rarena, cfd, HTTP_NOT_IMPLEMENTED, "Not Implemented");  #skip-lint: HTTP 501 status code — a transfer coding other than chunked, see CHANGELOG 1.14.0
             _sandhi_server_drain_refused(cfd, reqbuf, max_req);
@@ -2295,7 +2752,8 @@ fn sandhi_server_run(addr, port, handler_fp, ctx): i64 {
 # but not honored today — server stays single-threaded until 0.8.0.
 #
 # 1.14.1 — the request buffer and the reject arena are this server's own,
-# allocated once at its start. Through 1.14.0 they were process-wide, shared
+# taken once it is listening and given back when it returns (see "A serve
+# loop's own buffers"). Through 1.14.0 they were process-wide, shared
 # with every other run_opts, run_tls and run_async in the process ("single
 # flight" held per loop, not per process): with two of them on two threads,
 # an HTTP redirect port beside run_tls say, one connection's request was read
@@ -2308,16 +2766,8 @@ fn sandhi_server_run_opts(addr, port, handler_fp, ctx, opts): i64 {
     # mid-response can't kill the process (see _sandhi_server_ignore_sigpipe).
     _sandhi_server_ignore_sigpipe();
 
-    # The buffer and arena must outlive any per-request arena, so both come
-    # from the global bump, once per start.
     var max_req = _hsv_resolve_req_max(opts);
     var req_ms  = sandhi_server_options_get_request_ms(opts);
-    var reqbuf  = alloc_via(default_alloc(), max_req);
-    var rarena  = arena_allocator(SANDHI_SERVER_REJECT_ARENA_CAP);   # 1.9.6
-    if (reqbuf == 0 || rarena == 0) {
-        return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_ALLOC, 0);
-    }
-
     var idle_ms = sandhi_server_options_get_idle_ms(opts);
     var stop_ptr = sandhi_server_options_get_stop_flag(opts);   # 1.9.9
     var backlog = sandhi_server_options_get_backlog(opts);
@@ -2345,17 +2795,30 @@ fn sandhi_server_run_opts(addr, port, handler_fp, ctx, opts): i64 {
     # 1.9.9 — no-op unless a stop flag is configured.
     _sandhi_server_arm_stop_poll(sfd, stop_ptr);
 
-    # 1.9.8 — accept-failure state; see the accept-error policy block above.
-    var ast = _sandhi_accept_state_new();
-    if (ast == 0) {
+    # The buffer and the arena outlive any per-request arena; given back below
+    # on every return.
+    var reqbuf = _sandhi_server_reqbuf_new(max_req);
+    var rarena = _sandhi_server_arena_take(SANDHI_SERVER_REJECT_ARENA_CAP);   # 1.9.6
+    if (reqbuf == 0 || rarena == 0) {
+        _sandhi_server_give_back(reqbuf, rarena, 0);
         sock_close(sfd);
         return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_ALLOC, 0);
     }
 
+    # 1.9.8 — accept-failure state; see the accept-error policy block above.
+    # On the stack since 1.14.1.
+    var ast_rec[16];
+    var ast = &ast_rec;
+    _sandhi_accept_state_reset(ast);
+
     loop {
         # 1.9.9 — checked before accept, so a flag set before the loop starts
         # stops it without serving anything.
-        if (_sandhi_server_stop_requested(stop_ptr) == 1) { sock_close(sfd); return 0; }
+        if (_sandhi_server_stop_requested(stop_ptr) == 1) {
+            _sandhi_server_give_back(reqbuf, rarena, 0);
+            sock_close(sfd);
+            return 0;
+        }
         var cr_tag, cr = _sandhi_server_accept(sfd, stop_ptr);
         if (is_err_result(cr_tag) == 1) {
             # 1.9.8: was no else branch at all — a 100%-CPU spin forever on
@@ -2363,6 +2826,7 @@ fn sandhi_server_run_opts(addr, port, handler_fp, ctx, opts): i64 {
             # was never dequeued so it re-raced the same one.
             var act = _sandhi_accept_step(ast, cr);
             if (act == SANDHI_ACCEPT_FATAL) {
+                _sandhi_server_give_back(reqbuf, rarena, 0);
                 sock_close(sfd);
                 return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_ACCEPT, cr);
             }
@@ -2439,8 +2903,8 @@ fn _sandhi_server_async_handler(arg): i64 {
 
 # The bytes run_async's per-batch arena needs for `max_conns` connections with
 # a request cap of `max_req`: per connection its argument, its request buffer
-# and its task struct, each rounded up to the arena's 8 bytes, plus the
-# runtime and some slack.
+# (`max_req + 1` bytes, the NUL included) and its task struct, each rounded up
+# to the arena's 8 bytes, plus the runtime and some slack.
 #
 # 1.14.1 — sized from the stdlib's own TASK_SIZE and RT_SIZE (a task is 64
 # bytes on Linux and macOS, 56 on Windows, 48 on agnos). It budgeted a 32-byte
@@ -2448,7 +2912,7 @@ fn _sandhi_server_async_handler(arg): i64 {
 # 127 or more connections shed its last one with a bare close; listen(16) hid
 # it by keeping batches near 17 until the backlog option was honoured.
 fn _sandhi_server_async_arena_size(max_conns, max_req): i64 {
-    var per_conn = ((max_req + 7) & (0 - 8)) + _SANDHI_ASYNC_ARG_SIZE + ((TASK_SIZE + 7) & (0 - 8));
+    var per_conn = ((max_req + 8) & (0 - 8)) + _SANDHI_ASYNC_ARG_SIZE + ((TASK_SIZE + 7) & (0 - 8));
     return max_conns * per_conn + RT_SIZE + 4096;
 }
 
@@ -2469,9 +2933,10 @@ fn _sandhi_server_async_arena_size(max_conns, max_req): i64 {
 # per-batch `reset_via` reclaims them — ZERO residual leak (was ~32 B/conn
 # + ~40 B/batch on the no-free global bump before the fix). RSS stays flat
 # over a sustained connection stream. See the inline 1.5.3 note on the
-# arena sizing below. The arena itself is allocated once per START, on the
-# no-free global heap (max_conns x the request cap, about 8.4 MB at the
-# defaults): a consumer that stops and restarts the loop pays it per start.
+# arena sizing below. The arena itself (max_conns x the request cap, about
+# 8.4 MB at the defaults) is taken once listening and given back when the loop
+# returns, so a restart with the same options reuses it (1.14.1; see "A serve
+# loop's own buffers").
 #
 # 1.14.1 — the listen backlog is `sandhi_server_options_backlog`, as
 # documented; it was 16, which capped every batch near 17 whatever max_conns
@@ -2493,10 +2958,6 @@ fn sandhi_server_run_async(addr, port, handler_fp, ctx, opts): i64 {
     # task in its argument (see _hsv_resolve_req_max).
     var max_req = _hsv_resolve_req_max(opts);
     var req_ms  = sandhi_server_options_get_request_ms(opts);
-    var rarena  = arena_allocator(SANDHI_SERVER_REJECT_ARENA_CAP);   # 1.9.6
-    if (rarena == 0) {
-        return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_ALLOC, 0);
-    }
     # The cooperative loop runs handlers to completion with no preemption,
     # so EVERY per-connection recv MUST be time-bounded — a single client
     # that connects and sends nothing would otherwise hang the whole loop
@@ -2542,23 +3003,26 @@ fn sandhi_server_run_async(addr, port, handler_fp, ctx, opts): i64 {
     # the rt + every `async_spawn` task come from this arena instead of the
     # no-free global bump, and reset_via(arena) per batch reclaims them too.
     # 1.14.1 — budgeted from the stdlib's own sizes (`_sandhi_server_async_arena_size`).
-    var arena = arena_allocator(_sandhi_server_async_arena_size(max_conns, max_req));
-    if (arena == 0) {
+    # It and the reject arena are given back on every return below.
+    var arena  = _sandhi_server_arena_take(_sandhi_server_async_arena_size(max_conns, max_req));
+    var rarena = _sandhi_server_arena_take(SANDHI_SERVER_REJECT_ARENA_CAP);   # 1.9.6
+    if (arena == 0 || rarena == 0) {
+        _sandhi_server_give_back(0, arena, rarena);
         sock_close(sfd);
         return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_ALLOC, 0);
     }
     # 1.9.8 — accept-failure state; see the accept-error policy block above.
-    var ast = _sandhi_accept_state_new();
-    if (ast == 0) {
-        sock_close(sfd);
-        return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_ALLOC, 0);
-    }
+    # On the stack since 1.14.1.
+    var ast_rec[16];
+    var ast = &ast_rec;
+    _sandhi_accept_state_reset(ast);
     # 1.14.0 — the per-peer cap, counted per batch.
     var peer_cap = sandhi_server_options_get_max_conns_per_peer(opts);
     var peers = 0;
     if (peer_cap > 0) {
         peers = _sandhi_peer_table_new(max_conns);
         if (peers == 0) {
+            _sandhi_server_give_back(0, arena, rarena);
             sock_close(sfd);
             return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_ALLOC, 0);
         }
@@ -2566,6 +3030,7 @@ fn sandhi_server_run_async(addr, port, handler_fp, ctx, opts): i64 {
     # Created last, so no failure above leaves its epoll fd open.
     var rt = async_new_in(arena);
     if (rt == 0) {
+        _sandhi_server_give_back(0, arena, rarena);
         sock_close(sfd);
         return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_ALLOC, 0);
     }
@@ -2578,6 +3043,7 @@ fn sandhi_server_run_async(addr, port, handler_fp, ctx, opts): i64 {
         # running it only closes its epoll fd (1.14.1).
         if (_sandhi_server_stop_requested(stop_ptr) == 1) {
             async_run(rt);
+            _sandhi_server_give_back(0, arena, rarena);
             sock_close(sfd);
             return 0;
         }
@@ -2601,6 +3067,7 @@ fn sandhi_server_run_async(addr, port, handler_fp, ctx, opts): i64 {
                         # (they were left open and unanswered) and close the
                         # runtime's epoll fd before giving up.
                         async_run(rt);
+                        _sandhi_server_give_back(0, arena, rarena);
                         sock_close(sfd);
                         return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_ACCEPT, err);
                     }
@@ -2619,7 +3086,7 @@ fn sandhi_server_run_async(addr, port, handler_fp, ctx, opts): i64 {
                 var admitted = _sandhi_peer_admit_fd(peers, cfd, peer_cap);
                 if (admitted == 1) {
                     arg = alloc_via(arena, _SANDHI_ASYNC_ARG_SIZE);
-                    buf = alloc_via(arena, max_req);
+                    buf = alloc_via(arena, max_req + 1);    # the NUL after max_req
                 }
                 if (admitted == 0) {
                     _sandhi_peer_refuse(cfd, 1);
@@ -2658,6 +3125,7 @@ fn sandhi_server_run_async(addr, port, handler_fp, ctx, opts): i64 {
             batch = 0;
             rt = async_new_in(arena);   # fresh arena-backed runtime for the next batch
             if (rt == 0) {
+                _sandhi_server_give_back(0, arena, rarena);
                 sock_close(sfd);
                 return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_ALLOC, 0);
             }
@@ -2896,10 +3364,54 @@ fn sandhi_router_add(router, method, pattern, fp): i64 {
     return 1;
 }
 
+# Where the path a router matches starts in the request target `t` (a cstr the
+# dispatcher owns, from sandhi_server_get_path_a): 0 for an origin-form target,
+# which is matched as it is. For an absolute-form one (RFC 9112 §3.2.2), `http://`
+# or `https://` in any case, the offset of what follows its authority, which
+# ends at the first `/`, `?` or `#` (RFC 3986 §3.2): its path and query, with a
+# `/` written over the byte before them when they do not start with one, so
+# `http://a` routes as `/` and `http://a?q=1` as `/?q=1`. -1 when that authority
+# is not a host with an optional port (`_hsv_host_value_ok`, the Host field's
+# grammar) or its host is empty, which RFC 9110 §4.2.1 has a recipient reject:
+# userinfo included, as `@` is no host byte, which RFC 9110 §4.2.4 has a
+# recipient treat as an error.
+fn _hsv_route_target_at(t): i64 {
+    if (t == 0 || load8(t) == 47) { return 0; }
+    var p = 0;
+    if (_hsv_iceq(t, "http://", 7) == 1) {
+        p = 7;
+    } elif (_hsv_iceq(t, "https://", 8) == 1) {
+        p = 8;
+    } else {
+        return 0;
+    }
+    var s = p;
+    while (load8(t + p) != 0 && load8(t + p) != 47 && load8(t + p) != 63 && load8(t + p) != 35) { p = p + 1; }
+    if (p == s || load8(t + s) == 58) { return 0 - 1; }
+    if (_hsv_host_value_ok(t + s, p - s) == 0) { return 0 - 1; }
+    if (load8(t + p) == 47) { return p; }
+    store8(t + p - 1, 47);
+    return p - 1;
+}
+
 # Dispatch (buf,blen) through the route table: first route whose pattern AND
 # method match wins → its handler runs as fncall5(fp, ctx, cfd, buf, blen,
 # params) with the captured params. A pattern match with no method match →
 # 405; no pattern match → 404. Always handles the connection (returns 1).
+#
+# An absolute-form target (`GET http://a/x HTTP/1.1`, which RFC 9112 §3.2.2 has
+# a server accept) is routed by its path and query, `/x`, as origin-form `/x`
+# is (`_hsv_route_target_at`); one whose authority holds userinfo, or is not a
+# host with an optional port, is answered 400. Mapping it is safe behind a
+# conforming front end: a proxy forwards a request to an origin in origin-form
+# (RFC 9112 §3.2.1), so absolute-form reaches the router only from a client
+# connected to it directly, or through a front end that passes the target on
+# as written, whose path filter must then read the target's path (RFC 9112
+# §3.3), as this router does. `sandhi_server_get_path` still returns the
+# target as written.
+#
+# 1.14.1 — an absolute-form target was matched as written, and as it does not
+# start with `/` it matched no route: 404 for a route that exists.
 #
 # `params` is a caller-owned scratch buffer (see sandhi_route_params_init); pass
 # a per-request stack buffer so this is safe under the pooled server.
@@ -2926,7 +3438,10 @@ fn sandhi_router_dispatch(router, ctx, cfd, buf, blen, params): i64 {
 fn sandhi_router_dispatch_a(a, router, ctx, cfd, buf, blen, params): i64 {
     if (router == 0) { sandhi_server_send_status_a(a, cfd, 404, "Not Found"); return 1; }
     var method = sandhi_server_get_method_a(a, buf, blen);
-    var path   = sandhi_server_path_only_a(a, sandhi_server_get_path_a(a, buf, blen));
+    var target = sandhi_server_get_path_a(a, buf, blen);
+    var at     = _hsv_route_target_at(target);
+    if (at < 0) { sandhi_server_send_status_a(a, cfd, HTTP_BAD_REQUEST, "Bad Request"); return 1; }
+    var path   = sandhi_server_path_only_a(a, target + at);
     var c      = load64(router + SANDHI_ROUTER_OFF_COUNT);
     var routes = load64(router + SANDHI_ROUTER_OFF_ROUTES);
     var path_match = 0;
@@ -3034,33 +3549,41 @@ fn _sandhi_server_pool_inline(): bool {
 # same per-request contract as a worker (budget, refusals, arenas, request
 # arena published in this thread's slot), without the parallelism. A failure is
 # recorded in the caller's `opts`, as the threaded path records its own. The
-# cap, budget and request arena are this server's own (1.14.1).
+# cap, budget and request arena are this server's own (1.14.1), and its buffers
+# are given back when it returns (see "A serve loop's own buffers").
 fn _sandhi_server_pool_run_inline(sfd, fp, ctx, idle_ms, stop_ptr, opts): i64 {
     var max_req   = _hsv_resolve_req_max(opts);
     var req_ms    = sandhi_server_options_get_request_ms(opts);
     var arena_cap = sandhi_server_options_get_req_arena(opts);
-    var reqbuf  = alloc_via(default_alloc(), max_req);
-    var rarena  = arena_allocator(SANDHI_SERVER_REJECT_ARENA_CAP);
-    var ast     = _sandhi_accept_state_new();
-    if (reqbuf == 0 || rarena == 0 || ast == 0) {
+    var reqbuf  = _sandhi_server_reqbuf_new(max_req);
+    var rarena  = _sandhi_server_arena_take(SANDHI_SERVER_REJECT_ARENA_CAP);
+    var harena = 0;
+    var ok = 1;
+    if (reqbuf == 0 || rarena == 0) { ok = 0; }
+    if (ok == 1 && arena_cap > 0 && _sandhi_req_arena_slot >= 0) {
+        harena = _sandhi_server_arena_take(arena_cap);
+        if (harena == 0) { ok = 0; }
+    }
+    if (ok == 0) {
+        _sandhi_server_give_back(reqbuf, rarena, harena);
         sock_close(sfd);
         return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_ALLOC, 0);
     }
-    var harena = 0;
-    if (arena_cap > 0 && _sandhi_req_arena_slot >= 0) {
-        harena = arena_allocator(arena_cap);
-        if (harena == 0) {
-            sock_close(sfd);
-            return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_ALLOC, 0);
-        }
-        thread_local_set(_sandhi_req_arena_slot, harena);
-    }
+    if (harena != 0) { thread_local_set(_sandhi_req_arena_slot, harena); }
+    var ast_rec[16];
+    var ast = &ast_rec;
+    _sandhi_accept_state_reset(ast);
     loop {
-        if (_sandhi_server_stop_requested(stop_ptr) == 1) { sock_close(sfd); return 0; }
+        if (_sandhi_server_stop_requested(stop_ptr) == 1) {
+            _sandhi_server_worker_give_back(reqbuf, rarena, harena);
+            sock_close(sfd);
+            return 0;
+        }
         var cr_tag, cr = _sandhi_server_accept(sfd, stop_ptr);
         if (is_err_result(cr_tag) == 1) {
             var act = _sandhi_accept_step(ast, cr);
             if (act == SANDHI_ACCEPT_FATAL) {
+                _sandhi_server_worker_give_back(reqbuf, rarena, harena);
                 sock_close(sfd);
                 return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_ACCEPT, cr);
             }
@@ -3099,8 +3622,9 @@ enum SandhiPoolStart {
 # worker's stack mapping (2 MiB and a guard page) and thread-local block: about
 # 250 stop-restart cycles of a 128-worker pool reached vm.max_map_count, after
 # which no worker could start. A detached thread unmaps them itself on exit.
-# Each worker's request buffer and arenas are on the no-free global heap and
-# stay there, once per start.
+# Each worker gives back its request buffer and arenas as it exits (see "A
+# serve loop's own buffers"); its argument and the pool's start-up slots stay
+# on the global heap, once per start.
 fn _sandhi_server_spawn_worker(fp, arg): i64 {
     if (_sandhi_server_spawn_limit == 0) { return 0; }
     if (_sandhi_server_spawn_limit > 0) {
@@ -3219,7 +3743,9 @@ fn _sandhi_server_pool_worker(arg): i64 {
     var max_req   = load64(arg + SANDHI_POOL_W_MAX_REQ);
     var req_ms    = load64(arg + SANDHI_POOL_W_REQ_MS);
     var arena_cap = load64(arg + SANDHI_POOL_W_REQ_ARENA);
-    var reqbuf  = alloc_via(default_alloc(), max_req);
+    # 1.14.1 — the worker's buffer and arenas are given back when it exits (see
+    # "A serve loop's own buffers").
+    var reqbuf  = _sandhi_server_reqbuf_new(max_req);
     if (reqbuf == 0) { return _sandhi_server_worker_oom(slot); }   # 1.11.0: logged
     # 1.9.6 — per-worker reject arena. Every refusal this loop can emit happens
     # BEFORE the user handler runs, so a consumer's own arena discipline cannot
@@ -3227,22 +3753,31 @@ fn _sandhi_server_pool_worker(arg): i64 {
     # the no-free global bump by ~176 B per request. Rewound at the top of each
     # iteration, so a request always starts with the full budget no matter how
     # the previous one exited. Worker-local, so no cross-worker reset race.
-    var rarena = arena_allocator(SANDHI_SERVER_REJECT_ARENA_CAP);
-    if (rarena == 0) { return _sandhi_server_worker_oom(slot); }
+    var rarena = _sandhi_server_arena_take(SANDHI_SERVER_REJECT_ARENA_CAP);
+    if (rarena == 0) {
+        _sandhi_server_give_back(reqbuf, 0, 0);
+        return _sandhi_server_worker_oom(slot);
+    }
     # 1.9.7 — per-worker request arena, published into this thread's slot so
     # `sandhi_server_request_arena` (and therefore the router handler) can find
     # it without threading a parameter through the handler signature. Worker-
     # local, so the rewind below races nothing.
     var harena = 0;
     if (arena_cap > 0 && _sandhi_req_arena_slot >= 0) {
-        harena = arena_allocator(arena_cap);
-        if (harena == 0) { return _sandhi_server_worker_oom(slot); }
+        harena = _sandhi_server_arena_take(arena_cap);
+        if (harena == 0) {
+            _sandhi_server_give_back(reqbuf, rarena, 0);
+            return _sandhi_server_worker_oom(slot);
+        }
         thread_local_set(_sandhi_req_arena_slot, harena);
     }
     _sandhi_server_worker_ready(slot);       # 1.11.1
     loop {
         var v = chan_recv(ch);
-        if (v == 0) { return 0; }            # channel closed
+        if (v == 0) {                        # channel closed
+            _sandhi_server_worker_give_back(reqbuf, rarena, harena);
+            return 0;
+        }
         _sandhi_server_serve_plain(fp, ctx, idle_ms, v - 1, reqbuf, max_req, rarena, harena, peers,
           _sandhi_server_request_deadline_ms(req_ms));
     }
@@ -3519,7 +4054,7 @@ impl SandhiServerTransport for SandhiServerTlsConn {
         return tls_write(self.handle, buf, len);
     }
     fn recv_request(self, buf, max, deadline_ms): i64 {
-        return _sandhi_server_tls_recv_request(self.handle, buf, max);
+        return _sandhi_server_tls_recv_request(self.handle, self.fd, buf, max);
     }
 }
 
@@ -3745,20 +4280,25 @@ fn _sandhi_server_recv_request_c_dl(conn, buf, max, deadline_ms): i64 {
     return rec.transport.recv_request(buf, max, deadline_ms);
 }
 
-# The TLS transport's request read: loop tls_read (one record per call) until
-# the header terminator, then until the Content-Length body has arrived (the
-# plaintext recv's framing logic, over the TLS contract). Always NUL-terminates
-# at the returned length. Split out of `_sandhi_server_recv_request_c_dl` at
-# 1.12.3, unchanged. The deadline is the one already on the session.
-fn _sandhi_server_tls_recv_request(ctx, buf, max): i64 {
-    return _sandhi_server_tls_recv_request_di(ctx, buf, max, 0, 0);
+# The TLS transport's request read over session `ctx` on socket `fd`: loop
+# tls_read (one record per call) until the header terminator, then until the
+# Content-Length body has arrived (the plaintext recv's framing logic, over the
+# TLS contract). Always NUL-terminates at the returned length. Split out of
+# `_sandhi_server_recv_request_c_dl` at 1.12.3, unchanged. The deadline is the
+# one already on the session.
+fn _sandhi_server_tls_recv_request(ctx, fd, buf, max): i64 {
+    return _sandhi_server_tls_recv_request_di(ctx, fd, buf, max, 0, 0);
 }
 
-# The same, arming the session's deadline before each read (one TLS record) to
-# the sooner of `deadline_ms` (the request budget; 0 = none, the deadline on
-# the session is left as it is) and `idle_ms` (> 0) from now: over TLS idle_ms
-# bounds the time a record takes to arrive, where over plaintext it bounds each
-# silence between bytes.
+# The same under the request budget `deadline_ms` (0 = none: nothing is waited
+# for or armed, the deadline on the session is left as it is, and SO_RCVTIMEO,
+# `idle_ms`, bounds each recv as through 1.14.0). With a budget, before each
+# read the socket `fd` is waited for as a plaintext read waits
+# (`_sandhi_server_wait_request_i`): silence past `idle_ms` (0 = no such bound)
+# is a timeout, and only the budget is armed on the session for the read
+# itself, so a slow record that keeps arriving is bounded by the budget alone.
+# A wait error other than EINTR (agnos has no poll) goes on to the read, under
+# the budget alone.
 #
 # 1.14.1 — idle_ms bounds a silent HTTPS peer, as it has bounded a plaintext
 # one since 1.14.0. With a request budget the session's deadline was the
@@ -3766,19 +4306,31 @@ fn _sandhi_server_tls_recv_request(ctx, buf, max): i64 {
 # deadline, which SO_RCVTIMEO does not shorten: a connection that sent nothing
 # after its handshake held a pooled worker for all of `request_ms` (60 s by
 # default), and as many as there were workers held the server (agnostic's
-# report, on TLS). A read that times out fails the session (lib/tls.cyr), so
-# such a connection is closed without an answer, as one past its budget is.
-fn _sandhi_server_tls_recv_request_di(ctx, buf, max, deadline_ms, idle_ms): i64 {
+# report, on TLS). Such a connection is closed without an answer, as one past
+# its budget is. Arming now + idle_ms as the session's deadline instead (tried
+# during the 1.14.1 review) would make every record, up to 16 KiB, arrive
+# within idle_ms: a slow upload that never paused would be closed unanswered.
+#
+# Waiting on the socket is sound only while the session holds no plaintext it
+# has decrypted but not handed over, which a wait cannot see. Here it never
+# does: the handshake reads no further than the client's Finished, a record
+# reader reads no further than its record, and a read that leaves part of its
+# record held for the next read is one that filled the buffer, which ends the
+# loop. Every read the loop goes on from returned its record whole (or the
+# rest of a held one), so whatever the peer sent next is still in the socket.
+# The `Expect: 100-continue` answer is a write, and a chunked body is decoded
+# only once it is whole, so neither reads ahead.
+fn _sandhi_server_tls_recv_request_di(ctx, fd, buf, max, deadline_ms, idle_ms): i64 {
     if (max <= 0) { return SANDHI_SERVER_ERR_RECV; }
     var have = 0;
     var fr[32];
     store64(&fr + _HSV_FR_NEED, 0 - 1);
     var expect_done = 0;
+    if (deadline_ms > 0) { tls_set_deadline(ctx, deadline_ms * 1000000); }
     while (have < max) {
-        if (deadline_ms > 0) {
-            var dl = deadline_ms;
-            if (idle_ms > 0 && clock_now_ms() + idle_ms < dl) { dl = clock_now_ms() + idle_ms; }
-            tls_set_deadline(ctx, dl * 1000000);
+        if (_sandhi_server_wait_request_i(fd, deadline_ms, idle_ms) == 0) {
+            store8(buf + have, 0);
+            return SANDHI_SERVER_ERR_TIMEOUT;
         }
         var n = tls_read(ctx, buf + have, max - have);
         if (n == TLS_ERR_TIMEOUT) {
@@ -3820,7 +4372,7 @@ fn sandhi_server_send_response_c_a(a, conn, code, msg, content_type, body, body_
     if (head == 0) { return 0 - 1; }
     var w = sandhi_server_conn_write(conn, head, strlen(head));
     if (w < 0) { return w; }
-    if (body_len > 0) {
+    if (body_len > 0 && _hsv_status_has_clen(code) == 1) {
         w = sandhi_server_conn_write(conn, body, body_len);
         if (w < 0) { return w; }
     }
@@ -3860,7 +4412,10 @@ fn sandhi_router_dispatch_c(router, ctx, conn, buf, blen, params): i64 {
 fn sandhi_router_dispatch_c_a(a, router, ctx, conn, buf, blen, params): i64 {
     if (router == 0) { sandhi_server_send_status_c_a(a, conn, 404, "Not Found"); return 1; }
     var method = sandhi_server_get_method_a(a, buf, blen);
-    var path   = sandhi_server_path_only_a(a, sandhi_server_get_path_a(a, buf, blen));
+    var target = sandhi_server_get_path_a(a, buf, blen);
+    var at     = _hsv_route_target_at(target);       # 1.14.1, as sandhi_router_dispatch_a
+    if (at < 0) { sandhi_server_send_status_c_a(a, conn, HTTP_BAD_REQUEST, "Bad Request"); return 1; }
+    var path   = sandhi_server_path_only_a(a, target + at);
     var c      = load64(router + SANDHI_ROUTER_OFF_COUNT);
     var routes = load64(router + SANDHI_ROUTER_OFF_ROUTES);
     var path_match = 0;
@@ -3940,15 +4495,21 @@ fn _sandhi_server_tls_handshake_a(a, fd, cert, cert_len, key, key_len, deadline_
 }
 
 # The same, with the cert and key as a 32-byte creds record `creds`
-# ([cert, cert_len, key, key_len], read during the call) and the handshake as a
-# whole bounded by `idle_ms` (> 0) from now as well as by `deadline_ms`.
+# ([cert, cert_len, key, key_len], read during the call). With a budget, the
+# peer's first byte is waited for as a request read waits for its next one
+# (`_sandhi_server_wait_request_i`): 0 when it is silent for `idle_ms` (0 = no
+# such bound) or past the budget. The rest of the handshake is bounded by the
+# budget alone.
 #
 # 1.14.1 — with a request budget the handshake's only bound was the budget: the
 # native stack polls each read until the session's deadline, which the socket's
 # idle_ms SO_RCVTIMEO does not shorten, so a peer that connected and sent
 # nothing held a pooled TLS worker for all of `request_ms` (60 s by default).
-# Its reads happen inside one call, so idle_ms bounds the handshake whole.
+# Arming now + idle_ms as the session's deadline instead (tried during the
+# 1.14.1 review) would fail a handshake that takes longer than idle_ms however
+# steadily its bytes come.
 fn _sandhi_server_tls_handshake_ci(a, fd, creds, deadline_ms, idle_ms): i64 {
+    if (_sandhi_server_wait_request_i(fd, deadline_ms, idle_ms) == 0) { return 0; }
     var wire = _sandhi_alpn_wire_get();
     if (wire == 0) { return 0; }
     var hook_ctx[16];                        # [protos_ptr@0, protos_len@8]
@@ -3956,36 +4517,34 @@ fn _sandhi_server_tls_handshake_ci(a, fd, creds, deadline_ms, idle_ms): i64 {
     store64(&hook_ctx + 8, _sandhi_alpn_h11_wire_len);
     var shim = tls_accept_alloc_in(a, fd, creds, &_sandhi_alpn_hook, &hook_ctx);
     if (shim == 0) { return 0; }
-    if (deadline_ms > 0) {
-        var dl = deadline_ms;
-        if (idle_ms > 0 && clock_now_ms() + idle_ms < dl) { dl = clock_now_ms() + idle_ms; }
-        tls_set_deadline(shim, dl * 1000000);
-    }
+    if (deadline_ms > 0) { tls_set_deadline(shim, deadline_ms * 1000000); }
     if (tls_accept_complete(shim) != 1) { tls_close(shim); return 0; }
     return shim;
 }
 
 # Serve one handshaken TLS conn: recv (conn-aware), smuggling-reject (the same
 # fns the plaintext loops use), dispatch to the handler. `reqbuf` is the
-# caller's recv buffer, `max_req` bytes: at most `max_req - 1` are read, then
-# the NUL. Closes nothing — the caller owns shim + fd teardown.
+# caller's recv buffer for a cap of `max_req` (`_sandhi_server_reqbuf_new`):
+# at most `max_req` bytes are read, then the NUL. Closes nothing — the caller
+# owns shim + fd teardown.
 # 1.6.10: the SandhiConn rides the caller's per-connection arena `a` (reclaimed
 # by the loop's reset_via with the rest of the connection footprint).
 #
-# 1.14.1 — `max_req` is the caller's, the size of the buffer it hands in: the
+# 1.14.1 — `max_req` is the caller's, the cap its buffer is sized for: the
 # read was bounded by the process global `_hsv_req_max`, which a later server
 # with a larger `max_request` raised past every TLS buffer already allocated,
-# so one HTTPS request overflowed the heap (see _hsv_resolve_req_max). Each
+# so one HTTPS request overflowed the heap (see _hsv_resolve_req_max). The
 # read waits at most `idle_ms` for a silent peer (see
-# `_sandhi_server_tls_recv_request_di`). And a refusal is followed by the
-# bounded drain (`_sandhi_server_tls_drain`).
+# `_sandhi_server_tls_recv_request_di`). A refusal is followed by the bounded
+# drain (`_sandhi_server_tls_drain`). And a request of exactly `max_req` bytes
+# is served: the read stopped one byte short of the cap, so it was answered 413.
 fn _sandhi_server_tls_serve_one_m(a, handler_fp, ctx, shim, fd, reqbuf, max_req, deadline_ms, idle_ms): i64 {
     var conn = _sandhi_server_conn_tls_a(a, shim, fd);
     if (conn == 0) { return 0; }
-    var n = _sandhi_server_tls_recv_request_di(shim, reqbuf, max_req - 1, deadline_ms, idle_ms);
+    var n = _sandhi_server_tls_recv_request_di(shim, fd, reqbuf, max_req, deadline_ms, idle_ms);
     # 1.10.7 — the budget covers reading the request, not writing the answer:
     # clear it so a handler streaming a large response to a slow reader is not
-    # cut off. A session that timed out has failed and is only closed.
+    # cut off. A request that timed out is closed without an answer.
     if (deadline_ms > 0) { tls_set_deadline(shim, 0); }
     # 1.9.4 — same refusal contract as the plaintext loops. 1.9.6 — every
     # refusal response is built through `a`, the caller's per-connection arena,
@@ -4008,6 +4567,9 @@ fn _sandhi_server_tls_serve_one_m(a, handler_fp, ctx, shim, fd, reqbuf, max_req,
             sandhi_server_send_status_c_a(a, conn, 400, "Bad Request");
         } elif (sandhi_server_request_has_dup_smuggling_header(reqbuf, n) == 1) {
             sandhi_server_send_status_c_a(a, conn, 400, "Bad Request");
+        } elif (_hsv_te_chunked_not_last(reqbuf, n) == 1) {   # 1.14.1
+            sandhi_server_send_status_c_a(a, conn, HTTP_BAD_REQUEST, "Bad Request");
+            drain = 1;
         } elif (sandhi_server_request_has_unsupported_te(reqbuf, n) == 1) {
             sandhi_server_send_status_c_a(a, conn, HTTP_NOT_IMPLEMENTED, "Not Implemented");  #skip-lint: HTTP 501 status code — a transfer coding other than chunked, see CHANGELOG 1.14.0
             drain = 1;
@@ -4015,7 +4577,7 @@ fn _sandhi_server_tls_serve_one_m(a, handler_fp, ctx, shim, fd, reqbuf, max_req,
             fncall4(handler_fp, ctx, conn, reqbuf, n);
         }
     }
-    if (drain == 1) { _sandhi_server_tls_drain(shim, reqbuf, max_req); }
+    if (drain == 1) { _sandhi_server_tls_drain(shim, fd, reqbuf, max_req); }
     return 0;
 }
 
@@ -4074,10 +4636,6 @@ fn sandhi_server_run_tls(addr, port, handler_fp, ctx, opts): i64 {
     # refusals are built in the per-connection arena below.
     var max_req = _hsv_resolve_req_max(opts);
     var req_ms  = sandhi_server_options_get_request_ms(opts);
-    var reqbuf  = alloc_via(default_alloc(), max_req);
-    if (reqbuf == 0) {
-        return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_ALLOC, 0);
-    }
 
     var sfd_tag, sfd = tcp_socket();
     if (is_err_result(sfd_tag) == 1) {
@@ -4102,27 +4660,35 @@ fn sandhi_server_run_tls(addr, port, handler_fp, ctx, opts): i64 {
     # server ctx + per-handshake footprint + shim + SandhiConn all draw from it,
     # so RSS stays flat instead of growing per accepted connection (the 1.6.8
     # limitation, now closed via cyrius 6.2.37's arena-aware tls_accept_alloc_in).
-    var tarena = arena_allocator(SANDHI_SERVER_TLS_ARENA_CAP);
-    if (tarena == 0) {
+    # 1.14.1 — it and the request buffer are taken once listening and given
+    # back on every return below (see "A serve loop's own buffers").
+    var reqbuf = _sandhi_server_reqbuf_new(max_req);
+    var tarena = _sandhi_server_arena_take(SANDHI_SERVER_TLS_ARENA_CAP);
+    if (reqbuf == 0 || tarena == 0) {
+        _sandhi_server_give_back(reqbuf, tarena, 0);
         sock_close(sfd);
         return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_ALLOC, 0);
     }
 
     # 1.9.8 — accept-failure state; see the accept-error policy block above.
-    var ast = _sandhi_accept_state_new();
-    if (ast == 0) {
-        sock_close(sfd);
-        return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_ALLOC, 0);
-    }
+    # On the stack since 1.14.1.
+    var ast_rec[16];
+    var ast = &ast_rec;
+    _sandhi_accept_state_reset(ast);
 
     loop {
         # 1.9.9 — cooperative stop.
-        if (_sandhi_server_stop_requested(stop_ptr) == 1) { sock_close(sfd); return 0; }
+        if (_sandhi_server_stop_requested(stop_ptr) == 1) {
+            _sandhi_server_give_back(reqbuf, tarena, 0);
+            sock_close(sfd);
+            return 0;
+        }
         var cr_tag, cr = _sandhi_server_accept(sfd, stop_ptr);
         if (is_err_result(cr_tag) == 1) {
             # 1.9.8: was no else branch (see sandhi_server_run_opts).
             var act = _sandhi_accept_step(ast, cr);
             if (act == SANDHI_ACCEPT_FATAL) {
+                _sandhi_server_give_back(reqbuf, tarena, 0);
                 sock_close(sfd);
                 return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_ACCEPT, cr);
             }
@@ -4176,7 +4742,8 @@ var SANDHI_POOL_TLS_WORKER_ARG_SIZE = 104;
 
 # The TLS pool where it must run inline (see `_sandhi_server_pool_inline`). A
 # failure is recorded in the caller's `opts`. The cap, budget and request arena
-# are this server's own (1.14.1).
+# are this server's own (1.14.1), and its buffers are given back when it
+# returns (see "A serve loop's own buffers").
 fn _sandhi_server_pool_tls_run_inline(sfd, fp, ctx, idle_ms, stop_ptr, cert, cert_len, key, key_len, opts): i64 {
     var max_req   = _hsv_resolve_req_max(opts);
     var req_ms    = sandhi_server_options_get_request_ms(opts);
@@ -4186,28 +4753,35 @@ fn _sandhi_server_pool_tls_run_inline(sfd, fp, ctx, idle_ms, stop_ptr, cert, cer
     store64(&creds + 8,  cert_len);
     store64(&creds + 16, key);
     store64(&creds + 24, key_len);
-    var reqbuf = alloc_via(default_alloc(), max_req);
-    var tarena = arena_allocator(SANDHI_SERVER_TLS_ARENA_CAP);
-    var ast    = _sandhi_accept_state_new();
-    if (reqbuf == 0 || tarena == 0 || ast == 0) {
+    var reqbuf = _sandhi_server_reqbuf_new(max_req);
+    var tarena = _sandhi_server_arena_take(SANDHI_SERVER_TLS_ARENA_CAP);
+    var harena = 0;
+    var ok = 1;
+    if (reqbuf == 0 || tarena == 0) { ok = 0; }
+    if (ok == 1 && arena_cap > 0 && _sandhi_req_arena_slot >= 0) {
+        harena = _sandhi_server_arena_take(arena_cap);
+        if (harena == 0) { ok = 0; }
+    }
+    if (ok == 0) {
+        _sandhi_server_give_back(reqbuf, tarena, harena);
         sock_close(sfd);
         return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_ALLOC, 0);
     }
-    var harena = 0;
-    if (arena_cap > 0 && _sandhi_req_arena_slot >= 0) {
-        harena = arena_allocator(arena_cap);
-        if (harena == 0) {
-            sock_close(sfd);
-            return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_ALLOC, 0);
-        }
-        thread_local_set(_sandhi_req_arena_slot, harena);
-    }
+    if (harena != 0) { thread_local_set(_sandhi_req_arena_slot, harena); }
+    var ast_rec[16];
+    var ast = &ast_rec;
+    _sandhi_accept_state_reset(ast);
     loop {
-        if (_sandhi_server_stop_requested(stop_ptr) == 1) { sock_close(sfd); return 0; }
+        if (_sandhi_server_stop_requested(stop_ptr) == 1) {
+            _sandhi_server_worker_give_back(reqbuf, tarena, harena);
+            sock_close(sfd);
+            return 0;
+        }
         var cr_tag, cr = _sandhi_server_accept(sfd, stop_ptr);
         if (is_err_result(cr_tag) == 1) {
             var act = _sandhi_accept_step(ast, cr);
             if (act == SANDHI_ACCEPT_FATAL) {
+                _sandhi_server_worker_give_back(reqbuf, tarena, harena);
                 sock_close(sfd);
                 return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_ACCEPT, cr);
             }
@@ -4241,27 +4815,38 @@ fn _sandhi_server_pool_tls_worker(arg): i64 {
     var max_req   = load64(arg + SANDHI_POOL_TW_MAX_REQ);
     var req_ms    = load64(arg + SANDHI_POOL_TW_REQ_MS);
     var arena_cap = load64(arg + SANDHI_POOL_TW_REQ_ARENA);
-    var reqbuf   = alloc_via(default_alloc(), max_req);
+    # 1.14.1 — the worker's buffer and arenas are given back when it exits (see
+    # "A serve loop's own buffers").
+    var reqbuf   = _sandhi_server_reqbuf_new(max_req);
     if (reqbuf == 0) { return _sandhi_server_worker_oom(slot); }   # 1.11.0: logged
     # 1.6.10 — per-worker arena, reset_via per connection. Worker ctxs are fully
     # independent, so each owns its own arena → no cross-worker reset race; RSS
     # stays flat per worker.
-    var tarena = arena_allocator(SANDHI_SERVER_TLS_ARENA_CAP);
-    if (tarena == 0) { return _sandhi_server_worker_oom(slot); }
+    var tarena = _sandhi_server_arena_take(SANDHI_SERVER_TLS_ARENA_CAP);
+    if (tarena == 0) {
+        _sandhi_server_give_back(reqbuf, 0, 0);
+        return _sandhi_server_worker_oom(slot);
+    }
     # 1.10.7 — the per-request arena `run_pooled_tls` has resolved since 1.9.7
     # but no TLS worker ever created: `sandhi_server_options_req_arena` was
     # silently ignored on HTTPS and `sandhi_server_request_arena()` answered 0
     # in every TLS handler. Same shape as the plaintext worker.
     var harena = 0;
     if (arena_cap > 0 && _sandhi_req_arena_slot >= 0) {
-        harena = arena_allocator(arena_cap);
-        if (harena == 0) { return _sandhi_server_worker_oom(slot); }
+        harena = _sandhi_server_arena_take(arena_cap);
+        if (harena == 0) {
+            _sandhi_server_give_back(reqbuf, tarena, 0);
+            return _sandhi_server_worker_oom(slot);
+        }
         thread_local_set(_sandhi_req_arena_slot, harena);
     }
     _sandhi_server_worker_ready(slot);       # 1.11.1
     loop {
         var v = chan_recv(ch);
-        if (v == 0) { return 0; }            # channel closed
+        if (v == 0) {                        # channel closed
+            _sandhi_server_worker_give_back(reqbuf, tarena, harena);
+            return 0;
+        }
         _sandhi_server_serve_tls(fp, ctx, idle_ms, v - 1, &creds, reqbuf, max_req,
           tarena, harena, peers, _sandhi_server_request_deadline_ms(req_ms));
     }

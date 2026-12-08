@@ -4,6 +4,751 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.14.1] — 2026-12-07
+
+**A P(-1) audit and repair sweep of the whole library, plus the four items 1.13.6 found.**
+Seven auditors read the tree by area and three verifiers checked their findings: 149
+findings (27 P1, 53 P2, 68 P3), about 130 once duplicates merge, all but one confirmed and
+none refuted. Every P1 and P2 is fixed, or fixed as far as sandhi can take it with what is
+left named below. The merged repairs were then reviewed again, round after round, each
+finding reproduced and challenged by two independent verifiers: the first review found 21 more (four of them regressions the repairs had
+introduced, none shipped), the second 8 more and a dozen side-notes worth fixing,
+the third 10 (two P1s, both in earlier repairs), the fourth 8, the fifth 2 and four found
+beside them, the sixth 2 and the seventh 3; from the fourth on, none was in the previous
+round's repairs. All of them are fixed here; the fixes for the seventh review's findings
+were not reviewed again. No pin change (6.7.18). Two new public verbs.
+JSON-RPC batch, which the roadmap listed at 1.14.1, moves to 1.14.2.
+
+The finding ids below (`S<area>-<n>`, and `V-*` for the verifiers' own) are the audit's;
+the roadmap's 1.14.5 entry and the upstream issue refer to them.
+
+Post-fold, none of this reaches a consumer until a cyrius release re-vendors
+`lib/sandhi.cyr` from this `dist/sandhi.cyr`; bumping a consumer's cyrius pin is not enough
+until that release exists.
+
+**Visible to a consumer:**
+- **A stream's event is lent.** The event a `sandhi_http_stream*` or
+  `sandhi_rpc_mcp_stream` callback gets, and its name, data and id strings, are valid until
+  the callback returns. Copy what you keep. In return a stream keeps nothing once it
+  returns: no per-read or per-event memory lands in `a` or on the global heap.
+- **A stream that gets a non-2xx response ends with `SANDHI_ERR_REMOTE`** and the status;
+  its body is not parsed for events.
+- **`total_ms` bounds the whole of every request:** the `_auto` h2 promotion (DNS, TLS
+  handshake, preface and SETTINGS), the wait for a shared h2 connection and every h2 frame;
+  the DNS lookup, connect and TLS handshake of streams and downloads; and each TLS read and
+  write as a whole, so a peer that dribbles a record a byte at a time is cut off at the
+  deadline. Without `total_ms`, `read_ms` and `write_ms` bound each `recv()` / `send()`,
+  over TLS too; with `total_ms` set over TLS, the deadline alone bounds each TLS read and
+  write, so a silent HTTPS server is noticed at `total_ms`, not `read_ms` (a stream that
+  needs `read_ms` as its silence bound sets idle turns; see `docs/guides/timeouts.md`).
+- **A request is never sent twice because its response did not fit.** Through 1.14.0 a
+  POST the server had already answered was re-sent on a fresh connection when a fixed
+  per-request arena ran out. Only a pooled connection that fails before any response byte
+  is retried, and only for an idempotent method or when nothing was written.
+- **One process can run several servers** (an HTTP redirect port beside `run_tls`, say):
+  each keeps its own `max_request`, `request_ms`, request buffer and reject arena. Before, a
+  second server could make another read a request past its buffer, or hand one
+  connection's request (cookies and all) to another server's handler.
+- **The server refuses malformed requests with 400** (see *Fixed*), answers
+  `Expect: 100-continue`, and `sandhi_server_recv_request(_c)` returns a Content-Length
+  request at exactly its length. Its buffer must hold `max + 1` bytes.
+- **RPC:** the endpoint registry is thread-safe and matches equivalent spellings of an
+  endpoint; a registered policy that cannot be applied fails the call
+  (`SANDHI_ERR_INTERNAL`) instead of sending it unpinned. New
+  `sandhi_rpc_set_default_options(base_url, opts)` gives RPC calls per-endpoint timeouts,
+  a response cap or a pool; RPC calls are still unbounded unless options are registered.
+- **JSON paths name direct members only,** so an MCP or WebDriver success whose result
+  merely contains an `error` object is no longer reported as `SANDHI_ERR_REMOTE`; the
+  `sandhi_json_add_*` builders return -1 when a member could not be added.
+- **MCP requests send `Accept: application/json, text/event-stream`,** as Streamable-HTTP
+  servers require (SDK servers answered 406). A unary call answered with an event stream
+  returns the response event's JSON, and `sandhi_rpc_mcp_stream` answered with one
+  `application/json` body hands it to the callback as one event.
+- **HTTP/2:** a graceful `GOAWAY` (NO_ERROR, covering the stream) lets the exchange in
+  flight finish, then retires the connection; the response caps follow the request's
+  `max_response_bytes` (a header block up to 64 KiB); header blocks are decoded as each
+  one ends, so a stream reset after its headers no longer puts the shared connection's
+  HPACK table out of step.
+- **HTTP/2 request header values go out trimmed** of leading and trailing spaces and tabs
+  (RFC 9113 §8.2.1); nghttp2-based servers dropped an untrimmed `Cookie` or `Authorization`
+  silently. A `TE: trailers` you set goes out as exactly `trailers`.
+- **A response with malformed chunk framing is `SANDHI_ERR_PROTOCOL`** on every path, so the
+  `_retry` verbs no longer send its request again.
+- **A TLS handshake that fails on its connection is `SANDHI_ERR_CONNECT`** (a reset, a close, a
+  signal), **or `SANDHI_ERR_TIMEOUT`** when `read_ms` / `write_ms` ran out, and the `_retry` verbs
+  retry both; `SANDHI_ERR_TLS` now means the TLS layer refused the server (native backend).
+  So does a read the TLS layer refuses after the handshake (a TLS 1.3 server's
+  client-certificate refusal), which read CONNECT and was retried.
+- **A pooled HTTPS connection the server closed while idle is not reused**, so a `POST` sent
+  after the server's idle timeout no longer fails `SANDHI_ERR_CONNECT`.
+- **`sandhi_http_pool_close` closes the pool's HTTP/2 connections too.** Before, their
+  sockets and connection arenas (about 192 KB each) stayed open.
+- **Tracing (`sandhi_trace_enable`) is safe with concurrent requests.** One thread's
+  requests are traced at a time; enabling it in a multi-threaded process could crash it.
+- **A negative `read_ms`, `write_ms` or `connect_ms` means "no timeout"** again. In 1.14.0
+  it failed every new connection with `SANDHI_ERR_TIMEOUT`.
+- **Requests list `TE` in `Connection`** (`Connection: close, TE`, or `Connection: TE` on a
+  pooled request), as RFC 9110 requires of a sender of `TE`. A stub that matches the old
+  request bytes exactly needs the new line.
+- **The server answers 1xx / 204 / 304 without `Content-Length` or a body**, puts the
+  registered reason phrase on a chunked response's status line, serves a request of exactly
+  `max_request` bytes, answers 400 to a request whose final transfer coding is not `chunked`
+  or whose `Host` value is not `host[:port]`, routes an absolute-form target by its path,
+  writes nothing for an empty `sandhi_server_send_chunk` (only `send_chunked_end` ends a
+  body), and over HTTPS bounds a silent peer at `idle_ms` while a slow but live one is bounded
+  by `request_ms` (see *Fixed*).
+- **`sandhi_headers_parse(_a)` returns 0** when the allocator cannot hold the whole block, and
+  an IPv4 host with a leading-zero part (`010.0.0.1`) is a name, not an address.
+- **`sandhi_conn_recv_all_deadline` ends at its deadline on plaintext too**, whatever
+  `SO_RCVTIMEO` the socket has; under a deadline a shorter `SO_RCVTIMEO` no longer ends a
+  silent wait first.
+- **RPC TLS policies fail closed down the tree:** a call carries the policy of the most
+  specific registration above its URL that has one, registered or set on registered options.
+
+### Added
+
+- **rpc: `sandhi_rpc_set_default_options(base_url, opts)`** → `SANDHI_OK` /
+  `SANDHI_ERR_INTERNAL`. Registers a copy of an HTTP options struct for an endpoint, used
+  by the WebDriver, Appium and MCP verbs (the MCP stream included); `opts` 0 removes it.
+  Options from the most specific registration apply whole; the TLS policy is the most
+  specific one among registered policies and policies set on registered options (at one
+  endpoint the registered one wins), so a deeper registration without a policy keeps the
+  broader pin. `sandhi_rpc_clear_all_default_tls_policy` clears registered policies and
+  leaves options, with any policy set on them.
+- **server: `sandhi_server_ip4_str_a(a, ip)`**: the peer address as a Str in `a`, or 0. The
+  bare `sandhi_server_ip4_str` keeps its contract and now costs 32 B a call, not 280.
+- **Fuzz harnesses:** `server_chunked` (the server's chunked request decoder), `framing`
+  (the client's framed read), `stream_chunk` (the streaming chunked decoder), `h2_frame`
+  (the h2 frame reader) and `mdns` (the mDNS answer parser); `json` gains RPC-envelope
+  paths and a seeded corpus, `sse` the incremental parser. 14 harnesses in all.
+- **Test suites:** `server`, `client`, `h2_live`, `stream` and `discovery`, beside `sandhi`,
+  `h2`, `alloc` and `rpc`; CI runs all nine on Linux, macOS and Windows, and the release
+  workflow runs them too.
+
+### Fixed
+
+**The four items 1.13.6 found** (roadmap 1.14.x):
+- **h2: a graceful GOAWAY failed the exchange in flight** as `SANDHI_ERR_REMOTE`, even
+  when its last-stream-id covered the stream. The exchange now reads on to the stream's
+  end, and the connection is retired after it.
+- **h2: the response caps were fixed** at 16 KB of header block and 1 MiB of body. The
+  body is bounded by the request's `max_response_bytes` (256 KiB when unset), the header
+  block by 64 KiB, and both buffers start small and grow.
+- **session cache: an evicted entry's memory was kept.** Entries and keys are freelist
+  blocks, given back at eviction and at clear.
+- **fuzz: `json.fcyr` rarely reached its parser's interesting paths.** It is a seeded
+  corpus now.
+
+**P1:**
+- **server (S1-01, S1-02, S1-03 and duplicates S2-01 – S2-04):** a second server raised
+  the process-wide request cap, so `run_async` and the TLS loops read past their buffers
+  (a heap overflow); single-flight servers shared one request buffer and reject arena
+  across threads; the drain after a refusal had no wall-clock bound (a peer dribbling a
+  byte every 90 ms held a worker, or all of `run_opts` / `run_async`, for about 29 h). It
+  now ends after 1 s in all, and HTTPS refusals are drained too.
+- **client (S3-01, S4-01):** a response that could not be allocated re-sent the request.
+- **client (S3-03, V-client-01, S4-03, V-client-02):** an `_a` arena too small for the
+  request build, or exhausted while following a relative redirect, crashed the stream,
+  download, buffered and h2 paths. Each answers `SANDHI_ERR_INTERNAL` instead.
+- **timeouts (S3-02, S5-04, S6-01; S3-04 and S4-02):** `total_ms` did not bound the TLS
+  handshake, the DNS lookup or the h2 preface on the h2-promotion, stream and download
+  paths, nor a TLS record dribbled a byte at a time after the handshake.
+- **h2 (S5-01):** a RST_STREAM after a HEADERS block left that block never HPACK-decoded,
+  so a later response (often another thread's) got another response's headers with
+  `SANDHI_OK`.
+- **h2 (S5-03):** a send failure on the first HEADERS frame never retired the connection,
+  so a pooled one reset while idle failed every later request on its route.
+- **stream (S6-02):** `sandhi_http_stream_a` added `Accept` to the caller's header block
+  from the request's allocator: a use-after-free after an arena reset, and a race on a
+  shared block.
+- **stream (S6-04, S6-05):** a stream kept every read's and event's allocations in `a`
+  for its life (a fixed arena ran out after about 1,700 small events, and the callback got
+  a NULL event), and the SSE parse cost O(L²) bytes an event (about 99 MiB for a 60 KB
+  event).
+- **TLS policy (S6-03):** on the deprecated libssl backend a trust-store policy only added
+  its CA to the system roots, so it never restricted trust. It now fails closed with a TLS
+  error there (native enforces it, as since 1.6.0).
+- **trace (S7-01):** the trace wrapper drove sakshi's single-threaded span stack from
+  concurrent request threads.
+- **rpc (S7-02):** the endpoint registry was unsynchronized: concurrent set and clear
+  wrote past its 16 slots and lost registrations that had returned `SANDHI_OK`.
+- **rpc (S7-03):** the `_with_headers_a` verbs wrote arena entries into the caller's
+  long-lived header block, which dangled after the documented arena reset.
+- **rpc (S7-08):** under allocator exhaustion the RPC verbs returned a 0 result that every
+  accessor dereferenced, and the JSON builder pushed a 0 entry `sandhi_json_build_a` then
+  read.
+
+**P2:**
+- **server:** a head delivered in small pieces cost O(n²) to scan (S1-04); the `_a`
+  response builders sent a head without the caller's headers when an append failed
+  (S1-05); `idle_ms` did not bound a silent HTTPS peer (S2-05: the server now waits for the
+  peer's bytes, up to `idle_ms`, before the handshake and before each read of a request); `run_async` took one `request_ms` per slow client
+  (S2-06, narrowed: the budget starts at accept); `sandhi_server_request_arena()` crashed
+  on a thread with no thread-local block (S2-07); a pooled server missed its stop flag
+  while the pool was saturated (S2-08).
+- **client framing:** chunked completeness and the header-terminator search rescanned the
+  buffer on every read (S3-05, S3-06, S4-24: quadratic CPU); 1xx interim responses were
+  taken as the final one (S3-07, S4-04; 101 is returned as itself and never pooled); a
+  trailer section split across reads was cut short and its rest desynced the pooled
+  connection (S3-08, S4-13); a TLS read timeout read as `-1`, so h2 called it PROTOCOL
+  (S3-09); the Content-Length parser had no overflow bound, so 2^64+5 read as 5 (S1-08).
+- **client headers and URLs:** `Transfer-Encoding` was matched case-sensitively, so
+  `Chunked` put raw framing in the body and `CHUNKED` slipped past the CL+TE refusal
+  (S4-05, S6-09); HEAD / 204 / 304 with `Transfer-Encoding: chunked` failed (S4-06); a
+  request missing a part that did not fit was sent anyway (S4-07); bracketed IPv6 URLs
+  never connected (S4-11); redirects parsed URLs on the global heap (S4-12); the URL parser
+  did not stop the host at `@`, `#` or a bad port (S4-14).
+- **DNS (S4-10):** an IPv6 nameserver listed first sent every lookup to 8.8.8.8.
+- **h2:** END_STREAM without END_HEADERS ended the exchange before its CONTINUATIONs
+  (S5-02); frames carrying nothing were allocated without bound (S5-05: one reused buffer,
+  and 1,000 such frames fail the response); the deadline did not bound frame writes, reads
+  within a frame, or the wait for the shared connection (S5-06, V-client-04); error kinds
+  differed from HTTP/1.1 (S5-07); requests queued on a retired connection failed unsent
+  (S5-08); there was no stale-connection retry and REFUSED_STREAM was neither retried nor
+  retired (S5-09, V-client-03); a retired connection's memory was never given back
+  (S5-11); the encoder sent a caller's Host, Content-Length and `:`-prefixed headers
+  (S5-12); a body that did not match its content-length was `SANDHI_OK` (S5-13);
+  stream-id exhaustion left the connection pooled and failing (S5-14). (S5-10 had already
+  been fixed by the 1.13.6 caps item above.)
+- **stream and download:** complete events queued behind a full decode buffer were dropped
+  (S6-06); a download wrote bytes past Content-Length to the sink (S6-07); a stream reserved
+  2–3 × `max_response_bytes` a call, 33.5 MB at a 16 MiB cap (S6-10, V-client-05); an
+  allocation failure after the connection opened dereferenced NULL and leaked the
+  connection (S6-11).
+- **discovery:** the mDNS matcher took another host's Known-Answer query as the answer
+  (S7-04); it could not resolve against conformant responders (S7-05: bound beside avahi,
+  QDCOUNT 0 accepted, QM sent from 5353); it parsed every datagram on the global heap, about
+  63 KB for one crafted 507-byte datagram (S7-10); the `_a` RPC verbs and the daimon
+  resolver kept their scratch on the global heap (S7-09); RPC verbs and the daimon resolver
+  had no timeout (S7-11: the daimon lookup is bounded at 5 s and a timeout is a miss).
+- **rpc:** JSON paths matched a key at any depth (S7-06); a registered policy was dropped
+  when its options could not be allocated (S7-07); `sandhi_ap_new_session` nested
+  `extra_caps_json` under a made-up key (S7-12); the MCP Accept header was one Streamable
+  HTTP must reject (S7-17); a method was spliced into the request line unchecked (S7-18,
+  S4-16: a non-token method is `SANDHI_ERR_PARSE` on every verb that takes one); endpoint
+  matching was a raw byte prefix, so a differently spelled URL went out unpinned (S7-19).
+
+**P3:**
+- **server:** an invalid Content-Length was read as no body (S1-06); `ip4_str` kept 280 B
+  a call (S1-07); `route_param_int` wrapped (S1-09); `get_method` / `get_path` read past
+  the request line (S1-10); `url_decode` turned `%zz` into a NUL (S1-11); request syntax RFC
+  9110/9112 says to refuse was accepted (S1-12: a malformed request line, bare LF, obs-fold,
+  whitespace before a colon, CR or NUL in a value, HTTP/1.1 without Host, TE on HTTP/1.0,
+  and a Content-Length with a sign, empty or listed); a Content-Length read returned bytes
+  past the body (S1-13); `recv_request` wrote its NUL at `buf[max]` (S1-14); a seam path
+  accessor crashed on OOM (S1-16); the plaintext write loop failed on EINTR (S1-17);
+  `SANDHI_ROUTE_MAX_PARAMS` was mutable over fixed buffers (S1-18: captures are 16, and
+  `router_add` refuses more); `send_204` sent Content-Length (S1-19); Expect: 100-continue
+  was never answered (S1-20); `run_async` leaked its epoll fd and batch arena per stop
+  (S2-09); pooled workers' stacks were stranded per stop (S2-10: workers are detached);
+  `run_async` sized its batch tasks at 32 bytes, not the stdlib's 64 (S2-11); `run_opts`
+  and `run_async` ignored `backlog` (S2-12); `idle_ms` 0 inherited a 100 ms timeout under a
+  stop flag (S2-13); every accept paid a `getpeername` (S2-14); an accepted fd 0 was lost
+  (S2-15); two option setters lacked the `opts == 0` guard (S2-16); the TLS loops refused
+  without draining (V-server-01).
+- **client and pool:** a negative `read_ms` / `write_ms` failed every request (S3-10); a
+  pooled 0-RTT conn skipped the request line of later requests (S3-11, S4-09); a plaintext
+  conn OOM read as `SANDHI_ERR_TLS` (S3-12); the session cache kept a key vector per
+  eviction, leaked references and never shrank (S3-13, V-rest-01); `sandhi_http_pool_close`
+  left the h2 connections open (S3-14); keep-alive read five bytes of one Connection header
+  and pooled HTTP/1.0 responses (S3-15, S4-18); the pool never reaped idle conns below the
+  top of a route (S3-16, narrowed); stale contracts in `alpn.cyr` and the pool docs (S3-18);
+  a header name with whitespace passed the filter on Host, Content-Length,
+  Transfer-Encoding and Connection (S4-08); the response Content-Length wrapped and read
+  empty as 0 (S4-17, V-server-02); trailer fields were merged, and a trailer Location
+  followed (S4-19); a server that closed without answering was PROTOCOL, never retried
+  (S4-20); an error response could carry a 0 header block (S4-21); `//host` and other
+  relative references were mis-resolved, and fragments sent (S4-22).
+- **DNS:** one forged or empty reply failed a lookup and a lost query was never re-sent (S4-15); the
+  reply's question was never compared with the query (S4-23); the resolver differed from
+  the stdlib's (S4-26: no `/etc/hosts`, `localhost` went to DNS, 8.8.8.8 by default, heap
+  scratch a record).
+- **h2:** interim and trailer blocks were merged unfiltered, and a trailer `:status` could
+  replace the status (S5-15); no HPACK size update after the peer lowered
+  `SETTINGS_HEADER_TABLE_SIZE`, so nghttp2 servers rejected every later request (S5-16);
+  `:authority` for an IPv6 literal was unbracketed (S5-17, V-rest-02); each DATA frame
+  copied its slice and each Huffman decode reserved 8× its input (S5-18); a size update was
+  accepted anywhere in a block and a failed table insert desynced the table (S5-19); the
+  put_h2 failure branch re-ran a wasted promotion (S5-20); a value holding CR or LF was
+  dropped silently (V-rest-03); a retired connection's tables leaked and take/put blocked
+  on another thread's exchange (S3-17).
+- **stream, SSE and download:** a download re-armed `total_ms` for the body and each hop
+  (S6-08); malformed chunk framing was "need more bytes", so a broken body ended
+  `SANDHI_OK` (S6-12); a cap below one read failed tiny events and LF-only heads were
+  refused (S6-13); the SSE parser kept a BOM, dispatched data-less blocks and applied
+  invalid `retry` values (S6-14); the chunk decoder moved the whole buffer per chunk
+  (S6-15); a sink returning bytes written failed the download (S6-16); `max_hops` 0 meant
+  10 and streams lacked the buffered client's 1xx skip, IPv6 and Content-Length (S6-19).
+- **TLS policy:** the SPKI buffer was 1 KiB, too small for RSA-8192 keys, and a pin with a
+  trailing newline never matched (S6-17, narrowed); `sandhi_tls_native_available()`
+  flipped the process-wide backend to probe it (S6-18).
+- **rpc and discovery:** MCP request ids were a non-atomic counter (S7-13); a 0 session or
+  element id crashed every WebDriver verb (S7-14); fuzz gaps (S7-15); the prof phase order,
+  shared prof and trace globals, and the main.cyr, discovery and daimon docs did not match
+  the code (S7-16).
+
+**Found by the review of these repairs** (21; ids `CLIENT-*`, `SERVER-*`, `H2-*`, `STREAM-*`,
+`RPC-*`). The first four are regressions the first build of the timeout repair introduced; none
+shipped.
+
+- **TLS timeouts (CLIENT-1, CLIENT-2, STREAM-1, STREAM-2):** the timeout repair first armed
+  `write_ms` and `read_ms` as the deadline of a whole TLS write and a whole TLS record read, so an
+  HTTPS upload that took longer than `write_ms` to drain, or a response whose 16 KiB records
+  arrived slower than `read_ms`, failed as `SANDHI_ERR_TIMEOUT` though the peer never stalled
+  (buffered requests, streams and downloads alike). Only the request's deadline is armed there.
+- **DNS (CLIENT-3):** with only IPv6 nameservers in `/etc/resolv.conf` (an IPv6-only network's
+  RDNSS, a container's IPv6 DNS) the repair of S4-10 asked 127.0.0.1 (1.14.0 asked 8.8.8.8).
+  Lookups now ask the first IPv6 nameserver over IPv6, for A and AAAA records. An IPv4
+  nameserver, wherever it is listed, is still asked first; a scoped link-local one
+  (`fe80::1%eth0`) is not used; one nameserver is asked, as before. Windows is unchanged (the
+  system resolver).
+- **server (SERVER-1):** `run_opts`, `run_tls` and `run_async` took their request buffer and
+  arenas from the global heap before binding and never gave them back: every start kept
+  `max_request` + 4 KiB (64 KiB at the default cap), a failed bind included, and 20 `run_async`
+  start/stop cycles kept 168 MB. A loop takes them once it is listening and gives them back on
+  every return, pooled workers included, and a restart with the same options reuses them; 20
+  cycles now keep 320 B, the stdlib's 16 B per bind (stdlib ask 7).
+- **server (SERVER-2):** `sandhi_server_send_response(_c)` sent `Content-Length` and the body on
+  a 1xx, 204 or 304 (a 304 said `Content-Length: 0`), and `sandhi_server_send_chunked_start`
+  labelled every status `OK` and sent `Transfer-Encoding` on those codes too. Neither is sent on
+  a 1xx, 204 or 304 now, and the chunked start carries the code's registered reason phrase
+  (`404 Not Found`; an unregistered code gets an empty one).
+- **server (SERVER-3):** header values were trimmed of SP but not HTAB, so
+  `Expect:<HTAB>100-continue` got no 100 Continue and `Transfer-Encoding:<HTAB>chunked` was
+  answered 501. The server's own reads take the RFC 9110 §5.5 field value;
+  `sandhi_server_find_header` keeps its documented value (roadmap 1.14.5).
+- **h2 (H2-1):** an upload waiting for flow-control window stalled when the server sent a
+  graceful `GOAWAY` (nginx rotating a connection after `keepalive_requests`, a Go or Envoy
+  drain), a 1xx (100 Continue, 103 Early Hints), or started its response before the upload
+  ended. The first build of the GOAWAY fix hung until `read_ms` / `total_ms` (1.14.0 failed at
+  once as `SANDHI_ERR_REMOTE`), and a 1xx mid-upload hung in every release. The whole body is
+  sent and the response read, for `sandhi_h2_request` and the `_auto` verbs; the lower-level
+  `sandhi_h2_request_send_a` goes on past the GOAWAY only (roadmap).
+- **h2 (H2-2):** `WINDOW_UPDATE` frames, repeated graceful `GOAWAY`s and DATA frames carrying
+  only padding did not count toward the 1,000-frame cap on frames that carry nothing, so a
+  server could keep a response open indefinitely. They count now, past the cap the request is
+  `SANDHI_ERR_PROTOCOL`, and `WINDOW_UPDATE`s that return window for the body you sent do not
+  count, so large uploads are unaffected.
+- **h2 (H2-3):** an `_auto` request with `total_ms` waiting for a shared connection could, in a
+  narrow race, wait out another request's whole exchange past its own deadline. The connection's
+  in-exchange flag is an admission ticket taken by compare-and-swap before its mutex; a request
+  without a deadline blocks as before (1 ms more when a deadline request got there first).
+- **h2 / pool (H2-4):** a promotion during a going-away connection's last exchange orphaned the
+  route's own connection, so S5-11's leak remained under concurrency. A replaced connection is
+  kept beside the route and reused by its next promotion, and `sandhi_http_pool_close` /
+  `_close_h2_conns` close those too and now free each h2 connection's HPACK table entries.
+- **h2 (H2-5):** h2 requests dropped a caller's `content-length` and sent none. A request with a
+  body, and every POST, PUT or PATCH, now sends the length of the body actually sent, as the
+  HTTP/1.1 path does.
+- **stream / download (STREAM-3):** when a chunked body turned malformed, the events (stream) or
+  bytes (download) decoded before the bad framing arrived or not depending on how the bytes
+  split across reads. They are delivered before the call ends `SANDHI_ERR_PROTOCOL`; a callback
+  or sink that stops at them ends `SANDHI_OK`, stopped.
+- **stream / download (STREAM-4):** a head repeating `Content-Length`, `Transfer-Encoding` or
+  `Host`, or carrying `Transfer-Encoding` with `Content-Length`, was framed by its first field (a
+  download could write 5 bytes of a response that also declared 100, and report OK). It ends
+  `SANDHI_ERR_PROTOCOL` with nothing delivered, as the buffered client does.
+- **rpc / mcp (RPC-2; S7-17's remainder):** a Streamable-HTTP server in its JSON-response mode
+  answers `sandhi_rpc_mcp_stream` with one `application/json` body, which went to the SSE parser
+  and was dropped: `SANDHI_OK`, no events, the result lost. The callback now gets the body as one
+  event (named `message`, its data the whole body, no id, retry unset) once the body has ended,
+  bounded by `max_response_bytes` (the endpoint's registered options, else 256 KiB; a longer body
+  is `SANDHI_ERR_PROTOCOL`); an empty body (a 202) is no event. The general `sandhi_http_stream*`
+  verbs are unchanged.
+- **rpc (RPC-1):** registry matching compared unlike units, so a scheme-only catch-all such as
+  `"https://"` outranked every endpoint registered as a URL and replaced a pinned endpoint's
+  policy and options. A URL registration always outranks a catch-all now, and among URL
+  registrations the longer path wins.
+- **rpc (RPC-4):** a policy registered for a broader endpoint overrode the one carried in a more
+  specific endpoint's registered options. The most specific registration wins; a policy for the
+  same or a deeper endpoint still beats the options' policy, and options without one take the
+  broader endpoint's.
+- **mcp (RPC-3):** a unary call answered with an event stream whose error event has `"id": null`
+  (JSON-RPC 2.0 §5) was `SANDHI_ERR_PROTOCOL` with the server's message lost; it is
+  `SANDHI_ERR_REMOTE` with the message, as the same answer in a JSON body is. A stream with no
+  response to the request is PROTOCOL and keeps the raw body and status
+  (`sandhi_rpc_body`, `_body_len`, `_http_status`); running out of memory while reading the
+  stream is `SANDHI_ERR_INTERNAL`.
+- **discovery (RPC-5):** each daimon lookup took about 18 KB of the resolver's allocator for
+  good, so a resolver built in a fixed arena stopped answering after a handful of lookups. The
+  HTTP exchange and parse run in per-lookup scratch given back before the lookup returns; the
+  resolver's allocator keeps only the returned service (about 48 B; S7-20).
+- **json (RPC-6):** the new overflow bound read `-9223372036854775808` (i64::MIN, which
+  `sandhi_json_add_int` writes) as 0. It reads as itself; values outside the i64 range still
+  read 0.
+- **tests:** the rpc, discovery and stream suites' stub servers waited in `accept()` for a stop
+  flag that macOS and Windows never deliver there (they ignore `SO_RCVTIMEO` on accept), so the
+  rpc and discovery suites hung on Windows. They wait for readiness first. The discovery
+  shared-bind row skips its `SO_REUSEADDR` half on Windows, where the stdlib's `sock_reuse` is
+  `SO_EXCLUSIVEADDRUSE`.
+
+**Found by the second review** (ids `R3-*`, and the reviewers' side-notes). Fixes to
+behaviour 1.14.0 shipped come first; the rest repaired regressions earlier 1.14.1 work
+introduced, which never shipped.
+
+- **http: a response head ends at its first empty line** (R3-CLIENT-1), whether that line
+  is a bare LF or CRLF, in the buffered client (pooled or not), the stream and the download.
+  Through 1.14.0 the buffered client took the first CRLFCRLF anywhere before any LFLF, and
+  its keep-alive framing read and parser could disagree, so a server using bare-LF line ends
+  (or CRLF lines closed by a bare-LF blank line) whose body held CRLFCRLF got `SANDHI_OK`
+  with the start of the body cut off, or a wait for bytes never sent (PROTOCOL at close,
+  TIMEOUT on a pooled conn); bare-LF lines closed by a CRLF blank line ended no head at all.
+- **resolve / tls: a rooted host name resolves** (R3-CLIENT-2). `svc.ns.svc.cluster.local.`
+  (the trailing dot is the DNS root) is asked as the name without the dot; through 1.14.0 no
+  query was sent and the request failed `SANDHI_ERR_DISCOVERY` at once. The TLS server name
+  (SNI), the certificate check and the session-cache key drop the dot too (RFC 6066 §3; before,
+  `localhost.` went out as the server name); the Host header and the pool route key keep the
+  URL's spelling. The mDNS resolver asks `x.local.` as `x.local` (it built `x.local..local`).
+- **pool: `sandhi_http_pool_close` allocates nothing** (R3-CLIENT-3). Through 1.14.0 every call
+  kept about 300 B of global heap (600 B once an h2 conn had been pooled), even for an empty
+  pool, and a pool reused after a close re-made each route's key and list, and on HTTP/2 each
+  route's connection, tables and lock, at its next use. Routes now keep their storage across a
+  close, and the h2 connection an `_auto` promotion built stays retired in its route for the
+  next promotion to reuse; a connection stored with `sandhi_http_pool_put_h2` is let go of (the
+  pool keeps no reference to caller memory). A conn put back while a close runs may stay pooled.
+- **http: requests list `TE` in `Connection`**, as RFC 9110 §10.1.4 requires of a sender of
+  `TE`: `Connection: TE` on a kept-alive request, `Connection: close, TE` otherwise. Since
+  0.9.7 requests carried `TE: trailers` (or the caller's `TE`) with a `Connection` that did not
+  name it (none at all on a pooled request).
+- **conn: a plaintext read or write a signal interrupts (EINTR) is made again**, within what is
+  left of `read_ms` / `write_ms` and `total_ms`: the buffered client, streams, downloads, h2 and
+  `sandhi_conn_recv_all(_deadline)` / `sandhi_conn_send_all`. Through 1.14.0 it failed as
+  `SANDHI_ERR_CONNECT` (or -1). On Linux any signal handler interrupts a socket call that has
+  `SO_RCVTIMEO` / `SO_SNDTIMEO`, which sandhi sets for every timeout.
+- **headers: an obs-fold line is unfolded** into the field before it (RFC 9112 §5.2), in
+  response heads, chunked trailers and `sandhi_headers_parse(_a)`; a response head that opens
+  with a fold line is `SANDHI_ERR_PROTOCOL`. Through 1.14.0 a fold line was kept as a field of
+  its own whose name began with a space, which the duplicate and Content-Length /
+  Transfer-Encoding checks never saw (`Content-Length: 5` folded onto ` 6` was framed at 5).
+- **h2: a response field value with a space or tab at either end is malformed** (RFC 9113
+  §8.2.1): the request fails `SANDHI_ERR_PROTOCOL` and the conn is retired. Through 1.14.0 such
+  a response was `SANDHI_OK` with the whitespace kept.
+- **h2: a request whose header name could not be lowercased in the allocator went out without
+  that header.** It now fails whole as `SANDHI_ERR_INTERNAL` with nothing sent, as HTTP/1.1
+  does, and every other allocation failure while building an h2 request is `INTERNAL` too (it
+  was PROTOCOL).
+- **h2: the manual verbs run on the connection's own timeouts.** `sandhi_h2_request_a` /
+  `sandhi_h2_request_send_a` on a connection an `_auto` request had used ran with the socket
+  timeouts that request left (under `total_ms`, whatever its deadline had left), so they could
+  time out early. They first set the socket back to the `read_ms` / `write_ms` of the request
+  that promoted the connection, or to none for a connection you built.
+- **server: a request of exactly `max_request` bytes is served.** Since the cap arrived in
+  1.9.4 every serve loop answered it 413 (each read stopped one byte short, for the NUL); each
+  request buffer is one byte longer now.
+- **server: a request whose final transfer coding is not `chunked`, applied once** (`chunked,
+  gzip`, `gzip`, `chunked, chunked`, an empty list) **is answered 400 and closed**, as RFC 9112
+  §6.3 requires: its body cannot be framed. Since 1.9.4 it was 501. A coding the server cannot
+  decode beneath a final `chunked` (`gzip, chunked`) is still 501.
+- **server: over HTTPS `idle_ms` bounds a silent peer without capping a slow one**
+  (R3-SERVER-1). The first build of S2-05's fix armed `now + idle_ms` as the deadline of every
+  whole TLS record and of the whole handshake, so a slow upload that never paused was closed
+  with no answer (1.14.0 and plaintext answered it). The server now waits for the socket, up to
+  `idle_ms`, before the handshake and before each read of a request, and arms only `request_ms`
+  for the TLS call: a peer silent for `idle_ms` is dropped, a slow live one is bounded by
+  `request_ms` alone. The refusal drain likewise ends after 100 ms of quiet and reads each
+  record within its 1 s.
+- **pool / h2: a close could drop a connection stored meanwhile** (S3-14, its first fix): it
+  cleared the h2 map a second time after waiting out an in-flight exchange, dropping, still
+  open, a conn another thread stored meanwhile. It no longer clears the map.
+- **h2: a conn that failed mid-upload after the answer began read `SANDHI_ERR_CONNECT`**
+  (R3-H2-1, from H2-1's body fix), so a `_retry` verb sent the PUT again; it is
+  `SANDHI_ERR_PROTOCOL` again, as 1.14.0 and the same failure after the body report.
+- **stream: an SSE event whose data is exactly `max_response_bytes` long is delivered**
+  (R3-STREAM-1); the data buffer counted each line's LF against the cap.
+- **rpc: a policy set on registered options covers the endpoint's sub-tree.** A call carries
+  the policy of the most specific registration above its URL that has one, registered or set
+  on that endpoint's options (the registered one wins at one endpoint); a deeper options
+  registration with no policy keeps the broader pin rather than dropping it to a catch-all or
+  to none. A sub-path takes another policy only from a more specific one
+  (`sandhi_tls_policy_new_default()` for the system trust store).
+- **docs:** the redirects guide said stripped `Authorization` / `Cookie` /
+  `Proxy-Authorization` come back when a chain returns to the original authority; they never
+  have, and the guide says so.
+- **CI and tests:** the security scan allows the read-only `/etc/hosts` lookup by name (it
+  failed every push); the mDNS shared-bind row runs on Linux only (XNU refuses that bind); the
+  request-OOM sweep samples fewer sizes on Windows, where a refused loopback connect takes
+  about 2 s; every suite's fixed listener ports moved below 32768, outside Linux's ephemeral
+  range, where a TIME_WAIT from the suite's own connections could make a row skip;
+  `programs/_server_body_cap_probe.cyr` expects the decoded chunked body (its body check never
+  fired: `strstr` returns an index) and `_dup_prevention_probe.cyr` the new `Connection` line.
+
+**Found by the third review** (ids `R5-*`). Fixes to behaviour 1.14.0 shipped come first;
+the rest repaired regressions earlier 1.14.1 work introduced, which never shipped.
+
+- **http, stream, download, MCP: a response head the allocator could not hold whole was used
+  as if whole** (R5-STREAM-1). When a fixed `_a` arena ran out partway through a head, the
+  parser returned the fields before the one that did not fit (a field whose entry could not
+  be stored was skipped and parsing went on), and the body was framed without the
+  Transfer-Encoding, Content-Length or Content-Type after it, with `SANDHI_OK`: a download
+  wrote the raw chunk framing to its sink, an SSE stream read chunk-size lines as event data,
+  an MCP stream dropped its JSON answer, `sandhi_http_get_a` returned the chunk framing as its
+  body. Such a head is now `SANDHI_ERR_INTERNAL` on every path (buffered, pooled, stream, MCP
+  stream, download, each redirect hop). The buffered client was affected through 1.14.0; the
+  stream and download since this release moved their buffers off `a`. `sandhi_headers_parse` /
+  `_a` return 0 when the allocator cannot hold the whole block (they returned the fields
+  parsed so far).
+- **http: a Content-Length near 2^63 no longer overflows the length checks.**
+  `sandhi_http_response_parse` returns the bytes present (it returned INTERNAL), and the
+  buffered verbs refuse such a response at once as over `max_response_bytes`, with the
+  declared length in the message (they read on until the peer closed, or until a timeout).
+- **net: an IPv4 literal with a leading zero is a name.** `sandhi_net_parse_ipv4` composes the
+  stdlib's strict `net_parse_ipv4`, so `010.0.0.1` is no longer dialled as 10.0.0.1 while the
+  stdlib's TLS host check took it for a DNS name (and `inet_aton`-style parsers read `010` as
+  octal 8: a parser differential for any consumer allowlist).
+- **server: `sandhi_server_send_chunk` with a length of 0 sends nothing** (R5-SERVER-1), as does a
+  negative length; only `sandhi_server_send_chunked_end` ends a chunked body. Through 1.14.0 an
+  empty piece wrote `0\r\n\r\n`, the last-chunk, so a client ended the body there while every
+  later call still returned 0. A handler that ended its stream with `send_chunk(cfd, p, 0)`
+  must call `send_chunked_end`.
+- **server: a `Host` value that is not `host[:port]` is answered 400** (R5-SERVER-2), on every
+  loop, plaintext and TLS (RFC 9110 §7.2, RFC 9112 §3.2): a space, `/` or `@` in it, a control
+  or non-ASCII byte, a port that is not digits, a malformed `[...]` literal. An empty Host,
+  names and IPv4 addresses (with `%HH` and a trailing dot), bracketed IPv6 (a `%25` zone
+  included) and IPvFuture literals, each with an optional `:port`, are served. A client sends
+  an internationalized name in its `xn--` form.
+- **server: the routers route an absolute-form target by its path** (R5-SERVER-3): `GET
+  http://host/x HTTP/1.1`, which RFC 9112 §3.2.2 says a server MUST accept, routes as `/x`
+  (`http://host` as `/`, `http://host?q=1` as `/?q=1`; the scheme in any case). It was 404. An
+  authority with userinfo, or one that is not a host with an optional port, is 400.
+  `sandhi_server_get_path` still returns the target as written.
+- **rpc: equivalent spellings of an endpoint match** (R5-RPC-1, S7-19's remainder): a host
+  with a trailing dot (`https://grid.example.com./…`, which 1.14.1 resolves and checks against
+  the certificate without the dot, so it would otherwise have connected unpinned), a
+  scheme-only catch-all (`"https://"`, `"http://"`) in any case (an `HTTPS://` call escaped the
+  catch-all's policy and options), and an IPv6 literal written another way (`[0::1]` is
+  `[::1]`); registering either spelling replaces the other. The `sandhi_rpc_set_default_options`
+  docs say that a policy or pool set on the options is kept by pointer and must stay valid
+  while the options are registered.
+- **h2: the manual verbs over TLS report the connection's own timeout as
+  `SANDHI_ERR_TIMEOUT`** (S3-09 / S5-07's remainder) on a connection an `_auto` request
+  promoted, as the `_auto` path and plaintext do (1.14.0: PROTOCOL; the first restore of the
+  own timeouts in this release: CONNECT).
+- **conn: the low-level helpers' timeout contract is documented** (R5-CLIENT-2; see R7-CLIENT-1
+  below): without a deadline `sandhi_conn_send_all` / `_recv_all` bound each send / recv by the
+  socket's `SO_SNDTIMEO` / `SO_RCVTIMEO`, and on plaintext restart one a signal interrupts with
+  the whole timeout (as TEMP_FAILURE_RETRY does); a deadline passed to `_recv_all_deadline` is
+  never stretched.
+- **http: obs-fold unfolding is linear again** (R5-CLIENT-1). The unfolding added in this
+  release copied a field's whole value for every fold line (about 512 MB of heap for one
+  64 KB head through `sandhi_http_get`, 4 GB for a 256 KB download or stream head); a field's
+  fold lines are joined in one allocation now (that GET keeps 180 KB).
+- **pool / h2: `sandhi_http_pool_close` allocates nothing from its first call on:** the spare
+  list a promoted route needs is made when the promotion installs its connection.
+- **server: the agnos HTTPS refusal drain ends after 100 ms of quiet**, as on the other
+  targets (it waited the drain's whole second there, having no poll), and the `request_ms`
+  wording over TLS is exact: closed without an HTTP answer, with a TLS close_notify when the
+  budget ran out between reads.
+- **tests:** a timing row bounds `write_ms` as the client's own open arms it (a TLS conn whose
+  send buffer is held small, ending TIMEOUT in under 2.5 s); before it, an open-path send
+  timeout armed 20 times too long passed every suite.
+
+**Found by the fourth review** (ids `R7-*`). Fixes to behaviour 1.14.0 shipped come first;
+the last repaired a regression earlier 1.14.1 work introduced, which never shipped.
+
+- **conn: `sandhi_conn_recv_all_deadline` ends at its deadline on a plaintext connection**
+  (R7-CLIENT-1, R7-CROSS-1). Since 0.7.3 the deadline was checked only before each read, and a
+  read in progress ran to the socket's `SO_RCVTIMEO`: on a connection without one
+  (`sandhi_conn_open`, or `sandhi_conn_open_timed` with `read_ms` 0) a silent peer held the
+  call for as long as it chose, and an EOF after the deadline came back as success; with one,
+  the call overran the deadline by up to that timeout. Each plaintext read now waits for the
+  socket up to the deadline (no socket setting is touched), and the call ends at the deadline
+  with `-EAGAIN` and the bytes read so far NUL-terminated. So under a deadline a shorter
+  `SO_RCVTIMEO` no longer ends a silent wait, as over TLS: pass the sooner of the two as the
+  deadline. On agnos, which has no poll, the 1.14.0 behaviour stands.
+- **http: malformed chunk framing is `SANDHI_ERR_PROTOCOL` on the buffered and pooled
+  client** (R7-CLIENT-2). A chunk size with no hex digit, or over 0x7FFFFFFF, read
+  `SANDHI_ERR_CONNECT`, so `sandhi_http_get_retry` / `head_retry` / `put_retry` /
+  `delete_retry` sent the request again (three times in all by default). The parser,
+  `sandhi_http_stream` and the download already said PROTOCOL. The connection is closed, not
+  pooled.
+- **http: a well-formed chunked body the request's allocator cannot hold is
+  `SANDHI_ERR_INTERNAL`** (R7-CLIENT-3), as the same body under Content-Length has been since
+  1.9.10. It read PROTOCOL, a malformed response.
+- **h2: request header values go out without leading or trailing whitespace** (R7-H2-2). They
+  were sent as given (a cookie joined as `a=b; c=d; `, a token read as ` Bearer abc`), which
+  RFC 9113 §8.2.1 forbids: servers built on nghttp2 (checked with libnghttp2 1.71) drop such a
+  field silently, so a `Cookie` or `Authorization` never arrived, and refuse a request whose
+  `TE` is ` trailers ` with RST_STREAM. A value is trimmed of leading and trailing spaces and
+  tabs, as an HTTP/1.1 server reads it; whitespace inside it is kept, and a value of only
+  whitespace goes out empty. A `TE: trailers` you set goes out as exactly `trailers`.
+  Trimming a value with trailing whitespace copies it into the request's allocator; when that
+  runs out the request fails as `SANDHI_ERR_INTERNAL` and nothing is sent.
+- **docs: a read or write a signal interrupts is made again on plaintext only** (R7-CLIENT-4,
+  R7-CROSS-2). The timeouts guide and the conn helpers' docs, as the third review's repairs
+  left them, said such a call is made again on any connection. Over TLS without `total_ms`
+  the stdlib's native TLS layer fails it instead: an HTTP request, stream or download ends
+  `SANDHI_ERR_CONNECT` (which the `_retry` verbs retry), and `sandhi_conn_send_all` /
+  `_recv_all` return -1 with the session over (stdlib ask 10). With `total_ms`, or a deadline
+  on `sandhi_conn_recv_all_deadline`, the TLS layer waits on the socket itself and the call
+  survives the signal. On Linux any signal interrupts a socket call that has a timeout, a stop
+  and continue (job control, a debugger) included.
+- **pool / h2: one HTTP/2 connection stored in two pools no longer breaks the first pool**
+  (R7-H2-1). A store reused the key the connection had recorded, so a connection put into a
+  second pool (one `sandhi_http_pool_take_h2` handed out, say) keyed the first pool's route
+  with the second pool's key record: once the second pool was closed and its arena reset, the
+  first pool's `take_h2` missed its live connection and its `sandhi_http_pool_close` crashed,
+  and with both pools on the global heap they shared one spare list under two locks, so
+  concurrent use could hang. Each pool keys a route with its own record again, as 1.14.0 did,
+  and a connection an `_auto` promotion built is kept and revived only by the route, in the
+  pool, that built it; another pool storing it uses it while it is live and lets it go at its
+  close. A connection stored in two pools is still one connection: closing either pool closes
+  it (`docs/guides/connection-pool.md`).
+
+**Found by the fifth review** (ids `R9-*`), each in behaviour 1.14.0 shipped, with what was
+found beside them:
+
+- **http, stream, download: a TLS handshake that fails on its connection is
+  `SANDHI_ERR_CONNECT` or `SANDHI_ERR_TIMEOUT`, not `SANDHI_ERR_TLS`** (R9-CLIENT-1). Every failed
+  handshake read TLS, which the `_retry` verbs do not retry: a server that closed or reset the
+  connection mid-handshake; a server that accepted but never answered the ClientHello, when
+  `read_ms` fired with no `total_ms` (the timeouts guide promises TIMEOUT there); a signal
+  during a handshake read (on Linux any signal, a stop and continue included, while
+  `read_ms` / `write_ms` is set). On the native backend a failed handshake is now classified by
+  the failure the TLS layer recorded: a socket failure is CONNECT, or TIMEOUT once the
+  handshake has lasted the sooner of `read_ms` and `write_ms`, and both are retried; a
+  certificate, name, alert, protocol or policy refusal stays TLS. `sandhi_conn_last_open_err()`
+  says `SANDHI_CONN_OPEN_CONNECT` / `_TIMEOUT` the same way. A pooled `_auto` request whose
+  handshake times out reports TIMEOUT at once, instead of making a second (HTTP/1.1)
+  handshake and failing TLS. The deprecated libssl backend still reports TLS.
+- **DNS: a lookup a signal interrupts goes on** (R9-CROSS-1). Since 1.14.0 armed the lookup's
+  receive timeout, any signal on Linux (a stop and continue included) interrupts its wait for
+  the reply, and an interruption ended the try: two in one lookup (or one after a lost query)
+  failed a request by name with `SANDHI_ERR_DISCOVERY`. The read, and a send of the query, are
+  made again within the lookup's time, which neither stretches.
+- **discovery: an mDNS lookup a signal interrupts goes on** within its 500 ms window, where it
+  ended as a miss (since 1.5.5 / 1.6.12), and each read waits only what is left of the window:
+  a datagram that was not the answer, arriving late, let a lookup run up to 500 ms long.
+- **stream: a `max_response_bytes` of the largest value streams** (a "no limit"). A cap within
+  16 KiB of 2^63 overflowed the stream buffers and the SSE parser, so the first event ended the
+  stream PROTOCOL; a stream's cap is held to 2^62.
+- **docs:** the timeouts guide says what a signal does to each phase (the connect's wait,
+  which a signal handler fails as CONNECT, is a stdlib limit; stdlib ask 10), and the getting
+  started guide that `SANDHI_ERR_TLS` is a TLS-layer refusal.
+
+**Found by the sixth review** (ids `R11-*`), both in behaviour 1.14.0 shipped:
+
+- **http, stream, download, MCP, h2: a TLS refusal after the handshake is `SANDHI_ERR_TLS`, not
+  `SANDHI_ERR_CONNECT`** (R11-TLS-1). A TLS 1.3 server that requires a client certificate
+  refuses a client that sends none, or one it does not trust, after the client's handshake has
+  completed, so its fatal alert (`certificate_required`, `bad_certificate`) is the client's
+  first read. That read, like any read the TLS layer refused, was CONNECT on every client path,
+  and the `_retry` verbs made all their attempts, each a full handshake into the same refusal.
+  On the native backend a failed read is now classified by what the TLS layer recorded, as a
+  failed handshake is: an alert, a record or message that breaks TLS, or the TLS layer out of
+  memory is TLS, on the buffered and pooled requests, streams, downloads, MCP streams and h2
+  (`_auto` and the manual verbs). A read whose connection failed (a reset, a close with no
+  close_notify) stays CONNECT, or TIMEOUT once it lasted its timeout. A refusal on a reused
+  pooled connection before any of the response is still sent once more on a fresh connection,
+  as one the server closed is. `sandhi_conn_recv` keeps its -1, and the deprecated libssl
+  backend still reports CONNECT. A refusal whose reset beats the request's write still reads
+  CONNECT (stdlib ask 12).
+- **docs: the timeouts guide no longer says a tight `connect_ms` makes a DNS black hole fail
+  fast** (R11-LOOKUP-1). `connect_ms` bounds only the TCP connect. A name whose nameserver never
+  answers costs the lookup's own 5 s per address family (A, then AAAA: about 10 s, then
+  `SANDHI_ERR_DISCOVERY`) unless `total_ms` is sooner; on Windows, the system resolver's own
+  timing. The guide now says so where `total_ms` bounds the lookup and in its long-polling
+  advice, and the TLS policy and HTTP/2 guides say how a client-certificate refusal reads.
+
+**Found by the seventh review** (ids `R13-*`); the fixes were not reviewed again:
+
+- **pool: a pooled HTTPS keep-alive connection that the server closed, or wrote on, while it
+  sat idle is no longer handed out again** (R13-TLSREAD-1). The take has never checked an idle
+  TLS connection; 1.14.0 added the check for plaintext only. A `POST` on a connection the
+  server had closed while idle (close_notify, then FIN) failed `SANDHI_ERR_CONNECT`, because
+  the stale-connection re-send covers only idempotent requests or ones nothing of which was
+  sent. sandhi's own TLS server closes idle connections at 30 s while the pool keeps them
+  90 s, so an HTTPS `POST` to it 30-90 s after the previous request failed. Also, a `408` a
+  server sent when its idle timeout ran out was returned as the next request's answer
+  (`SANDHI_OK`, status 408), for a request the server never saw. The take now closes an idle
+  TLS connection whose socket has something to read, as it already did a plaintext one, and
+  the request goes out on a new connection. A TLS 1.3 session ticket or key update that
+  arrives on an idle connection costs one new handshake.
+- **h2 `_auto` / `_retry` with a pool over HTTPS: a name that does not resolve is looked up
+  once, not twice** (R13-CROSS-1). When the HTTP/2 promotion's lookup failed, the request fell
+  through to the HTTP/1.1 path, which asked the same nameserver again: a nameserver that never
+  answers took about 20 s, not the ~10 s the timeouts guide states, and the `_retry` verbs paid
+  that on every attempt. The promotion's `SANDHI_ERR_DISCOVERY` is now returned at once, as its
+  `SANDHI_ERR_TIMEOUT` already was (1.14.0 did the same).
+- **docs:** the TLS policy and HTTP/2 guides say a TLS refusal on a read is `SANDHI_ERR_TLS` on
+  the native backend only; the deprecated libssl backend still reports `SANDHI_ERR_CONNECT`
+  (R13-CROSS-2).
+
+### Changed
+
+- **Struct sizes:** `SANDHI_REQCTX_SIZE` 56 → 64 (`+56 DEADLINE`); `SANDHI_POOL_STRUCT_SIZE`
+  56 → 64 (`+56 SWEPT`); `SANDHI_H2_CONN_STRUCT_SIZE` 144 → 200 (`+144 EXCH_WRITE_MS`,
+  `+152 ENC_UPDATE`, `+160 ROUTE_KEY`, `+168 MAGIC`, `+176 IN_EXCH`, and two private
+  slots at +184 / +192 for the connection's own read and write timeouts);
+  `SANDHI_POOL_WORKER_ARG_SIZE` 48 → 72 and `SANDHI_POOL_TLS_WORKER_ARG_SIZE` 80 → 104 (each
+  server's `max_request`, `request_ms` and arena size); `run_async`'s per-connection arg
+  40 → 64; the stream buffer header 24 → 40 (`SANDHI_SB_OFF_SIZE`, `_ALLOC`; it grows toward
+  `SANDHI_SB_OFF_CAP`); the download hop 56 → 64 (`SANDHI_DL_HOP_DEADLINE`;
+  `SANDHI_DL_HOP_CLEN` is -1 when absent). The server's request buffers are
+  `max_request` + 1 bytes (the NUL after a request of exactly the cap).
+- **Contracts:** `sandhi_headers_add` / `_set(_a)` return -1 for a name that is not a token;
+  the `sandhi_headers_*` readers and the `sandhi_rpc_*` result accessors accept 0;
+  `sandhi_json_get_int` returns 0 on overflow; `sandhi_rpc_mcp_result_raw` returns raw JSON
+  (a string keeps its quotes); a WebDriver error is read only from a non-2xx response;
+  `sandhi_hpack_table_add_a` returns -1 on OOM; `sandhi_session_cache_store` owns every
+  session handed to it; `sandhi_conn_recv_all_deadline` ends by its deadline on either
+  transport (a plaintext read waits for the socket up to it) and returns -EAGAIN when it does; the `_c` server senders and `sandhi_server_conn_write`
+  return -errno (plaintext) or `TLS_ERR_*` (TLS) instead of -1; a failed plaintext conn
+  record is `SANDHI_ERR_CONNECT`; `sandhi_headers_parse(_a)` unfolds an obs-fold line into
+  the field before it (RFC 9112 §5.2) and leaves out a fold before the first field;
+  `sandhi_conn_send_all` and `sandhi_conn_recv_all(_deadline)` retry a plaintext read or
+  write a signal interrupted (EINTR); `sandhi_conn_last_open_err()` reports a native TLS
+  handshake that failed on its connection as `SANDHI_CONN_OPEN_CONNECT`, or
+  `SANDHI_CONN_OPEN_TIMEOUT` once it lasted its timeout (it was `SANDHI_CONN_OPEN_TLS`).
+- **CI:** the five new suites run on Linux, macOS and Windows and in the release workflow;
+  `CLAUDE.md`'s suite lists follow.
+
+### Not fixed here
+
+- **Twelve stdlib verbs** sandhi must not reimplement, filed together as
+  [`issues/2026-12-07-stdlib-asks-from-the-1-14-1-audit.md`](docs/development/issues/2026-12-07-stdlib-asks-from-the-1-14-1-audit.md):
+  a Windows DNS lookup with a deadline (S4-25: `total_ms` does not bound DNS there);
+  public `net_conf_scan` / `net_is_localhost` (with an IPv6 nameserver mode) and an IPv6 text
+  parser; a timed lock (the h2 shared-connection wait then blocks instead of polling); an
+  allocation-failure hook for `fl_alloc` and `vec` (a regression row for S5-19(b)); an
+  atomic `thread_local_alloc`; an inactivity timeout for native TLS I/O beside its deadline
+  (so `read_ms` / `write_ms` apply over TLS under `total_ms` too); a `sock_bind` that
+  allocates nothing (16 B a bind); an arena that can give its memory back; getters for a
+  socket's `SO_RCVTIMEO` / `SO_SNDTIMEO`; native TLS reads and writes, and a non-blocking
+  connect, that retry a call a signal interrupts (today an HTTPS request with `read_ms` and
+  no `total_ms` fails CONNECT when the process is stopped and continued); and a hashmap lookup that returns the stored key
+  (the h2 pool reads it through the private `_map_lookup` meanwhile); and a TLS write that
+  fails without losing the alert the peer sent before resetting (a TLS 1.3 client-certificate
+  refusal then reads TLS).
+- **The rest of the narrowed findings** are roadmap 1.14.5: `run_async` cooperative I/O
+  (S2-06), emptied pool routes (S3-16), the daimon register / deregister bounds (S7-11),
+  constructor-time pin validation (S6-17), a libssl trust-store probe row (S6-03), a unary
+  MCP call on a stream the server keeps open, the mDNS lookup socket beside the system
+  responder, `sandhi_server_find_header` returning the RFC 9110 field value (SERVER-3), the
+  pooled servers' per-start records (SERVER-1), a TLS failure under a deadline that reads as
+  a timeout, a TLS handshake reset after lasting its timeout that reads as one too, TLS
+  refusals the client cannot read yet (behind a reset, on a write), h2 response-side memory
+  exhaustion that reads as PROTOCOL, a manual h2 verb's timeout on a TLS connection the caller
+  built (CONNECT), a redirect whose `Location` the
+  allocator cannot resolve (left unfollowed), URL host bytes a server must refuse, and an
+  optional 408 over TLS; and, held for a
+  consumer ask, an SSE data-length accessor (S6-14), a send for the lower-level h2 pair that
+  carries the response reader (H2-1 / H2-2 there), a per-lookup discovery allocator (S7-20)
+  and a wait for a pooled server's workers after a stop (S2-10).
+
+### Verification
+
+- **5,238 assertions** on Linux, all passing: sandhi 1,122, h2 1,794, alloc 622, rpc 329,
+  server 264, client 551, h2_live 227, stream 265, discovery 63, raw include 1 (each suite in
+  its own network namespace). Under wine (Windows PE builds) 5,148 (1,106 / 1,792 / 621 / 315
+  / 258 / 524 / 227 / 256 / 49: rows that need fork, signals or AF_UNIX skip there); as aarch64
+  under qemu 5,237, all passing.
+- `cyrius fuzz` 14/14, plain and `--poison=ab`; `programs-compile-check`, `surface-link-check`,
+  lint, fmt and vet clean; the smoke builds (DCE, libssl, aarch64) and the live gates pass, with
+  `lib/` re-resolved from empty (`rm -rf lib && cyrius deps`).
+- All five dist bundles regenerated with `cyrius distlib --all` (a second run changes nothing).
+  `.deps` leaf sets: `-discovery` and `-rpc` gain `thread`; `-server` gains `sigil` and drops
+  `vec`; `-tls` drops `vec`; the full bundle's set is unchanged.
+
 ## [1.14.0] — 2026-12-07
 
 **Pin → cyrius 6.7.18, and the eight sandhi defects consumers filed between 2026-11-02 and

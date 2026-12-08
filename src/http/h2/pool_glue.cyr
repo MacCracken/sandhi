@@ -46,13 +46,108 @@ fn sandhi_http_pool_take_h2(pool, host, port, tls): i64 {
     return h2c;
 }
 
-# The map key a route's entry already has, when its conn `prior` recorded it
-# and it is this route's (`kb`), so a replacement reuses it; else 0.
-fn _h2_pool_known_key(prior, kb): i64 {
-    if (prior == 0) { return 0; }
-    var k = _h2_conn_route_key(prior);
-    if (k == 0 || streq(k, kb) == 0) { return 0; }
-    return k;
+# The key the h2 map `h2m` holds for the route `kb`: the record the pool made
+# for the route (`_h2_route_key_new`), kept for the pool's life (a route a
+# pool close left without a conn keeps it, `_h2_route_close`), so a store
+# reuses it; 0 for a route the map does not hold. The caller holds the pool's
+# lock. 1.14.1 — through the fourth cut of 1.14.1 a store reused the key the
+# route's conn had recorded when its string matched, and a conn stored in two
+# pools had recorded the other pool's: the route's entry and spare list then
+# lived in that pool's allocator, so once that was reset the route's take
+# missed its live conn and the pool's close faulted (R7-H2-1).
+fn _h2_pool_entry_key(h2m, kb): i64 {
+    var ep = _map_lookup(h2m, kb);
+    if (ep == 0) { return 0; }
+    return load64(ep);
+}
+
+# 1 when the promotion of the route keyed `key` built `c`: only that route,
+# in that pool, keeps it as a spare and revives it. The key `c` recorded is
+# compared, never read through (it may be another pool's, from an allocator
+# since reset). 1.14.1 — through the fourth cut of 1.14.1 any pool storing a
+# conn a promotion built kept and revived it, so one stored in two pools was
+# revived by both, and either one's close shut the other's revived conn
+# (R7-H2-1).
+fn _h2_conn_home(c, key): bool {
+    if (c == 0 || key == 0 || _h2_conn_owned(c) == 0) { return false; }
+    if (_h2_conn_route_key(c) != key) { return false; }
+    return true;
+}
+
+# A new route's key for the h2 map (`kb`, built by
+# `_sandhi_pool_route_key_into`), in a record from the pool's allocator: at
+# +0 the route's spare conns (`_h2_route_keep_spare`; a vec, 0 until a conn
+# the route's promotion built is first stored, `_h2_route_spares_room`),
+# and the key's characters from +8. The key is the record + 8, so its spares
+# are at key - 8. 0 on OOM. 1.14.1
+fn _h2_route_key_new(pool, kb): i64 {
+    var n = strlen(kb);
+    var rec = alloc_via(_sandhi_pool_alloc(pool), 8 + n + 1);
+    if (rec == 0) { return 0; }
+    store64(rec, 0);
+    memcpy(rec + 8, kb, n + 1);
+    return rec + 8;
+}
+
+# Room in the spare list of the route keyed `key` for `k` more conns, from
+# the pool's allocator, the list made first when the route has none. Made
+# when a conn the route's promotion built is stored, so that keeping it
+# as a spare later, as the pool's close does (`_h2_route_close`), takes no
+# memory. The caller holds the pool's lock. 0, or -1 when memory ran out.
+# 1.14.1 — through the third cut of 1.14.1 a promoted route's first close
+# made the list: 152 B a route, so that close was not free.
+fn _h2_route_spares_room(pool, key, k): i64 {
+    var a = _sandhi_pool_alloc(pool);
+    var v = load64(key - 8);
+    if (v == 0) {
+        v = vec_new_a(a);
+        if (v == 0) { return 0 - 1; }
+        store64(key - 8, v);
+    }
+    var n = vec_len(v);
+    var r = 0;
+    # A push past the capacity grows the list; the pushes are then taken back.
+    while (r == 0 && vec_cap(v) - n < k) { r = vec_push_a(a, v, 0); }
+    vec_truncate(v, n);
+    return r;
+}
+
+# Keep the conn `c` the route keyed `key` (`_h2_route_key_new`) built
+# (`_h2_conn_home`), which a promotion (or a put) replaced as the route's
+# conn, as one of the route's spares, for a later promotion to revive once it
+# is retired (`_h2_route_take_spare`). The caller holds the pool's lock. 0, or
+# -1 when memory ran out (it is then not kept); with the room
+# `_h2_route_spares_room` made, it takes no memory. 1.14.1
+fn _h2_route_keep_spare(pool, key, c): i64 {
+    var v = load64(key - 8);
+    if (v == 0) {
+        v = vec_new_a(_sandhi_pool_alloc(pool));
+        if (v == 0) { return 0 - 1; }
+        store64(key - 8, v);
+    }
+    if (vec_find(v, c) >= 0) { return 0; }
+    return vec_push_a(_sandhi_pool_alloc(pool), v, c);
+}
+
+# Take one of the spares of the route keyed `key`, other than its conn in
+# the map `cur`, that is retired and that no exchange holds or is being
+# admitted to, off the route's list: the conn, or 0. The caller holds the
+# pool's lock. 1.14.1
+fn _h2_route_take_spare(key, cur): i64 {
+    var v = load64(key - 8);
+    if (v == 0) { return 0; }
+    var n = vec_len(v);
+    var i = 0;
+    while (i < n) {
+        var s = vec_get(v, i);
+        if (s != cur && load64(s + SANDHI_H2_CONN_OFF_DEAD) == 1 && load64(s + SANDHI_H2_CONN_OFF_IN_EXCH) == 0) {
+            vec_set(v, i, vec_get(v, n - 1));
+            vec_truncate(v, n - 1);
+            return s;
+        }
+        i = i + 1;
+    }
+    return 0;
 }
 
 # Store an h2 conn for a route. Replaces any prior entry — h2 conns
@@ -62,9 +157,17 @@ fn _h2_pool_known_key(prior, kb): i64 {
 # Returns 0, or -1 when the route cannot be keyed (OOM, or a host longer
 # than any DNS name) and the conn was not stored (1.14.0).
 #
-# 1.14.1 — a route already in the map keeps its key: the conn records it
-# (`SANDHI_H2_CONN_OFF_ROUTE_KEY`). Through 1.14.0 every put copied a new
-# key from the pool's allocator and the map dropped the old one (S5-11).
+# 1.14.1 — a route already in the map keeps its key, the pool's own
+# (`_h2_pool_entry_key`). Through 1.14.0 every put copied a new key from the
+# pool's allocator and the map dropped the old one (S5-11). A replaced conn
+# the route's promotion built (`_h2_conn_home`) is kept as one of the route's
+# spares (`_h2_route_keep_spare`), for a promotion to revive. Such a conn
+# (one `sandhi_http_pool_take_h2` handed out) put back gets room in the
+# route's spare list as it is stored, where the pool's close keeps it, and is
+# not stored (-1) when memory for that ran out. Any other conn, a caller's or
+# one another route's promotion built (another pool's too), is only stored:
+# the pool's close lets it go, and only its own route revives it. A replaced
+# conn already retired is left as it is (its route may be reviving it).
 fn sandhi_http_pool_put_h2(pool, host, port, tls, h2c): i64 {
     if (pool == 0 || h2c == 0) { return 0; }
     var kb[296];
@@ -75,16 +178,21 @@ fn sandhi_http_pool_put_h2(pool, host, port, tls, h2c): i64 {
     _sandhi_pool_h2_close_fp = &sandhi_http_pool_close_h2_conns;
     _sandhi_pool_lock(pool);                 # 1.13.0
     var prior = map_get(h2m, &kb);
-    var key = _h2_pool_known_key(prior, &kb);
-    if (key == 0) { key = _sandhi_pool_route_key_a(_sandhi_pool_alloc(pool), host, port, tls); }
+    var key = _h2_pool_entry_key(h2m, &kb);
+    if (key == 0) { key = _h2_route_key_new(pool, &kb); }
+    var keep = 0;
+    if (prior != 0 && prior != h2c && _h2_conn_home(prior, key) == 1) { keep = 1; }
+    if (_h2_conn_home(h2c, key) == 1 && _h2_route_spares_room(pool, key, keep + 1) < 0) { key = 0; }
     if (key == 0) {
         _sandhi_pool_unlock(pool);
         return 0 - 1;
     }
+    var retire = 0;
+    if (prior != 0 && prior != h2c && load64(prior + SANDHI_H2_CONN_OFF_DEAD) == 0) { retire = prior; }
     map_set(h2m, key, h2c);
-    _h2_conn_set_route_key(h2c, key);
+    if (keep == 1) { _h2_route_keep_spare(pool, key, prior); }
     _sandhi_pool_unlock(pool);
-    if (prior != 0 && prior != h2c) { _sandhi_h2_conn_retire(prior); }
+    if (retire != 0) { _sandhi_h2_conn_retire(retire); }
     return 0;
 }
 
@@ -92,17 +200,31 @@ fn sandhi_http_pool_put_h2(pool, host, port, tls, h2c): i64 {
 # handshake struct `hs`) as its route's h2 conn, and return the h2 conn the
 # request should use, or 0 when the route cannot be keyed or memory ran out
 # (the caller then closes `conn`). In order of preference:
-#   - the route's conn is one the promotion built and it is retired: it is
-#     revived with `conn` (its struct, tables and key reused);
+#   - the route's conn is one the route's promotion built (`_h2_conn_home`)
+#     and it is retired: it is revived with `conn` (its struct, tables and
+#     key reused);
 #   - the route's conn is live (another promotion of the route got there
 #     first): it is used, and `conn` is closed;
-#   - otherwise a new conn is built for `conn` and replaces the entry, whose
-#     key it keeps.
+#   - otherwise one of the route's spares that is retired is revived with
+#     `conn`, or else a new conn is built for it, and it replaces the entry,
+#     whose key it keeps; the replaced conn, when the route's promotion built
+#     it, is kept as one of the route's spares (`_h2_route_keep_spare`), and
+#     is closed unless it already is. A route a pool close left without a conn
+#     keeps its key and its conn among its spares (`_h2_route_close`), so its
+#     next promotion revives that conn.
+# Before it revives or installs a conn, the route's spare list gets room for
+# the conn it replaces and the one it installs (`_h2_route_spares_room`), so
+# the pool's close takes no memory to keep that conn.
 # 1.14.1 — through 1.14.0 every promotion built a conn on the global heap
 # and its tables, and copied a new key, so each retired conn (a GOAWAY
 # rotation, a failed exchange) left about 7 KB behind (S5-11); and two
 # promotions of one route replaced each other's conn, waiting for its
-# exchange (S3-17).
+# exchange (S3-17). Through the first cut of 1.14.1 a conn replaced while an
+# exchange still held it (finishing its stream after a graceful GOAWAY) or
+# before a take retired it was dropped from the map and never revived: each
+# GOAWAY rotation under concurrent traffic still left one conn behind (H2-4).
+# Through the third cut a conn was built before the route's key, and was left
+# behind when the key could not be allocated.
 fn _sandhi_h2_pool_install(pool, host, port, tls, hs, conn): i64 {
     var kb[296];
     if (_sandhi_pool_route_key_into(&kb, _SANDHI_POOL_KEY_CAP, host, port, tls) == 0) { return 0; }
@@ -114,28 +236,33 @@ fn _sandhi_h2_pool_install(pool, host, port, tls, hs, conn): i64 {
     _sandhi_pool_h2_close_fp = &sandhi_http_pool_close_h2_conns;
     _sandhi_pool_lock(pool);
     var e = map_get(h2m, &kb);
-    if (e != 0 && _h2_conn_owned(e) == 1 && load64(e + SANDHI_H2_CONN_OFF_DEAD) == 1) {
-        # Retired and detached: its lock is held only by an exchange finding
-        # that out.
-        _sandhi_h2_conn_lock(e);
-        _h2_conn_adopt_locked(e, hs, conn);
-        _sandhi_h2_conn_unlock(e);
-        got = e;
-    } elif (e != 0 && _sandhi_h2_conn_retired(e) == 0 && sandhi_h2_conn_underlying(e) != 0) {
+    if (e != 0 && _sandhi_h2_conn_retired(e) == 0 && sandhi_h2_conn_underlying(e) != 0) {
         got = e;
         spare = 1;
     } else {
-        var c = _h2_conn_new_owned();
-        var key = _h2_pool_known_key(e, &kb);
-        if (c != 0 && key == 0) { key = _sandhi_pool_route_key_a(_sandhi_pool_alloc(pool), host, port, tls); }
-        if (c != 0 && key != 0) {
-            _sandhi_h2_conn_lock(c);
-            _h2_conn_adopt_locked(c, hs, conn);
-            _sandhi_h2_conn_unlock(c);
-            map_set(h2m, key, c);
-            _h2_conn_set_route_key(c, key);
-            prior = e;
-            got = c;
+        var key = _h2_pool_entry_key(h2m, &kb);
+        if (key == 0) { key = _h2_route_key_new(pool, &kb); }
+        if (key != 0 && _h2_route_spares_room(pool, key, 2) < 0) { key = 0; }
+        if (_h2_conn_home(e, key) == 1 && load64(e + SANDHI_H2_CONN_OFF_DEAD) == 1) {
+            # Retired and detached: its lock is held only by an exchange
+            # finding that out.
+            _sandhi_h2_conn_lock(e);
+            _h2_conn_adopt_locked(e, hs, conn);
+            _sandhi_h2_conn_unlock(e);
+            got = e;
+        } elif (key != 0) {
+            var c = _h2_route_take_spare(key, e);
+            if (c == 0) { c = _h2_conn_new_owned(); }
+            if (c != 0) {
+                _sandhi_h2_conn_lock(c);
+                _h2_conn_adopt_locked(c, hs, conn);
+                _sandhi_h2_conn_unlock(c);
+                map_set(h2m, key, c);
+                _h2_conn_set_route_key(c, key);
+                if (_h2_conn_home(e, key) == 1) { _h2_route_keep_spare(pool, key, e); }
+                if (e != 0 && load64(e + SANDHI_H2_CONN_OFF_DEAD) == 0) { prior = e; }
+                got = c;
+            }
         }
     }
     _sandhi_pool_unlock(pool);
@@ -144,43 +271,112 @@ fn _sandhi_h2_pool_install(pool, host, port, tls, hs, conn): i64 {
     return got;
 }
 
+# Under the pool's lock, the route at the h2 map's slot `ep` gives up its
+# conn: one the route's promotion built (`_h2_conn_home`) is kept as one of
+# the route's spares (`_h2_route_keep_spare`, in the room made when it was
+# stored, so this takes no memory), for its next promotion to revive once it
+# is retired, and the entry is left without a conn, its key kept for the
+# route's next put or promotion (`_h2_pool_entry_key`); any other, one a
+# caller stored, is let go of. The route's conn and spares that are live (not
+# retired) go into `doomed` from index `n` while it has room
+# (`_SANDHI_POOL_REAP_BATCH` words), for the caller to retire after the
+# unlock; the new count. 1.14.1
+fn _h2_route_close(pool, ep, doomed, n): i64 {
+    var key = load64(ep);
+    var c = load64(ep + 8);
+    var k = n;
+    if (c != 0) {
+        if (load64(c + SANDHI_H2_CONN_OFF_DEAD) == 0) {
+            if (k >= _SANDHI_POOL_REAP_BATCH) { return k; }
+            store64(doomed + k * 8, c);
+            k = k + 1;
+        }
+        # One that cannot be kept as a spare (memory ran out) stays the entry.
+        if (_h2_conn_home(c, key) == 0 || _h2_route_keep_spare(pool, key, c) == 0) {
+            store64(ep + 8, 0);
+        }
+    }
+    var v = load64(key - 8);
+    if (v == 0) { return k; }
+    var i = 0;
+    while (i < vec_len(v) && k < _SANDHI_POOL_REAP_BATCH) {
+        var s = vec_get(v, i);
+        if (s != c && load64(s + SANDHI_H2_CONN_OFF_DEAD) == 0) {
+            store64(doomed + k * 8, s);
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    return k;
+}
+
 # Tear down all stored h2 conns. Closes each one's underlying
 # sandhi_conn. Since 1.14.1 `sandhi_http_pool_close` calls this itself
 # (S3-14), so it is needed only to close the h2 conns and keep the 1.1 ones.
-# A conn's struct is not freed: a thread that took it before the clear may
-# still lock it, and finds it detached.
+# A conn's struct is not freed: a thread that took it before the close may
+# still lock it, and finds it detached, or revived for the same route.
+#
+# 1.14.1 — each conn is retired as an exchange retires one
+# (`_sandhi_h2_conn_detach_locked`), its HPACK tables emptied, and the
+# routes' spares with them (H2-4). Through the first cut of 1.14.1 the conns
+# were only detached, each keeping its decode table's entries (up to 4 KB of
+# freelist blocks).
+#
+# 1.14.1 — the routes and the conns their promotions built stay
+# (`_h2_route_close`), so a route promoted again after the close revives
+# its conn in place, and the walk takes no memory, a route's first close
+# included (its spare list has room for its conn from the conn's install,
+# `_h2_route_spares_room`): the live conns are
+# collected in batches of `_SANDHI_POOL_REAP_BATCH`, one lock hold each,
+# into an array on the stack, each batch retired after its release; a map
+# that grew between batches is walked again from its start. Through 1.14.0
+# each call took two vectors from the global heap (about 300 B), and its
+# `map_clear` dropped every route's key and conn (about 900 B a route a
+# close: the conn, its two tables, its lock and the key) for the route's
+# next promotion to build again (R3-CLIENT-3).
 fn sandhi_http_pool_close_h2_conns(pool): i64 {
     if (pool == 0) { return 0; }
     var h2m = load64(pool + SANDHI_POOL_OFF_H2_MAP);
     if (h2m == 0) { return 0; }
-    # 1.13.0 — collect and clear under the pool's lock, close after it.
-    var doomed = vec_new();
-    _sandhi_pool_lock(pool);
-    var keys = map_keys(h2m);
-    var i = 0;
-    var n = vec_len(keys);
-    while (i < n) {
-        var k = vec_get(keys, i);
-        var h2c = map_get(h2m, k);
-        if (h2c != 0) { vec_push(doomed, h2c); }
-        i = i + 1;
-    }
-    map_clear(h2m);
-    _sandhi_pool_unlock(pool);
-    # 1.13.3 — detach each conn under its own lock, so the close waits for an
-    # exchange in flight, and clear its conn slot: a thread that took the h2 conn
-    # before the clear then fails its next exchange instead of writing into
-    # whatever socket later reuses the fd. The close runs after the lock.
-    var j = 0;
-    var jn = vec_len(doomed);
-    while (j < jn) {
-        var dc = vec_get(doomed, j);
-        _sandhi_h2_conn_lock(dc);
-        var underlying = sandhi_h2_conn_underlying(dc);
-        store64(dc + SANDHI_H2_CONN_OFF_CONN, 0);
-        _sandhi_h2_conn_unlock(dc);
-        if (underlying != 0) { sandhi_conn_close(underlying); }
-        j = j + 1;
+    var doomed[128];
+    var slot = 0;
+    var walked = 0;
+    var walked_cap = 0;
+    loop {
+        var n = 0;
+        _sandhi_pool_lock(pool);
+        var slots = map_entries(h2m);
+        var cap = map_cap(h2m);
+        if (slots != walked || cap != walked_cap) {
+            slot = 0;
+            walked = slots;
+            walked_cap = cap;
+        }
+        while (slot < cap) {
+            var ep = slots + slot * 24;
+            if (load64(ep + 16) == 1) {
+                n = _h2_route_close(pool, ep, &doomed, n);
+                # The batch is full: the next one starts at this route again.
+                if (n >= _SANDHI_POOL_REAP_BATCH) { break; }
+            }
+            slot = slot + 1;
+        }
+        _sandhi_pool_unlock(pool);
+        # 1.13.3 — detach each conn under its own lock, so the close waits for
+        # an exchange in flight, and clear its conn slot: a thread that took the
+        # h2 conn before the close then fails its next exchange instead of
+        # writing into whatever socket later reuses the fd. The close runs after
+        # the lock.
+        var j = 0;
+        while (j < n) {
+            var dc = load64(&doomed + j * 8);
+            _sandhi_h2_conn_lock(dc);
+            var underlying = _sandhi_h2_conn_detach_locked(dc);
+            _sandhi_h2_conn_unlock(dc);
+            if (underlying != 0) { sandhi_conn_close(underlying); }
+            j = j + 1;
+        }
+        if (slot >= cap) { return 0; }
     }
     return 0;
 }

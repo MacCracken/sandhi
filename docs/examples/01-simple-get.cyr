@@ -61,7 +61,7 @@ fn main() {
     syscall(1, 1, "\n", 1);
 
     # Fire the request. user_headers = 0 → sandhi auto-emits Host /
-    # User-Agent / Accept-Encoding / Connection: close for us.
+    # User-Agent / Accept-Encoding / TE / Connection: close, TE for us.
     var r = sandhi_http_get(url, 0);
 
     # Always check err_kind first. On transport failure, status/body are 0.

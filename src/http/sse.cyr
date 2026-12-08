@@ -332,9 +332,10 @@ fn _sandhi_sse_apply_line(ctx, buf, line_start, line_end): i64 {
 # each data line re-copied all the data before it, O(L^2) bytes per event
 # re-done on every read (S6-05: ~99 MiB for a 60 KB event). The state, its
 # three growing buffers (data, event type, last event ID; each NUL-terminated,
-# at most `max` bytes) and the event it lends are freelist blocks, given back
-# by `_sandhi_sse_st_free`: a parse keeps nothing in the caller's allocator
-# (S6-04: the stream kept every read's and event's parse in `a` for its life).
+# an event's data, its type and the ID at most `max` bytes each) and the event
+# it lends are freelist blocks, given back by `_sandhi_sse_st_free`: a parse
+# keeps nothing in the caller's allocator (S6-04: the stream kept every read's
+# and event's parse in `a` for its life).
 
 # Incremental parser state offsets (layout at `_sandhi_sse_st_new`).
 enum _SandhiSseStOff {
@@ -364,12 +365,14 @@ const _SANDHI_SSE_F_OPEN = 16;
 # Report `safe`, not every complete line, as consumed.
 const _SANDHI_SSE_F_ONESHOT = 32;
 
-# A fresh state whose buffers hold at most `max` bytes, or 0. Its
-# _SANDHI_SSE_ST_SIZE bytes: three (ptr, len, size) buffers for the data, the
-# event type and the last event ID; the retry value; the _SANDHI_SSE_F_*
-# flags; `max`; the offset just past the last line that left no open event
-# (`safe`, for the one-shot parse); how many bytes of the unconsumed partial
-# line the last feed scanned (`scan`); the 40-byte event lent to the emit fn.
+# A fresh state bounding an event's data, its type and the last event ID to
+# `max` bytes each (the data buffer holds one more, the LF after the last
+# data line), or 0. Its _SANDHI_SSE_ST_SIZE bytes: three (ptr, len, size)
+# buffers for the data, the event type and the last event ID; the retry
+# value; the _SANDHI_SSE_F_* flags; `max`; the offset just past the last line
+# that left no open event (`safe`, for the one-shot parse); how many bytes of
+# the unconsumed partial line the last feed scanned (`scan`); the 40-byte
+# event lent to the emit fn.
 fn _sandhi_sse_st_new(max): i64 {
     var st = fl_alloc(_SANDHI_SSE_ST_SIZE);
     if (st == 0) { return 0; }
@@ -461,9 +464,12 @@ fn _sandhi_sse_st_field(st, buf, ls, le): i64 {
     var r = 0;
     if (_sandhi_sse_is_field(buf + ls, nlen, "data", 4) == 1) {
         # The spec's data buffer: each value, then a LF; the last LF is
-        # dropped at dispatch.
-        r = _sandhi_sse_buf_put(st + _SANDHI_SSE_ST_DATA, buf + vs, vlen, max);
-        if (r == 0) { r = _sandhi_sse_buf_put(st + _SANDHI_SSE_ST_DATA, "\n", 1, max); }
+        # dropped at dispatch. So it holds `max` + 1 bytes for an event's
+        # data of `max` (1.14.1: it held `max`, so data of exactly `max`, the
+        # cap the stream documents and its JSON mode allows, ended the stream
+        # PROTOCOL).
+        r = _sandhi_sse_buf_put(st + _SANDHI_SSE_ST_DATA, buf + vs, vlen, max + 1);
+        if (r == 0) { r = _sandhi_sse_buf_put(st + _SANDHI_SSE_ST_DATA, "\n", 1, max + 1); }
         _sandhi_sse_st_flag(st, _SANDHI_SSE_F_DATA | _SANDHI_SSE_F_OPEN);
     } elif (_sandhi_sse_is_field(buf + ls, nlen, "event", 5) == 1) {
         store64(st + _SANDHI_SSE_ST_NAME + 8, 0);
@@ -537,9 +543,10 @@ fn _sandhi_sse_st_bom(st, buf, len): i64 {
 # follow what the last feed consumed. Each event is lent to
 # `emit(ectx, event)`; a 0 from it stops the feed after that event. Returns
 # the bytes consumed (every complete line; with _SANDHI_SSE_F_ONESHOT, those
-# up to `safe`), or -1 when a field outgrows `max`, -2 when no memory, or
-# emit's negative answer. The search for a line end resumes where the last
-# feed's stopped, so a line arriving a byte at a time costs O(n), not O(n^2).
+# up to `safe`), or -1 when an event's data, its type or the ID outgrows
+# `max`, -2 when no memory, or emit's negative answer. The search for a line
+# end resumes where the last feed's stopped, so a line arriving a byte at a
+# time costs O(n), not O(n^2).
 fn _sandhi_sse_st_feed(st, buf, len, emit, ectx): i64 {
     var pos = _sandhi_sse_st_bom(st, buf, len);
     if (pos < 0) { return 0; }

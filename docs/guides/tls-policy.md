@@ -73,6 +73,13 @@ if (conn == 0) {
 `use_tls = 0` ignores the policy (plain TCP). `use_tls = 1` honors the policy if
 it demands enforcement.
 
+Under TLS 1.3 a server that refuses the client certificate does so after the client's
+handshake: `sandhi_conn_open_with_policy` succeeds, and the refusal is the first read
+(`sandhi_conn_recv` returns -1). The HTTP verbs, streams and downloads report it as
+`SANDHI_ERR_TLS` (since 1.14.1, on the native TLS backend, the default; it was
+`SANDHI_ERR_CONNECT`, as it still is on the deprecated libssl backend, which the `_retry`
+verbs retry).
+
 ## Applying to a high-level HTTP request
 
 Attach the policy to an options struct; the request opens through it (HTTPS only —
@@ -93,8 +100,12 @@ grid / cloud endpoint, register a **default policy keyed by the endpoint base UR
 once; every subsequent RPC call whose URL falls under that base inherits it
 (longest-prefix match, path-boundary-aware). This guarantees no per-action call is
 left unpinned. Since 1.14.1 the registry is thread-safe, and equivalent spellings of an
-endpoint match: scheme and host case, an explicit default port (`:443` / `:80`), and a
-base path that ends at `/`, `?`, `#` or the end of the URL.
+endpoint match: scheme and host case, a rooted host's trailing dot (`grid.example.` is
+`grid.example`, the name DNS and the certificate check use), an IPv6 literal written another
+way (`[0::1]` is `[::1]`, the address the client dials; an IPv4 part with a leading zero,
+`10.0.0.05`, is a name to the client, not an address), an explicit default port (`:443` / `:80`), and a base path that ends at `/`, `?`, `#` or the
+end of the URL. A scheme-only catch-all (`"https://"`, `"http://"`) matches the scheme in
+any case.
 
 ```
 # Register once (e.g. after verifying a sigil-signed pin descriptor).
@@ -115,16 +126,50 @@ enforced, conn not pooled, fail-closed if enforcement is unavailable. Plain-HTTP
 endpoints (e.g. `http://127.0.0.1:4444` local drivers) are unaffected — the HTTP
 layer ignores a policy when there is no TLS to enforce. Registry getters:
 `sandhi_rpc_get_default_tls_policy(base_url)` (exact match) and
-`sandhi_rpc_clear_all_default_tls_policy()` (it clears policies and leaves registered
-options). Up to 16 distinct endpoints; `set` returns `SANDHI_ERR_INTERNAL` when full. An
-RPC call whose registered policy cannot be applied fails with `SANDHI_ERR_INTERNAL`
-rather than going out unpinned (1.14.1).
+`sandhi_rpc_clear_all_default_tls_policy()` (it clears registered policies and leaves
+registered options, with any policy set on them). Up to 16 distinct endpoints; `set`
+returns `SANDHI_ERR_INTERNAL` when full. An RPC call whose registered policy cannot be
+applied fails with `SANDHI_ERR_INTERNAL` rather than going out unpinned (1.14.1).
 
 The same registry carries per-endpoint HTTP options since 1.14.1:
 `sandhi_rpc_set_default_options(base_url, opts)` keeps a copy of `opts` (read/total
 timeouts, a response-size cap, a pool, a stream idle turn) for every RPC call under
 `base_url`, the MCP stream included; `opts = 0` removes it. RPC calls are unbounded by
-default, so register options to bound them.
+default, so register options to bound them. Options registered for a more specific
+endpoint replace a broader endpoint's options whole for the URLs under it.
+
+The copy is of the options struct only, so `opts` itself may be freed or reused once
+registered. A TLS policy or a pool set on it is kept by pointer: like a policy registered
+with `sandhi_rpc_set_default_tls_policy`, it must stay valid (not freed, its arena not
+reset) until the endpoint's options are removed or replaced, and until no RPC call that
+may have picked it up is still running: a call takes the pointers when it starts and uses
+them to its end (an MCP stream for as long as it runs), so removing the registration does
+not reach a call already in flight.
+
+A policy can also be set on registered options (`sandhi_http_options_tls_policy`).
+Either way, **a policy fails closed down the tree**: a pin names the origin's identity,
+which every path under the endpoint shares, so an RPC call carries the policy of the most
+specific endpoint above it that has one, registered or set on that endpoint's options. At
+one endpoint the registered policy wins over the one on its options. A more specific
+registration replaces a policy only with a policy of its own, never with none:
+
+```
+sandhi_rpc_set_default_tls_policy("https://", org_trust);         # catch-all
+var hub = sandhi_http_options_new();
+sandhi_http_options_tls_policy(hub, grid_pin);
+sandhi_http_options_total_ms(hub, 5000);
+sandhi_rpc_set_default_options("https://grid.example/wd/hub", hub);
+var slow = sandhi_http_options_new();
+sandhi_http_options_total_ms(slow, 60000);                        # no policy
+sandhi_rpc_set_default_options("https://grid.example/wd/hub/session/1/execute", slow);
+
+# .../wd/hub/session/1/execute/sync   grid_pin, total_ms 60000
+# .../wd/hub/session/1/url            grid_pin, total_ms 5000
+# https://other.example/...           org_trust, no options
+```
+
+To give a sub-path another policy, register one for it or set one on its options
+(`sandhi_tls_policy_new_default()` for the system trust store).
 
 ## Fail-closed semantics
 

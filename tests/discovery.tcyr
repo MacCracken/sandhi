@@ -1,6 +1,8 @@
 # sandhi discovery test suite — the mDNS matcher and sockets, the daimon
 # resolver's bound and allocator, and the resolvers' copies (1.14.1, the
-# P(-1) sweep's area E). The older discovery rows stay in tests/sandhi.tcyr.
+# P(-1) sweep's area E), the DNS and mDNS reads and sends a signal
+# interrupts (R9-CROSS-1) and an empty DNS datagram. The older discovery rows
+# stay in tests/sandhi.tcyr.
 # Stdlib auto-included via cyrius.cyml; sandhi modules below (module order).
 
 include "src/version_str.cyr"
@@ -251,8 +253,19 @@ fn test_mdns_matcher_live() {
 # systemd-resolved): the resolver's RX still binds beside it. Through 1.14.0
 # it set SO_REUSEPORT only, so the bind failed and every lookup missed.
 # Mutation: dropping sock_reuse fails the bind. A port held with neither
-# option still fails, and is logged once.
+# option still fails, and is logged once. The shared row is Linux's case:
+# Windows' sock_reuse is SO_EXCLUSIVEADDRUSE, and XNU refuses a wildcard bind
+# beside a holder without SO_REUSEPORT (mDNSResponder sets it). The
+# exclusive row runs everywhere.
 fn test_mdns_bind_shared() {
+    #ifdef CYRIUS_TARGET_WIN
+    assert_eq(1, 1, "mdns/bind: no SO_REUSEADDR-only holder on Windows — skipped");
+    #endif
+    #ifdef CYRIUS_TARGET_MACOS
+    assert_eq(1, 1, "mdns/bind: no SO_REUSEADDR-only holder on macOS — skipped");
+    #endif
+    #ifndef CYRIUS_TARGET_WIN
+    #ifndef CYRIUS_TARGET_MACOS
     var ht, holder = udp_socket();
     if (is_err_result(ht) == 1) { assert_eq(1, 1, "mdns/bind: no UDP — skipped"); return 0; }
     sock_reuse(holder);
@@ -266,6 +279,8 @@ fn test_mdns_bind_shared() {
     if (rx >= 0) { ok = 1; net_drop_multicast(rx, _t_grp(), _t_lo()); sock_close(rx); }
     sock_close(holder);
     assert_eq(ok, 1, "mdns/bind: the RX binds beside a SO_REUSEADDR holder");
+    #endif
+    #endif
 
     var xt, excl = udp_socket();
     if (is_err_result(xt) == 1) { return 0; }
@@ -336,8 +351,11 @@ fn _t_stub_drain(fd): i64 {
     return n;
 }
 
+# Waits for a connection with fd_wait_ready before accepting it: macOS and
+# Windows ignore SO_RCVTIMEO on accept(), which then never sees the stop.
 fn _t_stub_loop(arg) {
     while (_t_stub_stop == 0) {
+        if (fd_wait_ready(_t_stub_lfd, 0, 50) != 1) { continue; }
         var at, fd = sock_accept(_t_stub_lfd);
         if (is_err_result(at) == 0) {
             atomic_fetch_add(&_t_stub_accepts, 1);
@@ -399,13 +417,13 @@ fn _t_static(ctx, name): i64 {
 # no bound and held the chain until the peer went away. Mutation: no bound on
 # the lookup waits for the stub to give up (4 s).
 fn test_daimon_bounded() {
-    var t = _t_stub_start(46341);
+    var t = _t_stub_start(26341);
     if (t == 0) { assert_eq(1, 1, "daimon/bounded: loopback unavailable — skipped"); return 0; }
     _t_stub_silent = 1;
     var keep = _sandhi_daimon_timeout_ms;
     _sandhi_daimon_timeout_ms = 300;
     var c = sandhi_discovery_chain_new();
-    sandhi_discovery_chain_add(c, sandhi_discovery_daimon_resolver(_t_base(46341)));
+    sandhi_discovery_chain_add(c, sandhi_discovery_daimon_resolver(_t_base(26341)));
     sandhi_discovery_chain_add(c, sandhi_resolver_new(&_t_static, 7777));
     var t0 = clock_now_ms();
     var svc = sandhi_discovery_chain_resolve(c, "worker");
@@ -424,11 +442,11 @@ fn test_daimon_bounded() {
 # heap does not grow. Through 1.14.0 the exchange and the parse ran on the
 # global heap (~18 KB a lookup). Mutation: sandhi_http_get(url, 0) grows it.
 fn test_daimon_heap() {
-    var t = _t_stub_start(46342);
+    var t = _t_stub_start(26342);
     if (t == 0) { assert_eq(1, 1, "daimon/heap: loopback unavailable — skipped"); return 0; }
     _t_stub_resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 21\r\nConnection: close\r\n\r\n{\"host\":\"h\",\"port\":1}";
     var ar = arena_allocator_growable(131072);
-    var ctx = _sandhi_discovery_daimon_ctx_new_a(default_alloc(), _t_base(46342));
+    var ctx = _sandhi_discovery_daimon_ctx_new_a(default_alloc(), _t_base(26342));
     store64(ctx + SANDHI_DAIMON_CTX_OFF_ALLOC, ar);
     _sandhi_daimon_lookup(ctx, "svc");
     reset_via(ar);
@@ -445,6 +463,43 @@ fn test_daimon_heap() {
     _t_stub_end(t);
     assert_eq(ok, 200, "daimon/heap: every lookup answered");
     assert_eq(g1 - g0, 0, "daimon/heap: 200 lookups grew the global heap by 0 bytes");
+    return 0;
+}
+
+# ---- R2 RPC-5: a resolver in a fixed arena keeps answering -------------
+
+# A resolver built in a fixed 256 KiB arena, never reset, answers 50 lookups
+# after a first one: each takes from it only the service it returns (the
+# struct, the host and the name), and the exchange and the parse are given
+# back inside the lookup. Mutation: running the exchange in the resolver's
+# allocator (about 18 KB a lookup) answers 13 of the 50.
+fn test_daimon_fixed_arena() {
+    var t = _t_stub_start(26344);
+    if (t == 0) { assert_eq(1, 1, "daimon/fixed arena: loopback unavailable — skipped"); return 0; }
+    _t_stub_resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 21\r\nConnection: close\r\n\r\n{\"host\":\"h\",\"port\":1}";
+    var ar = arena_allocator(262144);
+    var r = sandhi_discovery_daimon_resolver_a(ar, _t_base(26344));
+    sandhi_resolver_lookup(r, "svc");
+    var u0 = arena_used(allocator_state(ar));
+    var g0 = alloc_used();
+    var ok = 0;
+    var last = 0;
+    var i = 0;
+    while (i < 50) {
+        var s = sandhi_resolver_lookup(r, "svc");
+        if (s != 0 && sandhi_service_port(s) == 1) { ok = ok + 1; last = s; }
+        i = i + 1;
+    }
+    var g1 = alloc_used();
+    var u1 = arena_used(allocator_state(ar));
+    _t_stub_end(t);
+    assert_eq(ok, 50, "daimon/fixed arena: every lookup answered");
+    assert_lt(u1 - u0, 50 * 64 + 1, "daimon/fixed arena: at most 64 bytes of the resolver's arena a lookup");
+    assert_eq(g1 - g0, 0, "daimon/fixed arena: and none of the global heap");
+    if (last != 0) {
+        _t_streq(sandhi_service_host(last), "h", "daimon/fixed arena: the service's host");
+        _t_streq(sandhi_service_name(last), "svc", "daimon/fixed arena: and its name");
+    }
     return 0;
 }
 
@@ -470,14 +525,461 @@ fn test_discovery_copies() {
 # ---- S7-16: register's documented error kind ---------------------------
 
 fn test_register_remote() {
-    var t = _t_stub_start(46343);
+    var t = _t_stub_start(26343);
     if (t == 0) { assert_eq(1, 1, "register/remote: loopback unavailable — skipped"); return 0; }
     _t_stub_resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-    var rc = sandhi_discovery_register(_t_base(46343), "svc", "10.0.0.1", 8080);
+    var rc = sandhi_discovery_register(_t_base(26343), "svc", "10.0.0.1", 8080);
     _t_stub_end(t);
     assert_eq(rc, SANDHI_ERR_REMOTE, "register/remote: a non-2xx register is REMOTE, as daimon.cyr documents");
     return 0;
 }
+
+# ---- R3-CLIENT-2: a rooted .local name -----------------------------------
+
+# The trailing dot of a rooted name was kept, so "x.local." became
+# "x.local..local", which no query could carry (an empty label). Mutation:
+# dropping the trailing-dot step in `_sandhi_local_qname_a` fails these.
+fn test_mdns_rooted_qname() {
+    var a = arena_allocator(4096);
+    _t_streq(_sandhi_local_qname_a(a, "x.local."), "x.local", "mdns/qname: x.local. is asked as x.local");
+    _t_streq(_sandhi_local_qname_a(a, "x."), "x.local", "mdns/qname: x. as x.local");
+    _t_streq(_sandhi_local_qname_a(a, "Printer.LOCAL."), "Printer.LOCAL", "mdns/qname: its case kept");
+    _t_streq(_sandhi_local_qname_a(a, "x.local"), "x.local", "mdns/qname: an unrooted name as before");
+    var q[512];
+    assert(_sandhi_local_build_query(0, _sandhi_local_qname_a(a, "x.local."), &q) > 0,
+      "mdns/qname: the rooted name's query builds");
+    var want[256];
+    assert_eq(_sandhi_resolve_encode_labels(_sandhi_local_qname_a(a, "x.local."), &want), 9,
+      "mdns/qname: and the answer is matched against 01 x 05 local 00");
+    return 0;
+}
+
+# ================================================================
+# Interrupted lookups (R9-CROSS-1)
+# ================================================================
+
+#ifdef CYRIUS_TARGET_LINUX
+# On Linux a socket read with SO_RCVTIMEO set (or a write with SO_SNDTIMEO)
+# that a stop and continue of the process catches comes back EINTR, as one a
+# handler installed without SA_RESTART interrupts does (signal(7)); a child
+# process stops this one for the rows. It is forked before a row makes its
+# sockets, so it holds none of them.
+
+var _t_sig_rd = 0 - 1;
+var _t_sig_wr = 0 - 1;
+var _t_sig_done_rd = 0 - 1;
+var _t_sig_done_wr = 0 - 1;
+var _t_sig_stops = 1;
+
+# Wait up to `ms` for `fd` to be readable, through EINTR: 1, or 0.
+fn _t_wait_fd(fd, ms): i64 {
+    var end = clock_now_ms() + ms;
+    while (clock_now_ms() < end) {
+        var r = fd_wait_ready(fd, 0, end - clock_now_ms());
+        if (r == 1) { return 1; }
+        if (r < 0 && r != 0 - 4) { return 0; }
+    }
+    return 0;
+}
+
+# The child: once told to go (a byte on the first pipe, within 10 s), stop
+# process `pid` for 30 ms `_t_sig_stops` times, 100 ms apart; then say it is
+# done (a byte on the second pipe). Not told (the pipe closed), it stops
+# nothing.
+fn _t_stopper(pid): i64 {
+    sys_close(_t_sig_wr);
+    sys_close(_t_sig_done_rd);
+    var b[8];
+    store8(&b, 1);
+    if (_t_wait_fd(_t_sig_rd, 10000) == 1 && sys_read(_t_sig_rd, &b, 1) == 1) {
+        var k = 0;
+        while (k < _t_sig_stops) {
+            sleep_ms(100);
+            sys_kill(pid, SIGSTOP);
+            sleep_ms(30);
+            sys_kill(pid, SIGCONT);
+            k = k + 1;
+        }
+    }
+    sys_write(_t_sig_done_wr, &b, 1);
+    return 0;
+}
+
+# Fork the stopper of this process (`stops` stops), its pipes in the
+# `_t_sig_*` fds: its pid, or -1.
+fn _t_stopper_start(stops): i64 {
+    var p1[16];
+    var p2[16];
+    if (sys_pipe(&p1) < 0) { return 0 - 1; }
+    if (sys_pipe(&p2) < 0) {
+        sys_close(load32(&p1));
+        sys_close(load32(&p1 + 4));
+        return 0 - 1;
+    }
+    _t_sig_rd = load32(&p1);
+    _t_sig_wr = load32(&p1 + 4);
+    _t_sig_done_rd = load32(&p2);
+    _t_sig_done_wr = load32(&p2 + 4);
+    _t_sig_stops = stops;
+    var me = sys_getpid();
+    var pid = sys_fork();
+    if (pid == 0) {
+        _t_stopper(me);
+        sys_exit_group(0);
+    }
+    if (pid < 0) { _t_stopper_end(0); }
+    return pid;
+}
+
+# Tell the stopper to go.
+fn _t_stopper_go(): i64 {
+    var b[8];
+    store8(&b, 1);
+    sys_write(_t_sig_wr, &b, 1);
+    return 0;
+}
+
+# Wait until the stopper is done (5 s at most).
+fn _t_stopper_wait(): i64 {
+    var b[8];
+    if (_t_wait_fd(_t_sig_done_rd, 5000) == 1) { sys_read(_t_sig_done_rd, &b, 1); }
+    return 0;
+}
+
+# Reap the stopper `pid` (when > 0) and close its pipes. The go pipe is closed
+# first, so a stopper never told to go ends without stopping anything.
+fn _t_stopper_end(pid): i64 {
+    sys_close(_t_sig_wr);
+    if (pid > 0) {
+        var st[8];
+        sys_waitpid(pid, &st, 0);
+    }
+    sys_close(_t_sig_rd);
+    sys_close(_t_sig_done_rd);
+    sys_close(_t_sig_done_wr);
+    return 0;
+}
+
+var _t_dns_fd = 0 - 1;
+var _t_dns_n = 0;
+var _t_dns_lost = 0;
+var _t_dns_silent = 0;
+var _t_dns_empty = 0;
+var _t_dns_stop = 0;
+var _t_dns_ms = 0;
+
+# A reply to the A query q[0, n) into `r`: A 10.9.8.7 for its question.
+fn _t_dns_reply(q, n, r): i64 {
+    memcpy(r, q, n);
+    store8(r + 2, 0x81);
+    store8(r + 3, 0x80);
+    store8(r + 6, 0);
+    store8(r + 7, 1);
+    store8(r + n, 0xC0);
+    store8(r + n + 1, 0x0C);
+    var p = r + n + 2;
+    store8(p, 0); store8(p + 1, 1); store8(p + 2, 0); store8(p + 3, 1);
+    store8(p + 4, 0); store8(p + 5, 0); store8(p + 6, 0); store8(p + 7, 60);
+    store8(p + 8, 0); store8(p + 9, 4);
+    store8(p + 10, 10); store8(p + 11, 9); store8(p + 12, 8); store8(p + 13, 7);
+    return n + 16;
+}
+
+# The stub nameserver on `_t_dns_fd` (its thread): it takes the first query
+# (with `_t_dns_lost` the second, the first being lost, and then tells the
+# stopper to go) and answers it 700 ms after it came, unless `_t_dns_silent`;
+# with `_t_dns_empty` it sends an empty datagram back at once for each query.
+# `_t_dns_n` counts the queries. Until `_t_dns_stop`, 8 s at most.
+fn _t_dns_server(arg): i64 {
+    var x[512];
+    var q[512];
+    var r[600];
+    var sa[128];
+    var sl[8];
+    var from[128];
+    var fl = 0;
+    var qn = 0;
+    var tq = 0;
+    var end = clock_now_ms() + 8000;
+    while (_t_dns_stop == 0 && clock_now_ms() < end) {
+        if (fd_wait_ready(_t_dns_fd, 0, 20) == 1) {
+            store64(&sl, 128);
+            var n = sys_recvfrom(_t_dns_fd, &x, 512, 0, &sa, &sl);
+            if (n > 12) {
+                _t_dns_n = _t_dns_n + 1;
+                if (_t_dns_empty == 1) { sys_sendto(_t_dns_fd, &x, 0, 0, &sa, load64(&sl) & 0xFFFFFFFF); }
+                if (qn == 0 && (_t_dns_lost == 0 || _t_dns_n > 1)) {
+                    memcpy(&q, &x, n);
+                    memcpy(&from, &sa, 128);
+                    fl = load64(&sl) & 0xFFFFFFFF;
+                    qn = n;
+                    tq = clock_now_ms();
+                    if (_t_dns_lost == 1) { _t_stopper_go(); }
+                }
+            }
+        }
+        if (qn > 0 && _t_dns_silent == 0 && clock_now_ms() - tq >= 700) {
+            var rl = _t_dns_reply(&q, qn, &r);
+            sys_sendto(_t_dns_fd, &r, rl, 0, &from, fl);
+            return 0;
+        }
+    }
+    return 0;
+}
+
+# Look svc.example.test up against the stub on 127.0.0.1:26345, waiting `tmo`
+# ms, while the stopper stops this process `stops` times, from the query on
+# (with `lost`, from the second); with `silent` the stub answers nothing: the
+# address or -1, or -2 when the fixture is unavailable. The lookup's time in
+# `_t_dns_ms`.
+fn _t_dns_run(stops, lost, silent, tmo): i64 {
+    var pid = _t_stopper_start(stops);
+    if (pid < 0) { return 0 - 2; }
+    var ft, fd = udp_socket();
+    if (is_err_result(ft) == 1) {
+        _t_stopper_end(pid);
+        return 0 - 2;
+    }
+    if (is_err_result(sock_bind(fd, INADDR_LOOPBACK(), 26345)) == 1) {
+        sock_close(fd);
+        _t_stopper_end(pid);
+        return 0 - 2;
+    }
+    _t_dns_fd = fd;
+    _t_dns_n = 0;
+    _t_dns_lost = lost;
+    _t_dns_silent = silent;
+    _t_dns_stop = 0;
+    var th = thread_create(&_t_dns_server, 0);
+    if (th == 0) {
+        sock_close(fd);
+        _t_stopper_end(pid);
+        return 0 - 2;
+    }
+    if (lost == 0) { _t_stopper_go(); }
+    var t0 = clock_now_ms();
+    var v = _sandhi_resolve_ipv4_query_ns_a(default_alloc(), "svc.example.test", 0x1234, tmo,
+      INADDR_LOOPBACK(), 26345);
+    _t_dns_ms = clock_now_ms() - t0;
+    _t_dns_stop = 1;
+    thread_join(th);
+    _t_stopper_end(pid);
+    sock_close(fd);
+    return v;
+}
+
+# R9-CROSS-1: a lookup's read a signal interrupted (here a stop and continue
+# of the process while the reply wait is armed) ended its try, so the query
+# went again at once and a second interruption failed the lookup (-1 at about
+# 260 ms; a GET by name failed SANDHI_ERR_DISCOVERY), as did one after the
+# query had gone again. The read is now made again within what is left of the
+# try. Mutation: dropping the EINTR retry in `_sandhi_resolve_exchange` fails
+# the two stopped rows and the silent row's floor.
+fn test_dns_eintr() {
+    if (THREADS_CONCURRENT != 1) { assert_eq(1, 1, "dns eintr: threads unavailable — skipped"); return 0; }
+    var want = _t_ip(10, 9, 8, 7);
+    var v = _t_dns_run(0, 0, 0, 6000);
+    if (v == 0 - 2) { assert_eq(1, 1, "dns eintr: loopback, pipes or fork unavailable — skipped"); return 0; }
+    assert_eq(v, want, "dns eintr: no signal, the answer (control)");
+    assert_eq(_t_dns_n, 1, "dns eintr: to one query");
+    v = _t_dns_run(2, 0, 0, 6000);
+    assert_eq(v, want, "dns eintr: stopped and continued twice while it waits, the answer");
+    assert_eq(_t_dns_n, 1, "dns eintr: to one query (the read made again, not the query)");
+    v = _t_dns_run(1, 1, 0, 4000);
+    assert_eq(v, want, "dns eintr: the first query lost and one stop in the second try, the answer");
+    assert_eq(_t_dns_n, 2, "dns eintr: to the query sent again");
+    v = _t_dns_run(8, 0, 1, 800);
+    assert_eq(v, 0 - 1, "dns eintr: a silent nameserver under a stream of signals, no answer");
+    assert(_t_dns_ms >= 750, "dns eintr: once the lookup's time is up, not at a signal");
+    assert_lt(_t_dns_ms, 1500, "dns eintr: and not much after it");
+    return 0;
+}
+
+# An empty datagram from the nameserver ended the lookup's try as a failed
+# read did: the query went again at once, and an empty datagram a try failed
+# the lookup, though a datagram that is not the reply is to be dropped (up to
+# 8 a send). Mutation: ending the try on a 0-byte read in
+# `_sandhi_resolve_exchange` fails it.
+fn test_dns_empty_datagram() {
+    if (THREADS_CONCURRENT != 1) { assert_eq(1, 1, "dns empty: threads unavailable — skipped"); return 0; }
+    _t_dns_empty = 1;
+    var v = _t_dns_run(0, 0, 0, 4000);
+    _t_dns_empty = 0;
+    if (v == 0 - 2) { assert_eq(1, 1, "dns empty: loopback, pipes or fork unavailable — skipped"); return 0; }
+    assert_eq(v, _t_ip(10, 9, 8, 7), "dns empty: an empty datagram ahead of the answer is dropped");
+    assert_eq(_t_dns_n, 1, "dns empty: to one query");
+    return 0;
+}
+
+var _t_sp_peer = 0 - 1;
+
+# The pair's far end (its thread): once the stopper is done (5 s at most), it
+# reads every datagram there and answers the one that is the query (ID
+# 0x1234) with A 10.9.8.7. Until `_t_dns_stop`, 5 s at most.
+fn _t_sp_server(arg): i64 {
+    _t_stopper_wait();
+    var x[1100];
+    var r[600];
+    var end = clock_now_ms() + 5000;
+    while (_t_dns_stop == 0 && clock_now_ms() < end) {
+        if (fd_wait_ready(_t_sp_peer, 0, 20) == 1) {
+            var n = sys_read(_t_sp_peer, &x, 1100);
+            if (n > 12 && n < 512 && load8(&x) == 0x12 && load8(&x + 1) == 0x34) {
+                var rl = _t_dns_reply(&x, n, &r);
+                sys_write(_t_sp_peer, &r, rl);
+                return 0;
+            }
+        }
+    }
+    return 0;
+}
+
+# R9-CROSS-1, the query's send: `_sandhi_resolve_exchange` on one end of an
+# AF_UNIX datagram pair whose send buffer is full, so the send waits (the far
+# end reads only once the stopper is done), with SO_SNDTIMEO set so that a
+# stop and continue makes the send come back EINTR. An interrupted send failed
+# the lookup at once. Mutation: one sock_send in `_sandhi_resolve_send`, no
+# retry, fails the answer row.
+fn test_dns_send_eintr() {
+    if (THREADS_CONCURRENT != 1) { assert_eq(1, 1, "dns send eintr: threads unavailable — skipped"); return 0; }
+    var pid = _t_stopper_start(1);
+    if (pid < 0) { assert_eq(1, 1, "dns send eintr: pipes or fork unavailable — skipped"); return 0; }
+    var sv[16];
+    if (sys_socketpair(1, SOCK_DGRAM, 0, &sv) < 0) {
+        _t_stopper_end(pid);
+        assert_eq(1, 1, "dns send eintr: no AF_UNIX datagram pair — skipped");
+        return 0;
+    }
+    var s = load32(&sv);
+    var p = load32(&sv + 4);
+    _net_setopt_int(s, SOL_SOCKET, 7, 4096);
+    var fill[1024];
+    memset(&fill, 0xEE, 1000);
+    var k = 0;
+    while (k < 4096 && sys_sendto(s, &fill, 1000, 0x40, 0, 0) == 1000) { k = k + 1; }
+    sock_set_send_timeout(s, 3, 0);
+    _t_sp_peer = p;
+    _t_dns_stop = 0;
+    var th = thread_create(&_t_sp_server, 0);
+    if (th == 0) {
+        sock_close(s);
+        sock_close(p);
+        _t_stopper_end(pid);
+        assert_eq(1, 1, "dns send eintr: threads unavailable — skipped");
+        return 0;
+    }
+    var q[512];
+    var r[512];
+    var qlen = _sandhi_resolve_build_query(0x1234, "svc.example.test", &q);
+    _t_stopper_go();
+    var rn = _sandhi_resolve_exchange(s, &q, qlen, &r, 512, 3000);
+    _t_dns_stop = 1;
+    thread_join(th);
+    _t_stopper_end(pid);
+    sock_close(s);
+    sock_close(p);
+    assert(k > 0 && k < 4096, "dns send eintr: the pair's send buffer was full, so the send waited");
+    assert(rn > 0, "dns send eintr: the send made again after a stop and continue, the reply read");
+    if (rn > 0) {
+        assert_eq(_sandhi_resolve_parse_response(&r, rn, 0x1234), _t_ip(10, 9, 8, 7), "dns send eintr: the answer");
+    }
+    return 0;
+}
+
+var _t_md_rsp = 0;
+var _t_md_rn = 0;
+
+# The mDNS responder (its thread): once the stopper is done (5 s at most), it
+# sends the answer at `_t_md_rsp` to 127.0.0.1:15365.
+fn _t_md_responder(arg): i64 {
+    _t_stopper_wait();
+    _t_udp_to(15365, _t_md_rsp, _t_md_rn);
+    return 0;
+}
+
+# R9-CROSS-1, mDNS: `_sandhi_local_mc_recv_for` ended the lookup on any failed
+# read, so a stop and continue of the process while it waited (the RX socket's
+# wait is armed) missed an answer that came after it. The last rows: a silent
+# RX, its wait armed for 3 s, stopped twice in a 400 ms window, is a miss at
+# the window's end, not at a stop, and not past the end (each read waits what
+# is left of the window, not what the socket was armed with). Mutation: ending
+# the loop on EINTR fails the answer row and the floor; arming no read with
+# what is left fails the ceiling.
+fn test_mdns_eintr() {
+    if (THREADS_CONCURRENT != 1) { assert_eq(1, 1, "mdns eintr: threads unavailable — skipped"); return 0; }
+    if (_t_pk == 0) { _t_pk = alloc(2048); }
+    var pid = _t_stopper_start(1);
+    if (pid < 0) { assert_eq(1, 1, "mdns eintr: pipes or fork unavailable — skipped"); return 0; }
+    var rx = _sandhi_local_mc_rx_open(_t_grp(), 15365, _t_lo());
+    if (rx < 0) {
+        _t_stopper_end(pid);
+        assert_eq(1, 1, "mdns eintr: multicast setsockopt unavailable — skipped");
+        return 0;
+    }
+    var rn = _t_pk_head(0, 0x84, 0x00, 0, 1, 0, 0);
+    rn = _t_pk_a(rn, "myservice.local", 0x8001, 10, 1, 2, 3);
+    _t_md_rsp = alloc(256);
+    memcpy(_t_md_rsp, _t_pk, rn);
+    _t_md_rn = rn;
+    var th = thread_create(&_t_md_responder, 0);
+    if (th == 0) {
+        net_drop_multicast(rx, _t_grp(), _t_lo());
+        sock_close(rx);
+        _t_stopper_end(pid);
+        assert_eq(1, 1, "mdns eintr: threads unavailable — skipped");
+        return 0;
+    }
+    _t_stopper_go();
+    var got = _sandhi_local_mc_recv_for_tmo(default_alloc(), rx, "myservice.local", 3000);
+    thread_join(th);
+    _t_stopper_end(pid);
+    net_drop_multicast(rx, _t_grp(), _t_lo());
+    sock_close(rx);
+    assert_eq(got, _t_ip(10, 1, 2, 3), "mdns eintr: stopped and continued while it waits, the answer after it");
+
+    pid = _t_stopper_start(2);
+    if (pid < 0) { return 0; }
+    rx = _sandhi_local_mc_rx_open(_t_grp(), 15365, _t_lo());
+    if (rx < 0) {
+        _t_stopper_end(pid);
+        return 0;
+    }
+    sock_set_recv_timeout(rx, 3, 0);
+    _t_stopper_go();
+    var t0 = clock_now_ms();
+    var g2 = _sandhi_local_mc_recv_for_tmo(default_alloc(), rx, "myservice.local", 400);
+    var ms = clock_now_ms() - t0;
+    _t_stopper_end(pid);
+    net_drop_multicast(rx, _t_grp(), _t_lo());
+    sock_close(rx);
+    assert_eq(g2, 0, "mdns eintr: a silent RX stopped twice, a miss");
+    assert(ms >= 350, "mdns eintr: at the window's end, not at a stop");
+    assert_lt(ms, 1500, "mdns eintr: and not past it");
+    return 0;
+}
+#endif
+
+#ifndef CYRIUS_TARGET_LINUX
+fn test_dns_eintr() {
+    assert_eq(1, 1, "dns eintr: the stop-and-continue trigger is Linux's — skipped");
+    return 0;
+}
+
+fn test_dns_empty_datagram() {
+    assert_eq(1, 1, "dns empty: the stub nameserver rows are Linux's — skipped");
+    return 0;
+}
+
+fn test_dns_send_eintr() {
+    assert_eq(1, 1, "dns send eintr: the stop-and-continue trigger is Linux's — skipped");
+    return 0;
+}
+
+fn test_mdns_eintr() {
+    assert_eq(1, 1, "mdns eintr: the stop-and-continue trigger is Linux's — skipped");
+    return 0;
+}
+#endif
 
 # ================================================================
 # Runner
@@ -496,10 +998,22 @@ fn main() {
     test_daimon_bounded();
     test_group("discovery/daimon/heap");
     test_daimon_heap();
+    test_group("discovery/daimon/fixed_arena");
+    test_daimon_fixed_arena();
     test_group("discovery/copies");
     test_discovery_copies();
     test_group("discovery/register/remote");
     test_register_remote();
+    test_group("discovery/mdns/rooted_qname");
+    test_mdns_rooted_qname();
+    test_group("discovery/dns/eintr");
+    test_dns_eintr();
+    test_group("discovery/dns/empty_datagram");
+    test_dns_empty_datagram();
+    test_group("discovery/dns/send_eintr");
+    test_dns_send_eintr();
+    test_group("discovery/mdns/eintr");
+    test_mdns_eintr();
     return assert_summary();
 }
 

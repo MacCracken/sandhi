@@ -205,9 +205,10 @@ fn _sandhi_client_user_header_is_reserved(name): bool {
 
 # Construct the wire-format request as a Str. user_headers may be 0.
 # Body is sent separately — the builder emits headers + blank line only.
-# `keep_alive` controls the trailing Connection header — 1 omits it
-# (HTTP/1.1 default is keep-alive); 0 emits "Connection: close" so the
-# peer drops the conn after the response.
+# `keep_alive` controls the trailing Connection header — 1 sends
+# "Connection: TE" (HTTP/1.1 default is keep-alive); 0 sends
+# "Connection: close, TE" so the peer drops the conn after the response.
+# (TE: the request's TE field, see the builder; 1.14.1.)
 #
 # 1.2.0 audit: the prior `_a` wrapper called the bare `_v` impl, which
 # routed every str_builder op through `default_alloc()` — `a` was
@@ -325,13 +326,19 @@ fn _sandhi_client_build_request_va(a, method, full_path, host_header, user_heade
         }
     }
 
+    # Every request carries TE (the default above, or the caller's), so its
+    # Connection lists the TE option (RFC 9110 §10.1.4), beside `close` when
+    # the conn is not kept. A caller's Connection never goes out (reserved
+    # above), so there is no other Connection to merge with. Kept alive, the
+    # HTTP/1.1 default, Connection names nothing else.
+    #
+    # 1.14.1 — a kept request sent no Connection and a closing one
+    # `Connection: close`, neither naming TE, so an intermediary that does not
+    # know TE could pass it on to the next hop.
     if (keep_alive == 1) {
-        # HTTP/1.1 default — omit Connection altogether. Some old
-        # proxies infer keep-alive only when "Keep-Alive" is explicit;
-        # the tradeoff is wire bytes. Default behavior: omit.
-        bad = bad | str_builder_add_cstr_a(a, sb, "\r\n");
+        bad = bad | str_builder_add_cstr_a(a, sb, "Connection: TE\r\n\r\n");
     } else {
-        bad = bad | str_builder_add_cstr_a(a, sb, "Connection: close\r\n\r\n");
+        bad = bad | str_builder_add_cstr_a(a, sb, "Connection: close, TE\r\n\r\n");
     }
     if (bad != 0) { return 0; }
     return str_builder_build_a(a, sb);
@@ -600,6 +607,12 @@ fn _sandhi_http_do_impl(method, url, user_headers, body, body_len, max_bytes,
 # path should share (`_sandhi_http_do_impl_a`; stream, download and the h2
 # promotion since 1.14.1): `req` is read only for 0-RTT, so it may be 0 when
 # `ctx` does not opt in.
+#
+# 1.14.1 — a failed TLS handshake is CONNECT when its socket failed (the peer
+# closed or reset it, a signal interrupted it), TIMEOUT when the deadline, or
+# with none `read_ms` / `write_ms`, ended it, and TLS only when the TLS layer
+# refused (`_sandhi_conn_hs_err`). Every failed handshake was TLS, which the
+# _retry verbs do not retry (R9-CLIENT-1).
 fn _sandhi_http_open_a(a, u, method, req, connect_ms, read_ms, write_ms,
   deadline_ms, has_policy, ctx, err_cell): i64 {
     store64(err_cell, SANDHI_ERR_CONNECT);
@@ -688,7 +701,8 @@ fn _sandhi_http_open_a(a, u, method, req, connect_ms, read_ms, write_ms,
             store64(err_cell, SANDHI_ERR_TIMEOUT);
         } elif (oe == SANDHI_CONN_OPEN_TLS) {
             store64(err_cell, SANDHI_ERR_TLS);
-            # A handshake cut short by the deadline is the deadline's.
+            # A handshake cut short by the deadline is the deadline's (the
+            # deprecated libssl backend records every failed one as TLS).
             if (deadline_ms > 0 && clock_now_ms() >= deadline_ms) { store64(err_cell, SANDHI_ERR_TIMEOUT); }
         }
         return 0;
@@ -713,6 +727,13 @@ fn _sandhi_req_is_head(req_data): bool {
 # is left of it or `write_ms`, whichever is sooner; the bytes written are added
 # to the word at `sent_cell`. Returns 0, `0 - _SANDHI_EAGAIN` on a timeout, or
 # -1 on any other failure. 1.14.0
+#
+# 1.14.1 — over TLS a write is bounded as a whole by the deadline
+# (`_sandhi_conn_tls_bound`); the TLS layer then waits on the socket itself,
+# so `write_ms` bounds TLS sends only when there is no deadline. It is never
+# made a deadline of its own: a TLS write is the whole buffer handed to it (a
+# request body), and an upload that took longer than `write_ms` to drain
+# would fail however steadily the peer read.
 fn _sandhi_conn_send_all_dl(conn, buf, len, write_ms, deadline_ms, sent_cell): i64 {
     var sent = 0;
     while (sent < len) {
@@ -724,19 +745,60 @@ fn _sandhi_conn_send_all_dl(conn, buf, len, write_ms, deadline_ms, sent_cell): i
             if (write_ms > 0 && write_ms < left) { armed = write_ms; }
             _sandhi_conn_set_timeout_ms(sandhi_conn_fd(conn), armed, _SANDHI_SO_SNDTIMEO);
         }
-        var t0 = clock_now_ms();
-        _sandhi_conn_tls_bound(conn, write_ms, deadline_ms);   # 1.14.1
-        var n = sandhi_conn_send(conn, buf + sent, len - sent);
-        _sandhi_conn_tls_bound(conn, 0, 0);
+        var n = _sandhi_conn_send_dl(conn, buf + sent, len - sent, armed, write_ms, deadline_ms);
         if (n == 0 - _SANDHI_EAGAIN) { return 0 - _SANDHI_EAGAIN; }
-        if (n <= 0) {
-            if (armed > 0 && clock_now_ms() - t0 >= armed) { return 0 - _SANDHI_EAGAIN; }
-            return 0 - 1;
-        }
+        if (n <= 0) { return 0 - 1; }
         sent = sent + n;
         store64(sent_cell, load64(sent_cell) + n);
     }
     return 0;
+}
+
+# One write of up to `len` bytes for `_sandhi_conn_send_all_dl`, the socket
+# armed for `armed` ms (0 = none) and, over TLS, the write bounded as a whole
+# by `deadline_ms`: what `sandhi_conn_send` returns, except that a failed
+# write that took the whole of `armed` is `0 - _SANDHI_EAGAIN` (a TLS write
+# reports an expired SO_SNDTIMEO as -1).
+#
+# 1.14.1 — a plaintext write a signal interrupted before any byte went (EINTR:
+# a handler installed without SA_RESTART, and any handler while the socket has
+# SO_SNDTIMEO) is made again with what is left of `armed`, so neither the
+# deadline nor `write_ms` stretches. It failed the request as CONNECT. A TLS
+# write is not made again: without a deadline the TLS layer fails it (-1,
+# CONNECT; a stdlib limit), and under one it waits on the socket itself.
+#
+# 1.14.1 — unlike a read (`_sandhi_conn_recv_dl`), a failed TLS write is not
+# asked what failed: a write reads nothing, so no refusal by the server
+# reaches it, and an alert the server sent before resetting the conn under
+# the write is never read: CONNECT (a stdlib limit).
+fn _sandhi_conn_send_dl(conn, buf, len, armed, write_ms, deadline_ms): i64 {
+    var t0 = clock_now_ms();
+    var n = 0;
+    var cut = 0;
+    loop {
+        _sandhi_conn_tls_bound(conn, deadline_ms);
+        n = sandhi_conn_send(conn, buf, len);
+        _sandhi_conn_tls_bound(conn, 0);
+        if (n != 0 - _SANDHI_EINTR) { break; }
+        if (armed > 0) {
+            var left = armed - (clock_now_ms() - t0);
+            if (left <= 0) {
+                n = 0 - _SANDHI_EAGAIN;
+                break;
+            }
+            _sandhi_conn_set_timeout_ms(sandhi_conn_fd(conn), left, _SANDHI_SO_SNDTIMEO);
+            cut = 1;
+        }
+    }
+    # Without a deadline nothing re-arms the socket before the next write: it
+    # keeps `write_ms`.
+    if (cut == 1 && deadline_ms <= 0) {
+        _sandhi_conn_set_timeout_ms(sandhi_conn_fd(conn), write_ms, _SANDHI_SO_SNDTIMEO);
+    }
+    if (n <= 0 && n != 0 - _SANDHI_EAGAIN && armed > 0 && clock_now_ms() - t0 >= armed) {
+        return 0 - _SANDHI_EAGAIN;
+    }
+    return n;
 }
 
 # Send the request (unless 0-RTT already delivered it) and the body, then
@@ -818,7 +880,16 @@ fn _sandhi_http_exchange_err_a(a, nread, x, max_bytes): i64 {
     # complete. PROTOCOL, as the download path reports the same condition
     # (1.9.12); this used to come back SANDHI_OK with the short body.
     if (nread == 0 - _SANDHI_RECV_TRUNCATED) { return _sandhi_resp_err_a(a, SANDHI_ERR_PROTOCOL); }
+    # 1.14.1 — a chunk size that is not hex or is over 0x7FFFFFFF: PROTOCOL, as
+    # the parser, the stream and the download report the same bytes. It shared
+    # 0 - 1 with a read error and read CONNECT, which the _retry verbs sent
+    # again (R7-CLIENT-2).
+    if (nread == 0 - _SANDHI_RECV_MALFORMED) { return _sandhi_resp_err_a(a, SANDHI_ERR_PROTOCOL); }
     if (nread == 0 - _SANDHI_RECV_OOM) { return _sandhi_resp_err_a(a, SANDHI_ERR_INTERNAL); }
+    # 1.14.1 — a read the TLS layer refused (the server's alert after the
+    # handshake, a record that breaks TLS): TLS, as a refused handshake is. It
+    # read CONNECT, which the _retry verbs sent again (R11-TLS-1).
+    if (nread == 0 - _SANDHI_RECV_TLS) { return _sandhi_resp_err_a(a, SANDHI_ERR_TLS); }
     return _sandhi_resp_err_a(a, SANDHI_ERR_CONNECT);
 }
 
@@ -842,7 +913,8 @@ fn _sandhi_http_exchange_err_a(a, nread, x, max_bytes): i64 {
 # 1.14.1 — a peer that closes before any response byte is CONNECT, as a reset
 # is (the retry verbs retry it); it was a PROTOCOL parse of an empty buffer.
 # The response to a HEAD request is parsed without a body (the framing read
-# already ended it at the header block).
+# already ended it at the header block). A read the TLS layer refused is TLS
+# (`_sandhi_http_exchange_err_a`).
 fn _sandhi_http_exchange_a(a, conn, req, body, body_len, max_bytes,
   read_ms, write_ms, deadline_ms): i64 {
     var x[48];
@@ -888,6 +960,11 @@ fn _sandhi_http_exchange_keepalive_a(a, conn, req, body, body_len, max_bytes,
 # closes before any response byte on a conn that is not retried is CONNECT
 # (was a PROTOCOL parse of an empty buffer); a HEAD's response is parsed
 # without a body.
+#
+# 1.14.1 — a reused conn the TLS layer refused before any response byte (a
+# server may refuse a stale session that a fresh handshake passes) is sent
+# again once too, as one the peer closed is; a refusal on the fresh conn is
+# TLS (R11-TLS-1).
 fn _sandhi_http_exchange_keepalive_rc_a(a, conn, req, body, body_len, max_bytes,
   read_ms, write_ms, deadline_ms, pool, host, port, use_tls, reused, retry_ok, again_cell): i64 {
     store64(again_cell, 0);
@@ -899,7 +976,7 @@ fn _sandhi_http_exchange_keepalive_rc_a(a, conn, req, body, body_len, max_bytes,
         # message boundary, so the conn is closed rather than returned.
         sandhi_conn_close(conn);
         if (reused == 1 && load64(&x + _SANDHI_XCHG_OFF_GOT) == 0
-          && (nread == 0 - 1 || nread == 0)
+          && (nread == 0 - 1 || nread == 0 || nread == 0 - _SANDHI_RECV_TLS)
           && (retry_ok == 1 || load64(&x + _SANDHI_XCHG_OFF_SENT) == 0)) {
             store64(again_cell, 1);
             return 0;

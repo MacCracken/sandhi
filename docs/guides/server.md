@@ -157,6 +157,11 @@ var extra = "X-My-Header: foo\r\nCache-Control: no-store\r\n";
 sandhi_server_send_response(cfd, 200, "OK", "application/json", b, bl, extra);
 ```
 
+A 1xx, 204 or 304 goes out without `Content-Length` and without the body, whatever
+`body_len` says (RFC 9110 §8.6; since 1.14.1, for `sandhi_server_send_response` and
+`sandhi_server_send_response_c`). `Content-Type` is still sent when you pass one: on a
+304 it can describe the representation a cache is updating.
+
 ### 204 No Content
 
 ```
@@ -176,7 +181,17 @@ sandhi_server_send_chunked_end(cfd);
 ```
 
 Each `send_chunk` emits `<hex-len>\r\n<data>\r\n` on the wire.
-`send_chunked_end` emits the terminal `0\r\n\r\n`.
+`send_chunked_end` emits the terminal `0\r\n\r\n`, and only it ends the body: since
+1.14.1 a `send_chunk` with a length of 0 (an empty piece, say an upstream read that
+returned nothing) sends nothing and returns `0`, as does a negative length. Through
+1.14.0 a length of 0 wrote `0\r\n\r\n`, so the client ended the body there and every
+later chunk fell outside the response; a negative length broke the framing. A stream
+you ended with `send_chunk(cfd, p, 0)` is no longer ended: call `send_chunked_end`.
+
+The status line carries the code's registered reason phrase (`404 Not Found`; a code
+with none gets an empty phrase, which RFC 9112 allows). Through 1.14.0 every status
+read `OK`. A 1xx, 204 or 304 gets no `Transfer-Encoding`, because its head is the whole
+response: send no chunks and no terminal chunk after it (since 1.14.1).
 
 All three return `0` once every byte is written, and a negative value otherwise
 (see [Responses](#responses)). Check the result and stop streaming on a negative one. A
@@ -188,6 +203,32 @@ before that all three always returned 0).
 Every serve loop ignores SIGPIPE (Linux and macOS; Windows and agnos have no
 SIGPIPE), so a write to a client that has gone returns `-EPIPE` instead of
 terminating the server. macOS has been covered since 1.10.6.
+
+## Routing
+
+```
+var router = sandhi_router_new(app_ctx);
+sandhi_router_add(router, "GET", "/notes/:id", &get_note);  # fn(app_ctx, cfd, buf, blen, params)
+sandhi_server_run_opts(addr, port, &sandhi_server_router_handler, router, opts);
+```
+
+A route handler reads its `:name` segments with `sandhi_route_param_int(params, 0)` or
+`sandhi_route_param_a(a, params, 0)`. A path no route matches is answered `404`, one
+matched with another method `405`. The TLS loops take `&sandhi_server_router_handler_c`
+(route handlers then write with the `_c` senders), and `&sandhi_server_router_handler_cp`
+runs those same handlers on the plaintext loops.
+
+Since 1.14.1 a request target in absolute-form (`GET http://host/x HTTP/1.1`, which RFC
+9112 §3.2.2 has every server accept) is routed by its path and query, as `/x` is;
+`http://host` and `http://host?q=1` route as `/` and `/?q=1`. Through 1.14.0 it matched
+no route and was answered `404`. One whose authority carries userinfo
+(`http://user@host/x`, RFC 9110 §4.2.4) or is not a host with an optional port (an
+empty host, RFC 9110 §4.2.1, or `http://a:b/x`) is answered `400`.
+`sandhi_server_get_path` still returns the target as written. Routing it is safe behind
+a front end: a conforming proxy forwards a request to an origin in origin-form (RFC 9112
+§3.2.1), so absolute-form reaches the router only from a client talking to it directly,
+or through a front end that passes targets on unchanged, whose path rules must then read
+the target's path, as the router does.
 
 ## Status constants
 
@@ -207,8 +248,12 @@ Two bounds, both on by default:
   complete request, the TLS handshake included. A peer that keeps sending one byte
   just inside every read timeout never trips `idle_ms`, and through 1.10.6 it held
   a serve loop or a pooled worker indefinitely. Past the budget a plaintext request
-  is answered `408 Request Timeout` and closed; a TLS connection is closed (the
-  session has failed, so nothing can be written on it). `0` disables it.
+  is answered `408 Request Timeout` and closed; a TLS connection is closed without
+  an answer. If the budget ran out while the server was waiting for more of the
+  request after the handshake, the session is still sound and the close sends a TLS
+  `close_notify`; if it ran out before the handshake was done or inside a TLS read
+  (in the middle of a record, say), the session has failed and nothing more is sent.
+  `0` disables it.
 
 ```
 var opts = sandhi_server_options_new();
@@ -224,9 +269,12 @@ applies.
 
 Since 1.14.1:
 
-- **Over TLS, with a request budget set, `idle_ms` bounds a silent peer:** the handshake as
-  a whole and each record read must finish within it. Before, a silent HTTPS peer held a
-  pooled worker for all of `request_ms`.
+- **Over TLS, with a request budget set, `idle_ms` bounds a silent peer, as over plaintext:**
+  the server waits at most `idle_ms` for the handshake's first byte, and before each read of
+  the request for its next bytes. Before, a silent HTTPS peer held a pooled worker for all
+  of `request_ms`. A peer that keeps sending, however slowly, is bounded by `request_ms`
+  alone, and so is one that stops in the middle of a TLS record or of the handshake. On
+  agnos, which has no poll, `request_ms` is the only bound over TLS.
 - **A refusal's drain is bounded.** After a 413, 400 or 501 the server reads and discards
   what the client is still sending, so the client can read the answer. That drain now
   ends after 1 s in total (and 1 MiB); a peer dribbling a byte every 90 ms held it for
@@ -252,9 +300,21 @@ Before calling your handler, the accept loop refuses requests that carry any of:
   a CR or NUL in a header value, HTTP/1.1 without `Host`, `Transfer-Encoding` on
   HTTP/1.0, and a `Content-Length` that is not one run of digits (a sign, an empty value,
   or a list such as `5, 5`).
+- Since 1.14.1, a `Host` value that is not `host[:port]` (RFC 9110 §7.2, RFC 9112 §3.2):
+  a space, `/` or `@` inside it (`a b/c@d`, `user@evil.example`), a control or non-ASCII
+  byte (an internationalized name goes as its `xn--` form), a port that is not digits
+  (`a:b`), an unclosed or malformed `[...]` literal. Accepted: an empty value, a name or
+  IPv4 address (letters, digits, `-._~!$&'()*+,;=`, `%HH`, a trailing dot), an IPv6
+  literal in brackets (`[::1]`, with a `%25` zone, or an IPvFuture such as `[v1.x]`), each
+  optionally followed by `:` and digits (an empty port included).
+- Since 1.14.1, a `Transfer-Encoding` whose final coding is not `chunked`, applied once
+  (`chunked, gzip`, `gzip`, `chunked, chunked`): the body cannot be framed (RFC 9112
+  §6.3). Through 1.14.0 it was answered `501`.
 
 On any of these, the server replies `400 Bad Request` directly and your handler
-never runs. No consumer code needed.
+never runs. No consumer code needed. A request body framed by `chunked` but in a
+coding the server cannot decode beneath it (`gzip, chunked`) is answered
+`501 Not Implemented`; a `chunked` body alone is decoded for you (since 1.14.0).
 
 ## Options
 
@@ -265,8 +325,11 @@ never runs. No consumer code needed.
 - `sandhi_server_options_request_ms(opts, ms)` — whole-request budget from accept
   (default 60000; 0 disables). 1.10.7.
 - `sandhi_server_options_max_request(opts, n)` — largest request buffered, headers
-  plus body (default 64 KiB; larger is answered 413). A memory knob: one buffer per
-  pooled worker or in-flight async connection.
+  plus body (default 64 KiB; larger is answered 413, and since 1.14.1 a request of
+  exactly `n` bytes is served: it was answered 413 too). A memory knob: one buffer per
+  pooled worker or in-flight async connection. Since 1.14.1 a loop takes its buffers
+  and arenas only once it is listening and gives them back when it returns, so a start
+  that fails to bind keeps nothing and a restart with the same options reuses them.
 - `sandhi_server_options_max_conns(opts, n)` — worker threads for `_run_pooled` /
   `_run_pooled_tls`, per-drain cap for `_run_async` (default 128). The workers are
   real threads on Linux, macOS and Windows (macOS and Windows since 1.10.9). On

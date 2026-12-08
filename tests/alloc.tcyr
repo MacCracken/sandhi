@@ -2236,7 +2236,7 @@ fn _t_h2s_client(arg) {
 
 fn test_h2_conn_shared_by_threads() {
     if (THREADS_CONCURRENT != 1) { assert_eq(1, 1, "h2 shared: no concurrent threads — skipped"); return 0; }
-    if (_t_h2s_pair(39851) != 0) { assert_eq(1, 1, "h2 shared: loopback unavailable — skipped"); return 0; }
+    if (_t_h2s_pair(19851) != 0) { assert_eq(1, 1, "h2 shared: loopback unavailable — skipped"); return 0; }
     var nt = _t_h2s_threads();
     _t_h2s_want = 1 + nt * _t_h2s_iters();
     _t_h2s_served = 0;
@@ -2288,12 +2288,12 @@ fn test_h2_conn_shared_by_threads() {
 }
 
 # The h2 conn carries its lock. `SANDHI_H2_CONN_STRUCT_SIZE` 80 → 88 (and 88 →
-# 144 at 1.13.6, for the flow-control and retirement slots; 144 → 184 at 1.14.1).
+# 144 at 1.13.6, for the flow-control and retirement slots; 144 → 200 at 1.14.1).
 fn test_h2_conn_has_mutex() {
     var a = arena_allocator(8192);
     var c = sandhi_h2_conn_new_a(a, 0);
     assert_neq(c, 0, "h2 conn: built");
-    assert_eq(SANDHI_H2_CONN_STRUCT_SIZE, 184, "h2 conn: struct 184 bytes");
+    assert_eq(SANDHI_H2_CONN_STRUCT_SIZE, 200, "h2 conn: struct 200 bytes");
     assert_neq(load64(c + SANDHI_H2_CONN_OFF_MUTEX), 0, "h2 conn: owns a mutex");
     return 0;
 }
@@ -2344,7 +2344,7 @@ fn test_h2_conn_new_fails_closed() {
 # checks the new connection received nothing (POSIX hands out the lowest free fd;
 # where the number is not reused the write-check skips).
 fn test_h2_pool_close_clears_conn() {
-    if (_t_h2s_pair(39852) != 0) { assert_eq(1, 1, "h2 close: loopback unavailable — skipped"); return 0; }
+    if (_t_h2s_pair(19852) != 0) { assert_eq(1, 1, "h2 close: loopback unavailable — skipped"); return 0; }
     var old_cfd = _t_h2s_cfd;
     var old_sfd = _t_h2s_sfd;
     var h2c = sandhi_h2_conn_new(_t_h2s_conn(old_cfd));
@@ -2353,7 +2353,7 @@ fn test_h2_pool_close_clears_conn() {
     sandhi_http_pool_close_h2_conns(pool);
     sock_close(old_sfd);
     assert_eq(sandhi_h2_conn_underlying(h2c), 0, "h2 close: the conn slot is cleared");
-    if (_t_h2s_pair(39853) != 0) { assert_eq(1, 1, "h2 close: second pair unavailable — skipped"); return 0; }
+    if (_t_h2s_pair(19853) != 0) { assert_eq(1, 1, "h2 close: second pair unavailable — skipped"); return 0; }
     var a = arena_allocator(1200000);
     var r = sandhi_h2_request_a(a, h2c, "GET", "http://h2.test/stale", 0, 0, 0);
     assert_eq(sandhi_http_status(r), 0, "h2 close: a request on the stale conn gets no status");
@@ -3028,14 +3028,14 @@ fn _t_rd_chain(port_a, port_b, which): i64 {
 }
 
 fn test_redirect_chain_cred_digest() {
-    var r1 = _t_rd_chain(39861, 39862, 1);
+    var r1 = _t_rd_chain(19861, 19862, 1);
     if (r1 < 0) {
         assert_eq(1, 1, "redirect digest: loopback or threads unavailable — skipped");
     } else {
         assert_eq(_t_rd_status, 200, "redirect digest: the 1.1 driver followed A's 302 to B");
         assert_eq(r1, 1, "redirect digest: and B's hop was keyed under no credentials");
     }
-    var r2 = _t_rd_chain(39863, 39864, 2);
+    var r2 = _t_rd_chain(19863, 19864, 2);
     if (r2 < 0) {
         assert_eq(1, 1, "redirect digest: loopback or threads unavailable — skipped");
     } else {
@@ -3328,7 +3328,7 @@ fn _t_hp_peer_report(arg) {
 # window (measured live at 1.13.1), and one response over the stream window
 # stalled alone.
 fn test_h2_flow_control_recv() {
-    if (_t_hp_setup(39870) != 0) { assert_eq(1, 1, "h2 flow: loopback or threads unavailable — skipped"); return 0; }
+    if (_t_hp_setup(19870) != 0) { assert_eq(1, 1, "h2 flow: loopback or threads unavailable — skipped"); return 0; }
     var h2c = sandhi_h2_conn_new(_t_h2s_conn(_t_h2s_cfd));
     _t_hp_sizes = alloc(24);
     store64(_t_hp_sizes, 56000);
@@ -3355,7 +3355,7 @@ fn test_h2_flow_control_recv() {
 # the peer's windows were never consulted, and a header block over 8 KB was
 # refused.
 fn test_h2_request_body_and_headers() {
-    if (_t_hp_setup(39871) != 0) { assert_eq(1, 1, "h2 send: loopback or threads unavailable — skipped"); return 0; }
+    if (_t_hp_setup(19871) != 0) { assert_eq(1, 1, "h2 send: loopback or threads unavailable — skipped"); return 0; }
     var h2c = sandhi_h2_conn_new(_t_h2s_conn(_t_h2s_cfd));
     _t_hp_sizes = 0;
     var peer = thread_create(&_t_hp_peer_report, 3);
@@ -3402,7 +3402,7 @@ fn test_h2_request_body_and_headers() {
 # The peer's SETTINGS_MAX_HEADER_LIST_SIZE is enforced before sending: a larger
 # list is refused locally, and the conn carries on.
 fn test_h2_max_header_list() {
-    if (_t_hp_setup(39872) != 0) { assert_eq(1, 1, "h2 hdr list: loopback or threads unavailable — skipped"); return 0; }
+    if (_t_hp_setup(19872) != 0) { assert_eq(1, 1, "h2 hdr list: loopback or threads unavailable — skipped"); return 0; }
     var h2c = sandhi_h2_conn_new(_t_h2s_conn(_t_h2s_cfd));
     _t_hp_sizes = alloc(8);
     sandhi_h2_settings_pair_encode(_t_hp_sizes, 0, SANDHI_H2_SETTINGS_MAX_HEADER_LIST_SIZE, 600);
@@ -3459,7 +3459,7 @@ fn _t_hp_peer_tag(arg) {
 # the table held the decoded strings in the request's arena, and rebuilt its vecs
 # there, so after the arena was reset the next response read reused memory.
 fn test_h2_decode_table_survives_arena_reset() {
-    if (_t_hp_setup(39873) != 0) { assert_eq(1, 1, "h2 dec table: loopback or threads unavailable — skipped"); return 0; }
+    if (_t_hp_setup(19873) != 0) { assert_eq(1, 1, "h2 dec table: loopback or threads unavailable — skipped"); return 0; }
     var h2c = sandhi_h2_conn_new(_t_h2s_conn(_t_h2s_cfd));
     var peer = thread_create(&_t_hp_peer_tag, 0);
     var a = arena_allocator(2400000);
@@ -3481,7 +3481,7 @@ fn test_h2_decode_table_survives_arena_reset() {
 # decoder. Through 1.13.5 a peer advertising 0 emptied sandhi's decode table, and
 # the entries the peer's encoder then referenced were gone.
 fn test_h2_peer_header_table_size() {
-    if (_t_hp_setup(39874) != 0) { assert_eq(1, 1, "h2 table size: loopback or threads unavailable — skipped"); return 0; }
+    if (_t_hp_setup(19874) != 0) { assert_eq(1, 1, "h2 table size: loopback or threads unavailable — skipped"); return 0; }
     var h2c = sandhi_h2_conn_new(_t_h2s_conn(_t_h2s_cfd));
     var peer = thread_create(&_t_hp_peer_tag, 1);
     var a = arena_allocator(2400000);
@@ -3522,7 +3522,7 @@ fn _t_hp_peer_fail(arg) {
 fn test_h2_failed_exchange_retired() {
     var which = 0;
     while (which < 2) {
-        if (_t_hp_setup(39875 + which) != 0) { assert_eq(1, 1, "h2 retire: loopback or threads unavailable — skipped"); return 0; }
+        if (_t_hp_setup(19875 + which) != 0) { assert_eq(1, 1, "h2 retire: loopback or threads unavailable — skipped"); return 0; }
         var h2c = sandhi_h2_conn_new(_t_h2s_conn(_t_h2s_cfd));
         var pool = sandhi_http_pool_new(8, 90000);
         sandhi_http_pool_put_h2(pool, "h2.test", 80, 0, h2c);
@@ -3551,7 +3551,7 @@ fn test_h2_failed_exchange_retired() {
     }
     # A pooled conn flagged for GOAWAY outside an exchange is closed by the take
     # that drops it.
-    if (_t_hp_setup(39883) != 0) { return 0; }
+    if (_t_hp_setup(19883) != 0) { return 0; }
     var gc = sandhi_h2_conn_new(_t_h2s_conn(_t_h2s_cfd));
     var gp = sandhi_http_pool_new(8, 90000);
     sandhi_http_pool_put_h2(gp, "h2.test", 80, 0, gc);
@@ -3597,13 +3597,13 @@ fn test_client_tls_handshake_deadline() {
         assert_eq(1, 1, "tls deadline: TLS or threads unavailable — skipped");
         return 0;
     }
-    var lfd = _t_rd_listen(39899);
+    var lfd = _t_rd_listen(19899);
     if (lfd < 0) { assert_eq(1, 1, "tls deadline: loopback unavailable — skipped"); return 0; }
     var th = thread_create(&_t_tls_dribble, lfd);
     var o = sandhi_http_options_new();
     sandhi_http_options_total_ms(o, 1000);
     var t0 = clock_now_ms();
-    var r = sandhi_http_get_opts("https://127.0.0.1:39899/x", 0, o);
+    var r = sandhi_http_get_opts("https://127.0.0.1:19899/x", 0, o);
     var ms = clock_now_ms() - t0;
     thread_join(th);
     sock_close(lfd);
@@ -3652,7 +3652,7 @@ fn _t_hp_peer_goaway(arg) {
 fn test_h2_goaway_graceful() {
     var m = 0;
     while (m < 3) {
-        if (_t_hp_setup(39894 + m) != 0) { assert_eq(1, 1, "h2 goaway: loopback or threads unavailable — skipped"); return 0; }
+        if (_t_hp_setup(19894 + m) != 0) { assert_eq(1, 1, "h2 goaway: loopback or threads unavailable — skipped"); return 0; }
         var h2c = sandhi_h2_conn_new(_t_h2s_conn(_t_h2s_cfd));
         var peer = thread_create(&_t_hp_peer_goaway, m);
         var a = arena_allocator(2400000);
@@ -3684,7 +3684,7 @@ fn test_h2_goaway_graceful() {
 # 1 MiB cap; the `_auto` path takes the request's. Mutation: allocating the body
 # at the cap up front fails the arena row.
 fn test_h2_response_buffers_grow() {
-    if (_t_hp_setup(39897) != 0) { assert_eq(1, 1, "h2 grow: loopback or threads unavailable — skipped"); return 0; }
+    if (_t_hp_setup(19897) != 0) { assert_eq(1, 1, "h2 grow: loopback or threads unavailable — skipped"); return 0; }
     var h2c = sandhi_h2_conn_new(_t_h2s_conn(_t_h2s_cfd));
     _t_hp_sizes = alloc(24);
     store64(_t_hp_sizes, 2);
@@ -3708,7 +3708,7 @@ fn test_h2_response_buffers_grow() {
     _t_hp_done();
     _t_hp_sizes = 0;
 
-    if (_t_hp_setup(39898) != 0) { return 0; }
+    if (_t_hp_setup(19898) != 0) { return 0; }
     var h2b = sandhi_h2_conn_new(_t_h2s_conn(_t_h2s_cfd));
     var pool = sandhi_http_pool_new(8, 90000);
     sandhi_http_pool_put_h2(pool, "h2.test", 80, 0, h2b);
@@ -3776,7 +3776,7 @@ fn _t_hp_peer_amplify(arg) {
 }
 
 fn test_h2_response_hpack_bounded() {
-    if (_t_hp_setup(39884) != 0) { assert_eq(1, 1, "h2 hpack bound: loopback or threads unavailable — skipped"); return 0; }
+    if (_t_hp_setup(19884) != 0) { assert_eq(1, 1, "h2 hpack bound: loopback or threads unavailable — skipped"); return 0; }
     var h2c = sandhi_h2_conn_new(_t_h2s_conn(_t_h2s_cfd));
     var peer = thread_create(&_t_hp_peer_amplify, 0);
     var a = arena_allocator(4000000);
@@ -3795,7 +3795,7 @@ fn test_h2_response_hpack_bounded() {
     thread_join(peer);
     _t_hp_done();
 
-    if (_t_hp_setup(39885) != 0) { return 0; }
+    if (_t_hp_setup(19885) != 0) { return 0; }
     var h2b = sandhi_h2_conn_new(_t_h2s_conn(_t_h2s_cfd));
     var peer2 = thread_create(&_t_hp_peer_amplify, 1);
     var a2 = arena_allocator(2400000);
@@ -3834,7 +3834,7 @@ fn _t_hp_peer_padded(arg) {
 }
 
 fn test_h2_headers_padding_and_push() {
-    if (_t_hp_setup(39877) != 0) { assert_eq(1, 1, "h2 padded: loopback or threads unavailable — skipped"); return 0; }
+    if (_t_hp_setup(19877) != 0) { assert_eq(1, 1, "h2 padded: loopback or threads unavailable — skipped"); return 0; }
     var h2c = sandhi_h2_conn_new(_t_h2s_conn(_t_h2s_cfd));
     var peer = thread_create(&_t_hp_peer_padded, 0);
     var a = arena_allocator(2400000);
@@ -3850,7 +3850,7 @@ fn test_h2_headers_padding_and_push() {
 # The client's preface SETTINGS turn push off (ENABLE_PUSH 0); through 1.13.5
 # they were empty, which leaves push on.
 fn test_h2_preface_disables_push() {
-    if (_t_hp_setup(39878) != 0) { assert_eq(1, 1, "h2 preface: loopback or threads unavailable — skipped"); return 0; }
+    if (_t_hp_setup(19878) != 0) { assert_eq(1, 1, "h2 preface: loopback or threads unavailable — skipped"); return 0; }
     var h2c = sandhi_h2_conn_new(_t_h2s_conn(_t_h2s_cfd));
     sandhi_h2_conn_send_preface_and_settings(h2c);
     var buf = alloc(64);
@@ -3955,7 +3955,7 @@ fn _t_cy_overruns(): i64 {
 # buffer each took a NUL one past their end, and a 20,000-octet frame (sandhi
 # never raises MAX_FRAME_SIZE from 16,384) was read whole.
 fn test_h2_recv_frame_bounds() {
-    if (_t_hp_setup(39879) != 0) { assert_eq(1, 1, "h2 frame read: loopback unavailable — skipped"); return 0; }
+    if (_t_hp_setup(19879) != 0) { assert_eq(1, 1, "h2 frame read: loopback unavailable — skipped"); return 0; }
     var h2c = sandhi_h2_conn_new(_t_h2s_conn(_t_h2s_cfd));
     _t_cy_list = vec_new();
     _t_cy_big = 0;
@@ -4005,7 +4005,7 @@ fn test_h2_frame_one_write() {
 # Twenty exchanges on a pair with no TCP_NODELAY from the test: the h2 conn sets
 # its own. Through 1.13.5 each took about 80 ms over loopback (measured at 1.13.3).
 fn test_h2_exchange_latency() {
-    if (_t_hp_setup(39880) != 0) { assert_eq(1, 1, "h2 latency: loopback or threads unavailable — skipped"); return 0; }
+    if (_t_hp_setup(19880) != 0) { assert_eq(1, 1, "h2 latency: loopback or threads unavailable — skipped"); return 0; }
     var h2c = sandhi_h2_conn_new(_t_h2s_conn(_t_h2s_cfd));
     _t_hp_sizes = alloc(20 * 8);
     var k = 0;
@@ -4074,7 +4074,7 @@ fn _t_hp_peer_churn(arg) {
 }
 
 fn test_h2_exchange_heap_flat() {
-    if (_t_hp_setup(39881) != 0) { assert_eq(1, 1, "h2 heap: loopback or threads unavailable — skipped"); return 0; }
+    if (_t_hp_setup(19881) != 0) { assert_eq(1, 1, "h2 heap: loopback or threads unavailable — skipped"); return 0; }
     var h2c = sandhi_h2_conn_new(_t_h2s_conn(_t_h2s_cfd));
     _t_hp_churn = 0;
     var peer = thread_create(&_t_hp_peer_churn, 11);
@@ -4092,7 +4092,7 @@ fn test_h2_exchange_heap_flat() {
     thread_join(peer);
     _t_hp_done();
 
-    if (_t_hp_setup(39882) != 0) { return 0; }
+    if (_t_hp_setup(19882) != 0) { return 0; }
     h2c = sandhi_h2_conn_new(_t_h2s_conn(_t_h2s_cfd));
     _t_hp_churn = 1;
     peer = thread_create(&_t_hp_peer_churn, 160);
@@ -4220,10 +4220,10 @@ fn _t_hf_get(a, url, o): i64 {
 # take and put (128 B each) and the put's idle wrapper. agnostic, agnosai, selah
 # and pramana each measured it. Now none, with or without a pool.
 fn test_client_heap_flat() {
-    var th = _t_hf_start(39871);
+    var th = _t_hf_start(19871);
     if (th == 0) { assert_eq(1, 1, "client heap: loopback or threads unavailable — skipped"); return 0; }
     var a = arena_allocator(1048576);
-    var url = "http://127.0.0.1:39871/x";
+    var url = "http://127.0.0.1:19871/x";
     var o = sandhi_http_options_new_a(a);
     _t_hf_get(a, url, o);
     reset_via(a);
@@ -4269,11 +4269,11 @@ fn test_client_heap_flat() {
 # there. The conn owns its memory now. Mutation: allocating the plaintext conn
 # from `a` in the finalize fails the "after the arena was overwritten" row.
 fn test_client_pooled_conn_outlives_arena() {
-    var th = _t_hf_start(39872);
+    var th = _t_hf_start(19872);
     if (th == 0) { assert_eq(1, 1, "pool owns: loopback or threads unavailable — skipped"); return 0; }
     var p = sandhi_http_pool_new(4, 60000);
     var a = arena_allocator(1048576);
-    var url = "http://127.0.0.1:39872/x";
+    var url = "http://127.0.0.1:19872/x";
     var o = sandhi_http_options_new_a(a);
     sandhi_http_options_pool(o, p);
     assert_eq(_t_hf_get(a, url, o), 200, "pool owns: the first request answers");
@@ -4298,17 +4298,17 @@ fn test_client_pooled_conn_outlives_arena() {
 # now starts at 16 KiB and grows to the response. Mutation: reserving `max`
 # up front fails the first row.
 fn test_client_response_buffer_grows() {
-    var th = _t_hf_start(39873);
+    var th = _t_hf_start(19873);
     if (th == 0) { assert_eq(1, 1, "resp buffer: loopback or threads unavailable — skipped"); return 0; }
     var a = arena_allocator(1048576);
     var o = sandhi_http_options_new_a(a);
     sandhi_http_options_max_response_bytes(o, 67108864);
-    assert_eq(_t_hf_get(a, "http://127.0.0.1:39873/x", o), 200,
+    assert_eq(_t_hf_get(a, "http://127.0.0.1:19873/x", o), 200,
       "resp buffer: a 64 MiB cap fits a 1 MiB arena");
     reset_via(a);
     o = sandhi_http_options_new_a(a);
     sandhi_http_options_max_response_bytes(o, 67108864);
-    var r = sandhi_http_get_opts_a(a, "http://127.0.0.1:39873/many", 0, o);
+    var r = sandhi_http_get_opts_a(a, "http://127.0.0.1:19873/many", 0, o);
     assert_eq(sandhi_http_status(r), 200, "resp buffer: a 40,000-byte body arrives whole");
     assert_eq(sandhi_http_body_len(r), 40000, "resp buffer: every byte of it");
     assert_eq(load8(sandhi_http_body(r) + 39999), 120, "resp buffer: up to the last");
@@ -4316,7 +4316,7 @@ fn test_client_response_buffer_grows() {
     var b = alloc_used();
     var o2 = sandhi_http_options_new();
     sandhi_http_options_max_response_bytes(o2, 67108864);
-    sandhi_http_get_opts("http://127.0.0.1:39873/x", 0, o2);
+    sandhi_http_get_opts("http://127.0.0.1:19873/x", 0, o2);
     assert(alloc_used() - b < 65536, "resp buffer: the default allocator keeps a small response's worth, not the cap");
     _t_hf_end(th);
     return 0;
@@ -4326,14 +4326,14 @@ fn test_client_response_buffer_grows() {
 # one, and a declared Content-Length over the cap was read until the buffer
 # filled. It is refused at the header block now, with a message.
 fn test_client_over_cap_message() {
-    var th = _t_hf_start(39874);
+    var th = _t_hf_start(19874);
     if (th == 0) { assert_eq(1, 1, "over cap: loopback or threads unavailable — skipped"); return 0; }
     var a = arena_allocator(1048576);
     var o = sandhi_http_options_new_a(a);
     sandhi_http_options_max_response_bytes(o, 4096);
     sandhi_http_options_total_ms(o, 2000);
     var t0 = clock_now_ms();
-    var r = sandhi_http_get_opts_a(a, "http://127.0.0.1:39874/big", 0, o);
+    var r = sandhi_http_get_opts_a(a, "http://127.0.0.1:19874/big", 0, o);
     assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_PROTOCOL, "over cap: a declared 1,000,000 over a 4096 cap is PROTOCOL");
     assert(clock_now_ms() - t0 < 1000, "over cap: refused at the header block, not at the deadline");
     assert_streq(sandhi_http_err_message(r),
@@ -4342,7 +4342,7 @@ fn test_client_over_cap_message() {
     reset_via(a);
     o = sandhi_http_options_new_a(a);
     sandhi_http_options_max_response_bytes(o, 32);
-    r = sandhi_http_get_opts_a(a, "http://127.0.0.1:39874/x", 0, o);
+    r = sandhi_http_get_opts_a(a, "http://127.0.0.1:19874/x", 0, o);
     assert_streq(sandhi_http_err_message(r), "http: the response exceeds max_response_bytes (32)",
       "over cap: a header block over the cap says so without a length");
     _t_hf_end(th);
@@ -4357,19 +4357,19 @@ fn test_client_over_cap_message() {
 # Mutation: dropping the per-read arm in `_sandhi_http_recv_framed_a` hangs
 # the first row past its bound (the test reads it under a 5 s guard).
 fn test_client_total_ms_bounds_silence() {
-    var lfd = _t_rd_listen(39875);
+    var lfd = _t_rd_listen(19875);
     if (lfd < 0) { assert_eq(1, 1, "total_ms: loopback unavailable — skipped"); return 0; }
     var o = sandhi_http_options_new();
     sandhi_http_options_total_ms(o, 300);
     var t0 = clock_now_ms();
-    var r = sandhi_http_get_opts("http://127.0.0.1:39875/x", 0, o);
+    var r = sandhi_http_get_opts("http://127.0.0.1:19875/x", 0, o);
     var ms = clock_now_ms() - t0;
     assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_TIMEOUT, "total_ms: a silent server is a TIMEOUT");
     assert(ms < 1200, "total_ms: at about the 300 ms deadline");
     var p = sandhi_http_pool_new(2, 60000);
     sandhi_http_options_pool(o, p);
     t0 = clock_now_ms();
-    r = sandhi_http_get_opts("http://127.0.0.1:39875/x", 0, o);
+    r = sandhi_http_get_opts("http://127.0.0.1:19875/x", 0, o);
     ms = clock_now_ms() - t0;
     assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_TIMEOUT, "total_ms: pooled, too");
     assert(ms < 1200, "total_ms: pooled, at about the deadline");
@@ -4377,7 +4377,7 @@ fn test_client_total_ms_bounds_silence() {
         var o2 = sandhi_http_options_new();
         sandhi_http_options_total_ms(o2, 300);
         t0 = clock_now_ms();
-        r = sandhi_http_get_opts("https://127.0.0.1:39875/x", 0, o2);
+        r = sandhi_http_get_opts("https://127.0.0.1:19875/x", 0, o2);
         ms = clock_now_ms() - t0;
         assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_TIMEOUT, "total_ms: a TLS handshake no one answers is a TIMEOUT");
         assert(ms < 1200, "total_ms: at about the deadline");
@@ -4392,7 +4392,7 @@ fn test_client_total_ms_bounds_silence() {
 # conn that fails before any response byte is retried once on a fresh conn
 # when the method is idempotent or nothing was written.
 fn test_client_stale_pooled_conn() {
-    var th = _t_hf_start(39876);
+    var th = _t_hf_start(19876);
     if (th == 0) { assert_eq(1, 1, "stale conn: loopback or threads unavailable — skipped"); return 0; }
     _t_hf_close = 1;
     var p = sandhi_http_pool_new(4, 60000);
@@ -4401,7 +4401,7 @@ fn test_client_stale_pooled_conn() {
     var ok = 0;
     var k = 0;
     while (k < 5) {
-        if (_t_hf_get(default_alloc(), "http://127.0.0.1:39876/x", o) == 200) { ok = ok + 1; }
+        if (_t_hf_get(default_alloc(), "http://127.0.0.1:19876/x", o) == 200) { ok = ok + 1; }
         sleep_ms(20);
         k = k + 1;
     }
@@ -4411,11 +4411,11 @@ fn test_client_stale_pooled_conn() {
 
     # The retry itself: a reused conn whose peer has gone, past the take check.
     var a = arena_allocator(1048576);
-    var lfd2 = _t_rd_listen(39877);
+    var lfd2 = _t_rd_listen(19877);
     var cfd = 0 - 1;
     if (lfd2 >= 0) {
         var ct, c = tcp_socket();
-        if (is_err_result(ct) == 0 && is_err_result(sock_connect(c, INADDR_LOOPBACK(), 39877)) == 0) {
+        if (is_err_result(ct) == 0 && is_err_result(sock_connect(c, INADDR_LOOPBACK(), 19877)) == 0) {
             var at, sfd = sock_accept(lfd2);
             if (is_err_result(at) == 0) { sock_close(sfd); cfd = c; }
         }
@@ -4423,21 +4423,21 @@ fn test_client_stale_pooled_conn() {
     }
     if (cfd >= 0) {
         sleep_ms(20);
-        var u = sandhi_url_parse_a(a, "http://127.0.0.1:39877/x");
-        var req = _sandhi_client_build_request_va(a, "GET", "/x", "127.0.0.1:39877", 0, 0, 1);
+        var u = sandhi_url_parse_a(a, "http://127.0.0.1:19877/x");
+        var req = _sandhi_client_build_request_va(a, "GET", "/x", "127.0.0.1:19877", 0, 0, 1);
         var conn = _t_h2s_conn(cfd);
         var r = _sandhi_http_exchange_keepalive_a(a, conn, req, 0, 0, 0, 0, 0, 0, p,
-          "127.0.0.1", 39877, 0, 1, 1);
+          "127.0.0.1", 19877, 0, 1, 1);
         assert_eq(r, 0, "stale conn: a reused conn that fails before the response asks for a retry");
         var ct2, c2 = tcp_socket();
-        var lfd3 = _t_rd_listen(39878);
-        if (lfd3 >= 0 && is_err_result(sock_connect(c2, INADDR_LOOPBACK(), 39878)) == 0) {
+        var lfd3 = _t_rd_listen(19878);
+        if (lfd3 >= 0 && is_err_result(sock_connect(c2, INADDR_LOOPBACK(), 19878)) == 0) {
             var at2, s2 = sock_accept(lfd3);
             sock_close(s2);
             sleep_ms(20);
-            var req2 = _sandhi_client_build_request_va(a, "POST", "/x", "127.0.0.1:39878", 0, 3, 1);
+            var req2 = _sandhi_client_build_request_va(a, "POST", "/x", "127.0.0.1:19878", 0, 3, 1);
             r = _sandhi_http_exchange_keepalive_a(a, _t_h2s_conn(c2), req2, "abc", 3, 0, 0, 0, 0, p,
-              "127.0.0.1", 39878, 0, 1, 0);
+              "127.0.0.1", 19878, 0, 1, 0);
             assert_neq(r, 0, "stale conn: a POST that was written is not sent again");
             assert_neq(sandhi_http_err_kind(r), SANDHI_OK, "stale conn: it fails instead");
             sock_close(lfd3);
@@ -4590,9 +4590,9 @@ fn _t_b1_opts(total_ms, p): i64 {
 # a TIMEOUT. Mutation: treating every 1xx as final in `_sandhi_pool_final_head`
 # fails the first and the pooled rows.
 fn test_b1_interim_responses() {
-    var th = _t_b1_start(39931, 1);
+    var th = _t_b1_start(19931, 1);
     if (th == 0) { assert_eq(1, 1, "interim: loopback or threads unavailable — skipped"); return 0; }
-    var url = "http://127.0.0.1:39931/x";
+    var url = "http://127.0.0.1:19931/x";
     var r = sandhi_http_get_opts(url, 0, _t_b1_opts(2000, 0));
     assert_eq(sandhi_http_err_kind(r), SANDHI_OK, "interim: 103, 100, then 200 is OK");
     assert_eq(sandhi_http_status(r), 200, "interim: with the final status, not 103");
@@ -4619,22 +4619,22 @@ fn test_b1_interim_responses() {
 # EOF the server never sent. Mutation: dropping the status check before the
 # terminator in `_sandhi_pool_final_head` turns the banner row into a TIMEOUT.
 fn test_b1_unframeable_heads() {
-    var th = _t_b1_start(39932, 6);
+    var th = _t_b1_start(19932, 6);
     if (th == 0) { assert_eq(1, 1, "heads: loopback or threads unavailable — skipped"); return 0; }
     var p = sandhi_http_pool_new(2, 60000);
     var t0 = clock_now_ms();
-    var r = sandhi_http_get_opts("http://127.0.0.1:39932/x", 0, _t_b1_opts(2000, p));
+    var r = sandhi_http_get_opts("http://127.0.0.1:19932/x", 0, _t_b1_opts(2000, p));
     var ms = clock_now_ms() - t0;
     assert_eq(sandhi_http_status(r), 101, "heads: a 101 comes back as itself");
     assert(ms < 1000, "heads: at once, not at the deadline");
     assert_eq(sandhi_http_pool_idle_count(p), 0, "heads: and its conn is not pooled");
     sandhi_http_pool_close(p);
     _t_b1_end(th);
-    th = _t_b1_start(39933, 7);
+    th = _t_b1_start(19933, 7);
     if (th == 0) { return 0; }
     p = sandhi_http_pool_new(2, 60000);
     t0 = clock_now_ms();
-    r = sandhi_http_get_opts("http://127.0.0.1:39933/x", 0, _t_b1_opts(2000, p));
+    r = sandhi_http_get_opts("http://127.0.0.1:19933/x", 0, _t_b1_opts(2000, p));
     ms = clock_now_ms() - t0;
     assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_PROTOCOL, "heads: a banner that is not HTTP is PROTOCOL");
     assert(ms < 1000, "heads: at once, not at the deadline");
@@ -4659,12 +4659,12 @@ fn test_b1_header_block_capped() {
         i = i + 1;
     }
     _t_b1_big_len = n * ll;
-    var th = _t_b1_start(39934, 8);
+    var th = _t_b1_start(19934, 8);
     if (th == 0) { assert_eq(1, 1, "header cap: loopback or threads unavailable — skipped"); return 0; }
     var o = _t_b1_opts(2500, 0);
     sandhi_http_options_max_response_bytes(o, 16777216);
     var t0 = clock_now_ms();
-    var r = sandhi_http_get_opts("http://127.0.0.1:39934/x", 0, o);
+    var r = sandhi_http_get_opts("http://127.0.0.1:19934/x", 0, o);
     var ms = clock_now_ms() - t0;
     assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_PROTOCOL, "header cap: a header block past 64 KiB is PROTOCOL");
     assert(ms < 1500, "header cap: refused at the cap, not at the deadline");
@@ -4698,8 +4698,8 @@ fn test_b1_hdr_scan_resumes() {
     _t_b1_hdr_case("HTTP/1.1 200 OK\r\nA: 1\r\nB: 2\r\n\r\nbody", "hdr scan: CRLF block, byte by byte");
     _t_b1_hdr_case("HTTP/1.1 200 OK\nA: 1\n\nbody", "hdr scan: bare-LF block, byte by byte");
     _t_b1_hdr_case("HTTP/1.1 200 OK\r\nA: 1\r\n\nb\r\n\r\n", "hdr scan: a CR LF LF end, byte by byte");
-    # Two reads: the second holds the CRLFCRLF after an LFLF — as the whole-
-    # buffer search, the CRLFCRLF answers.
+    # Two reads: the second holds a CRLFCRLF after an LFLF. As the whole-buffer
+    # search, the first empty line (the LFLF) ends the head (1.14.1).
     var s = "HTTP/1.1 200 OK\r\nA: 1\n\nb\r\n\r\n";
     var hs[16];
     store64(&hs, 0);
@@ -4783,12 +4783,12 @@ fn test_b1_many_small_chunks() {
     var head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
     _t_b1_big = _t_b1_chunks(n, head);
     _t_b1_big_len = strlen(head) + n * 6 + 11;
-    var th = _t_b1_start(39935, 9);
+    var th = _t_b1_start(19935, 9);
     if (th == 0) { assert_eq(1, 1, "small chunks: loopback or threads unavailable — skipped"); return 0; }
     var o = _t_b1_opts(20000, 0);
     sandhi_http_options_max_response_bytes(o, 16777216);
     var t0 = clock_now_ms();
-    var r = sandhi_http_get_opts("http://127.0.0.1:39935/x", 0, o);
+    var r = sandhi_http_get_opts("http://127.0.0.1:19935/x", 0, o);
     var ms = clock_now_ms() - t0;
     assert_eq(sandhi_http_err_kind(r), SANDHI_OK, "small chunks: the response is OK");
     assert_eq(sandhi_http_body_len(r), n, "small chunks: every chunk decoded");
@@ -4802,17 +4802,17 @@ fn test_b1_many_small_chunks() {
 # and the next request read them as its response: TIMEOUT. Mutation: as in
 # test_b1_chunked_scan.
 fn test_b1_split_trailers() {
-    var th = _t_b1_start(39936, 2);
+    var th = _t_b1_start(19936, 2);
     if (th == 0) { assert_eq(1, 1, "trailers: loopback or threads unavailable — skipped"); return 0; }
     var p = sandhi_http_pool_new(2, 60000);
     var o = _t_b1_opts(2000, p);
-    var r = sandhi_http_get_opts("http://127.0.0.1:39936/one", 0, o);
+    var r = sandhi_http_get_opts("http://127.0.0.1:19936/one", 0, o);
     assert_eq(sandhi_http_status(r), 200, "trailers: the first answer");
     assert_eq(_t_b1_is(sandhi_http_body(r), "hello"), 1, "trailers: its body");
     assert_eq(_t_b1_is(sandhi_headers_get(sandhi_http_headers(r), "X-Trailer-Value"), "abc"), 1,
       "trailers: and the whole trailer field");
     var t0 = clock_now_ms();
-    r = sandhi_http_get_opts("http://127.0.0.1:39936/two", 0, o);
+    r = sandhi_http_get_opts("http://127.0.0.1:19936/two", 0, o);
     assert_eq(sandhi_http_status(r), 200, "trailers: the next request on the conn is answered");
     assert_eq(_t_b1_is(sandhi_http_body(r), "ok"), 1, "trailers: with its own body");
     assert(clock_now_ms() - t0 < 1000, "trailers: at once");
@@ -4839,31 +4839,31 @@ fn _t_b1_pooled(port, p): i64 {
 # would be the next request's first bytes. Mutation: restoring the five-byte
 # `close` compare fails the first two rows.
 fn test_b1_must_close() {
-    var th = _t_b1_start(39937, 3);
+    var th = _t_b1_start(19937, 3);
     if (th == 0) { assert_eq(1, 1, "must close: loopback or threads unavailable — skipped"); return 0; }
     var p = sandhi_http_pool_new(2, 60000);
-    assert_eq(_t_b1_pooled(39937, p), 200, "must close: an HTTP/1.0 answer");
+    assert_eq(_t_b1_pooled(19937, p), 200, "must close: an HTTP/1.0 answer");
     assert_eq(sandhi_http_pool_idle_count(p), 0, "must close: without keep-alive is not pooled");
     sandhi_http_pool_close(p);
     _t_b1_end(th);
-    th = _t_b1_start(39938, 4);
+    th = _t_b1_start(19938, 4);
     if (th == 0) { return 0; }
     p = sandhi_http_pool_new(2, 60000);
-    assert_eq(_t_b1_pooled(39938, p), 200, "must close: `keep-alive, close`");
+    assert_eq(_t_b1_pooled(19938, p), 200, "must close: `keep-alive, close`");
     assert_eq(sandhi_http_pool_idle_count(p), 0, "must close: closes");
     sandhi_http_pool_close(p);
     _t_b1_end(th);
-    th = _t_b1_start(39939, 5);
+    th = _t_b1_start(19939, 5);
     if (th == 0) { return 0; }
     p = sandhi_http_pool_new(2, 60000);
-    assert_eq(_t_b1_pooled(39939, p), 200, "must close: an HTTP/1.0 answer with keep-alive");
+    assert_eq(_t_b1_pooled(19939, p), 200, "must close: an HTTP/1.0 answer with keep-alive");
     assert_eq(sandhi_http_pool_idle_count(p), 1, "must close: is pooled");
     sandhi_http_pool_close(p);
     _t_b1_end(th);
-    th = _t_b1_start(39940, 10);
+    th = _t_b1_start(19940, 10);
     if (th == 0) { return 0; }
     p = sandhi_http_pool_new(2, 60000);
-    assert_eq(_t_b1_pooled(39940, p), 200, "must close: a body with bytes after it");
+    assert_eq(_t_b1_pooled(19940, p), 200, "must close: a body with bytes after it");
     assert_eq(sandhi_http_pool_idle_count(p), 0, "must close: is not pooled");
     sandhi_http_pool_close(p);
     _t_b1_end(th);
@@ -4875,16 +4875,16 @@ fn test_b1_must_close() {
 # 0 ms. Mutation: returning `read_ms` as is from `_sandhi_conn_arm_recv`
 # fails the second row.
 fn test_b1_negative_timeouts() {
-    var th = _t_b1_start(39941, 11);
+    var th = _t_b1_start(19941, 11);
     if (th == 0) { assert_eq(1, 1, "negative ms: loopback or threads unavailable — skipped"); return 0; }
     var p = sandhi_http_pool_new(2, 60000);
-    assert_eq(_t_b1_pooled(39941, p), 200, "negative ms: a first request pools its conn");
+    assert_eq(_t_b1_pooled(19941, p), 200, "negative ms: a first request pools its conn");
     var o = sandhi_http_options_new();
     sandhi_http_options_pool(o, p);
     sandhi_http_options_read_ms(o, 0 - 1);
     sandhi_http_options_write_ms(o, 0 - 1);
     var acc = _t_b1_accepted;
-    var r = sandhi_http_get_opts("http://127.0.0.1:39941/x", 0, o);
+    var r = sandhi_http_get_opts("http://127.0.0.1:19941/x", 0, o);
     assert_eq(sandhi_http_err_kind(r), SANDHI_OK, "negative ms: read_ms -1 on the pooled conn is no timeout");
     assert_eq(sandhi_http_status(r), 200, "negative ms: the answer");
     assert_eq(_t_b1_accepted - acc, 0, "negative ms: on the pooled conn");
@@ -4911,13 +4911,13 @@ fn _t_b1_conn_to(lfd, port, ends): i64 {
 # Mutation: dropping `_sandhi_pool_reap_stale` from take fails the take row;
 # dropping the sweep from put fails the other-route row.
 fn test_b1_pool_reaps_stale() {
-    var lfd = _t_rd_listen(39942);
+    var lfd = _t_rd_listen(19942);
     if (lfd < 0) { assert_eq(1, 1, "reap: loopback unavailable — skipped"); return 0; }
     var ends = vec_new();
     var p = sandhi_http_pool_new(8, 300);
-    var c1 = _t_b1_conn_to(lfd, 39942, ends);
-    var c2 = _t_b1_conn_to(lfd, 39942, ends);
-    var c3 = _t_b1_conn_to(lfd, 39942, ends);
+    var c1 = _t_b1_conn_to(lfd, 19942, ends);
+    var c2 = _t_b1_conn_to(lfd, 19942, ends);
+    var c3 = _t_b1_conn_to(lfd, 19942, ends);
     if (c1 == 0 || c2 == 0 || c3 == 0) { sock_close(lfd); assert_eq(1, 1, "reap: connect failed — skipped"); return 0; }
     _sandhi_pool_put(p, "a.test", 80, 0, c1);
     _sandhi_pool_put(p, "b.test", 80, 0, c3);
@@ -4928,7 +4928,7 @@ fn test_b1_pool_reaps_stale() {
     assert_eq(_sandhi_pool_take(p, "a.test", 80, 0), c2, "reap: take returns the fresh conn");
     assert_eq(sandhi_http_pool_idle_count(p), 1, "reap: and reaps the stale one under it");
     sandhi_conn_close(c2);
-    var c4 = _t_b1_conn_to(lfd, 39942, ends);
+    var c4 = _t_b1_conn_to(lfd, 19942, ends);
     assert_neq(c4, 0, "reap: a fourth conn");
     if (c4 != 0) {
         _sandhi_pool_put(p, "a.test", 80, 0, c4);
@@ -5086,12 +5086,12 @@ fn test_b1_tls_reads_bounded() {
     }
     var trust = sandhi_tls_policy_new_trust_store("programs/_tls_fixtures/cert.pem");
     var th[8];
-    var lfd = _t_b1_tls_start(39943, 1, &th);
+    var lfd = _t_b1_tls_start(19943, 1, &th);
     if (lfd < 0) { assert_eq(1, 1, "tls reads: loopback unavailable — skipped"); return 0; }
     var o = _t_b1_opts(1000, 0);
     sandhi_http_options_tls_policy(o, trust);
     var t0 = clock_now_ms();
-    var r = sandhi_http_get_opts("https://127.0.0.1:39943/x", 0, o);
+    var r = sandhi_http_get_opts("https://127.0.0.1:19943/x", 0, o);
     var ms = clock_now_ms() - t0;
     thread_join(load64(&th));
     sock_close(lfd);
@@ -5099,8 +5099,8 @@ fn test_b1_tls_reads_bounded() {
     assert(ms < 2000, "tls reads: at the 1 s total_ms, not when the peer stops");
 
     var buf = alloc(80);
-    lfd = _t_b1_tls_start(39944, 2, &th);
-    var c = sandhi_conn_open_with_policy(INADDR_LOOPBACK(), 39944, 1, "127.0.0.1", trust);
+    lfd = _t_b1_tls_start(19944, 2, &th);
+    var c = sandhi_conn_open_with_policy(INADDR_LOOPBACK(), 19944, 1, "127.0.0.1", trust);
     assert_neq(c, 0, "tls reads: a TLS conn to a silent peer");
     if (c != 0) {
         t0 = clock_now_ms();
@@ -5113,8 +5113,8 @@ fn test_b1_tls_reads_bounded() {
     thread_join(load64(&th));
     sock_close(lfd);
 
-    lfd = _t_b1_tls_start(39945, 3, &th);
-    c = sandhi_conn_open_with_policy(INADDR_LOOPBACK(), 39945, 1, "127.0.0.1", trust);
+    lfd = _t_b1_tls_start(19945, 3, &th);
+    c = sandhi_conn_open_with_policy(INADDR_LOOPBACK(), 19945, 1, "127.0.0.1", trust);
     assert_neq(c, 0, "tls reads: a TLS conn to a dribbling peer");
     if (c != 0) {
         t0 = clock_now_ms();
@@ -5127,8 +5127,8 @@ fn test_b1_tls_reads_bounded() {
     thread_join(load64(&th));
     sock_close(lfd);
 
-    lfd = _t_b1_tls_start(39946, 2, &th);
-    c = sandhi_conn_open_with_policy(INADDR_LOOPBACK(), 39946, 1, "127.0.0.1", trust);
+    lfd = _t_b1_tls_start(19946, 2, &th);
+    c = sandhi_conn_open_with_policy(INADDR_LOOPBACK(), 19946, 1, "127.0.0.1", trust);
     assert_neq(c, 0, "tls reads: a TLS conn for the expired-deadline rows");
     if (c != 0) {
         tls_set_deadline(sandhi_conn_tls_ctx(c), 1);
@@ -5140,6 +5140,196 @@ fn test_b1_tls_reads_bounded() {
     }
     thread_join(load64(&th));
     sock_close(lfd);
+    return 0;
+}
+
+# ================================================================
+# 1.14.1, third review — the pool's close keeps nothing (R3-CLIENT-3)
+# ================================================================
+
+# A plaintext conn record built by hand on the global heap; its close only
+# closes its socket, so the record is used again.
+fn _t_r3_record(): i64 {
+    var c = alloc(SANDHI_CONN_STRUCT_SIZE);
+    memset(c, 0, SANDHI_CONN_STRUCT_SIZE);
+    store64(c + SANDHI_CONN_OFF_KIND, SANDHI_CONN_PLAIN);
+    return c;
+}
+
+# Give the record `c` a fresh, unconnected socket: `c`, or 0.
+fn _t_r3_conn(c): i64 {
+    var t, fd = tcp_socket();
+    if (is_err_result(t) == 1) { return 0; }
+    store64(c + SANDHI_CONN_OFF_FD, fd);
+    return c;
+}
+
+# 1 when the record's socket has been closed (Linux: poll answers POLLNVAL);
+# 1 where that cannot be told.
+fn _t_r3_closed(c): i64 {
+    #ifndef CYRIUS_TARGET_WIN
+    #ifndef CYRIUS_TARGET_MACOS
+    #ifndef CYRIUS_TARGET_AGNOS
+    if (fd_wait_ready(load64(c + SANDHI_CONN_OFF_FD), 0, 0) != 0 - 9) { return 0; }
+    #endif
+    #endif
+    #endif
+    return 1;
+}
+
+# Route `i`'s host, "rNN.test", into `buf`.
+fn _t_r3_host(buf, i): i64 {
+    store8(buf, 114);
+    store8(buf + 1, 48 + i / 10);
+    store8(buf + 2, 48 + i % 10);
+    memcpy(buf + 3, ".test", 6);
+    return buf;
+}
+
+# 1.14.1 (R3-CLIENT-3) — `sandhi_http_pool_close` takes nothing from the
+# global heap, and a pool used again after it keeps each route's key and list
+# for the route's next put. Through 1.14.0 every call kept two vectors (about
+# 300 B, an empty pool's close included), and its `map_clear` dropped each
+# route's key and list, made again at the route's next put (about 470 B a
+# put and a close). The conns go 16 to a lock hold; one put after the close
+# began is left pooled. Mutations: collecting into a heap vector fails the
+# first row; clearing the map the second; dropping the put-time check the
+# last two.
+fn test_r3_pool_close_keeps_nothing() {
+    var p = sandhi_http_pool_new(4, 60000);
+    sandhi_http_pool_close(p);
+    var b = alloc_used();
+    var i = 0;
+    while (i < 1000) { sandhi_http_pool_close(p); i = i + 1; }
+    assert_eq(alloc_used() - b, 0, "pool close: 1,000 closes of an empty pool keep nothing on the global heap");
+    var c = _t_r3_record();
+    if (_t_r3_conn(c) == 0) { assert_eq(1, 1, "pool close: no sockets — skipped"); return 0; }
+    _sandhi_pool_put(p, "h.example", 80, 0, c);
+    sandhi_http_pool_close(p);
+    b = alloc_used();
+    i = 0;
+    while (i < 1000) {
+        if (_t_r3_conn(c) != 0) { _sandhi_pool_put(p, "h.example", 80, 0, c); }
+        sandhi_http_pool_close(p);
+        i = i + 1;
+    }
+    assert_eq(alloc_used() - b, 0, "pool close: nor 1,000 puts on a route, each closed");
+    assert_eq(sandhi_http_pool_idle_count(p), 0, "pool close: each close empties the route");
+    var recs = alloc(40 * 8);
+    i = 0;
+    while (i < 40) { store64(recs + i * 8, _t_r3_record()); i = i + 1; }
+    var hb[16];
+    var round = 0;
+    var grew = 0;
+    var closed = 0;
+    while (round < 2) {
+        b = alloc_used();
+        i = 0;
+        while (i < 40) {
+            var r = load64(recs + i * 8);
+            if (_t_r3_conn(r) != 0) { _sandhi_pool_put(p, _t_r3_host(&hb, i % 10), 80, 0, r); }
+            i = i + 1;
+        }
+        sandhi_http_pool_close(p);
+        grew = alloc_used() - b;
+        round = round + 1;
+    }
+    i = 0;
+    while (i < 40) {
+        closed = closed + _t_r3_closed(load64(recs + i * 8));
+        i = i + 1;
+    }
+    assert_eq(grew, 0, "pool close: 40 conns on 10 routes put again and closed keep nothing");
+    assert_eq(sandhi_http_pool_idle_count(p), 0, "pool close: all 40 taken off");
+    assert_eq(closed, 40, "pool close: and closed, across three lock holds");
+    if (_t_r3_conn(c) != 0) {
+        _sandhi_pool_put(p, "h.example", 80, 0, c);
+        store64(c + SANDHI_CONN_OFF_LAST_USED, clock_now_ms() + 60000);
+        sandhi_http_pool_close(p);
+        assert_eq(sandhi_http_pool_idle_count(p), 1, "pool close: a conn put after the close began stays pooled");
+        store64(c + SANDHI_CONN_OFF_LAST_USED, 0);
+        sandhi_http_pool_close(p);
+        assert_eq(sandhi_http_pool_idle_count(p), 0, "pool close: and the next close takes it");
+    }
+    return 0;
+}
+
+# 1.14.1 (R3-CLIENT-3, h2) — the h2 close takes nothing either. Each route
+# keeps its key, and a conn the promotion built stays, retired, among the
+# route's spares for its next promotion to revive; a conn a caller put is let
+# go of. Through 1.14.0 each close kept two vectors and dropped every route's
+# key and conn (about 900 B a route a close: the conn, its two tables, its
+# lock and the key) for the next promotion to build again. Mutations:
+# clearing the map fails the first three rows; collecting into a heap vector
+# the first.
+fn test_r3_h2_close_keeps_routes() {
+    var hs = alloc(SANDHI_H2_CONN_STRUCT_SIZE);
+    memset(hs, 0, SANDHI_H2_CONN_STRUCT_SIZE);
+    store64(hs + SANDHI_H2_CONN_OFF_PEER_FRAME, 16384);
+    store64(hs + SANDHI_H2_CONN_OFF_PEER_WINDOW, 65535);
+    store64(hs + SANDHI_H2_CONN_OFF_SEND_WINDOW, 65535);
+    var c = _t_r3_record();
+    var pool = sandhi_http_pool_new(8, 90000);
+    var first = 0;
+    var k = 0;
+    while (k < 2) {
+        if (_t_r3_conn(c) == 0) { assert_eq(1, 1, "h2 close: no sockets — skipped"); return 0; }
+        var h = _sandhi_h2_pool_install(pool, "h2.test", 443, 1, hs, c);
+        if (first == 0) { first = h; }
+        sandhi_http_pool_close(pool);
+        k = k + 1;
+    }
+    var b = alloc_used();
+    var fl0 = _fl_arena_pos;
+    var same = 0;
+    k = 0;
+    while (k < 100) {
+        if (_t_r3_conn(c) != 0 && _sandhi_h2_pool_install(pool, "h2.test", 443, 1, hs, c) == first) {
+            same = same + 1;
+        }
+        sandhi_http_pool_close(pool);
+        k = k + 1;
+    }
+    assert_eq(alloc_used() - b, 0, "h2 close: 100 promotions of a route, each closed, keep nothing on the global heap");
+    assert_eq(_fl_arena_pos - fl0, 0, "h2 close: nor on the freelist");
+    assert_eq(same, 100, "h2 close: each promotion revives the route's one conn");
+    assert_eq(sandhi_h2_conn_underlying(first), 0, "h2 close: which the close leaves detached");
+    assert_eq(sandhi_http_pool_take_h2(pool, "h2.test", 443, 1), 0, "h2 close: and the take passes over");
+
+    var p2 = sandhi_http_pool_new(8, 90000);
+    var hcs = alloc(80 * 8);
+    var i = 0;
+    while (i < 80) {
+        var rc = _t_r3_record();
+        if (_t_r3_conn(rc) == 0) { assert_eq(1, 1, "h2 close: no sockets — skipped"); return 0; }
+        store64(hcs + i * 8, sandhi_h2_conn_new(rc));
+        i = i + 1;
+    }
+    var hb[16];
+    var round = 0;
+    var grew = 0;
+    var gone = 0;
+    while (round < 2) {
+        b = alloc_used();
+        i = 0;
+        while (i < 40) {
+            sandhi_http_pool_put_h2(p2, _t_r3_host(&hb, i), 443, 1, load64(hcs + (round * 40 + i) * 8));
+            i = i + 1;
+        }
+        sandhi_http_pool_close_h2_conns(p2);
+        grew = alloc_used() - b;
+        round = round + 1;
+    }
+    i = 0;
+    while (i < 40) {
+        if (sandhi_h2_conn_underlying(load64(hcs + (40 + i) * 8)) == 0
+          && sandhi_http_pool_take_h2(p2, _t_r3_host(&hb, i), 443, 1) == 0) {
+            gone = gone + 1;
+        }
+        i = i + 1;
+    }
+    assert_eq(grew, 0, "h2 close: 40 routes put again and closed keep nothing");
+    assert_eq(gone, 40, "h2 close: each route's conn closed, across three lock holds, and let go of");
     return 0;
 }
 
@@ -5551,6 +5741,12 @@ fn main() {
 
     test_group("alloc/1141/b1_alpn_wire_len");
     test_b1_alpn_wire_len();
+
+    test_group("alloc/1141/r3_pool_close_keeps_nothing");
+    test_r3_pool_close_keeps_nothing();
+
+    test_group("alloc/1141/r3_h2_close_keeps_routes");
+    test_r3_h2_close_keeps_routes();
 
     return assert_summary();
 }

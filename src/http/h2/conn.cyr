@@ -10,7 +10,7 @@
 #   sandhi_h2_request  — HEADERS/DATA send (src/http/h2/request.cyr, Bite 5b)
 #   sandhi_h2_response — per-stream receive + decode (src/http/h2/response.cyr, Bite 5c)
 #
-# h2 connection struct (184 bytes; 144 through 1.14.0):
+# h2 connection struct (200 bytes; 144 through 1.14.0):
 #   +0    conn                  (sandhi_conn ptr — owned by us once attached)
 #   +8    hpack_enc_table       (sandhi_hpack_table — outbound dynamic)
 #   +16   hpack_dec_table       (sandhi_hpack_table — inbound dynamic)
@@ -32,9 +32,15 @@
 #   +144  exch_write_ms         (int — this exchange's write timeout, set under the lock; 1.14.1)
 #   +152  enc_update            (int — the HPACK table size the next header block must
 #                                announce, + 1; 0 = none owed; 1.14.1)
-#   +160  route_key             (cstr — the pool's key for this conn, or 0; 1.14.1)
+#   +160  route_key             (the pool key of the route whose promotion built this
+#                                conn, or 0; compared, never read through; 1.14.1)
 #   +168  magic                 (int — which sandhi constructor built it; 1.14.1)
-#   +176  in_exchange           (int — 1 while an exchange holds the lock; 1.14.1)
+#   +176  in_exchange           (int — the admission ticket: 1 while an exchange holds the
+#                                conn, taken by compare-and-swap; 1.14.1)
+#   +184  own_read_ms           (int — the socket's own read timeout, which an exchange
+#                                without timeouts of its own runs on; -1 = the socket's,
+#                                unknown to sandhi and untouched; 1.14.1)
+#   +192  own_write_ms          (int — the same for writes; 1.14.1)
 #
 # Bite 5a of 0.8.0.
 #
@@ -71,7 +77,12 @@ enum SandhiH2ConnOff {
     SANDHI_H2_CONN_OFF_IN_EXCH       = 176;
 }
 
-var SANDHI_H2_CONN_STRUCT_SIZE = 184;
+# The conn's own read timeout in ms, or -1 for its socket's, left alone.
+const _SANDHI_H2_CONN_OFF_OWN_READ_MS  = 184;
+# The conn's own write timeout in ms, or -1 for its socket's, left alone.
+const _SANDHI_H2_CONN_OFF_OWN_WRITE_MS = 192;
+
+var SANDHI_H2_CONN_STRUCT_SIZE = 200;
 
 # The magic of a conn built by sandhi_h2_conn_new_a.
 const _SANDHI_H2_CONN_MAGIC       = 0x5348324330303031;
@@ -150,6 +161,8 @@ fn sandhi_h2_conn_new_a(a, sandhi_conn_ptr): i64 {
     store64(c + SANDHI_H2_CONN_OFF_ROUTE_KEY, 0);
     store64(c + SANDHI_H2_CONN_OFF_MAGIC, _SANDHI_H2_CONN_MAGIC);
     store64(c + SANDHI_H2_CONN_OFF_IN_EXCH, 0);
+    store64(c + _SANDHI_H2_CONN_OFF_OWN_READ_MS, 0 - 1);
+    store64(c + _SANDHI_H2_CONN_OFF_OWN_WRITE_MS, 0 - 1);
     if (sandhi_conn_ptr != 0) { sock_set_nodelay(sandhi_conn_fd(sandhi_conn_ptr), 1); }
     return c;
 }
@@ -175,15 +188,17 @@ fn _h2_conn_owned(c): bool {
     return false;
 }
 
-# The pool key `c` is stored under, when a sandhi constructor built it and
-# the pool stored it; else 0.
+# The pool key of the route whose promotion built `c` (`_h2_conn_home`), when
+# a sandhi constructor built it; else 0. A pointer to compare: the key may be
+# in an allocator since reset.
 fn _h2_conn_route_key(c): i64 {
     var m = load64(c + SANDHI_H2_CONN_OFF_MAGIC);
     if (m != _SANDHI_H2_CONN_MAGIC && m != _SANDHI_H2_CONN_MAGIC_OWNED) { return 0; }
     return load64(c + SANDHI_H2_CONN_OFF_ROUTE_KEY);
 }
 
-# Record the pool key `c` is stored under (a sandhi-built conn only).
+# Record the pool key of the route whose promotion built `c` (a sandhi-built
+# conn only).
 fn _h2_conn_set_route_key(c, key): i64 {
     var m = load64(c + SANDHI_H2_CONN_OFF_MAGIC);
     if (m != _SANDHI_H2_CONN_MAGIC && m != _SANDHI_H2_CONN_MAGIC_OWNED) { return 0; }
@@ -293,23 +308,31 @@ fn sandhi_h2_conn_next_stream_id(c): i64 {
 # length, read the payload, return both.
 #
 # 1.14.1 — every read and write is bounded by this exchange's timeouts and
-# deadline (the EXCH_* slots, set under the conn's lock), each recv and each
-# send re-armed with what is left (S5-06): through 1.14.0 a write was bounded
+# deadline (the EXCH_* slots, set under the conn's lock; the conn's own for
+# the manual verbs, `_h2_conn_rw_restore`), each recv and each send re-armed
+# with what is left (S5-06): through 1.14.0 a write was bounded
 # by write_ms alone (0: not at all), and a frame dripped a byte at a time
 # reset the read timeout with every byte. A timeout is
 # `_SANDHI_H2_ERR_TIMEOUT` over TLS too (a failed read that took the whole
 # timeout armed for it counts as one, as on the HTTP/1.1 path), and a dead
 # connection (EOF, a reset, a failed write) is `_SANDHI_H2_ERR_IO` (S5-07):
 # through 1.14.0 both were `_SANDHI_H2_ERR_TRUNCATED`, which the exchange
-# reports as a protocol error.
+# reports as a protocol error. A read the TLS layer refused (the server's
+# alert, a record that breaks TLS) is `_SANDHI_H2_ERR_TLS`, reported as
+# SANDHI_ERR_TLS; it was `_SANDHI_H2_ERR_IO`, CONNECT (R11-TLS-1).
 
 # The payload capacity a frame reader's scratch starts with.
 const _SANDHI_H2_RX_FIRST = 1024;
+
+# A frame read the TLS layer refused.
+const _SANDHI_H2_ERR_TLS = 0 - 11;
 
 # What an error sentinel means for the exchange: a SANDHI_ERR_* kind.
 fn _h2_err_kind(code): i64 {
     if (code == _SANDHI_H2_ERR_TIMEOUT) { return SANDHI_ERR_TIMEOUT; }
     if (code == _SANDHI_H2_ERR_IO) { return SANDHI_ERR_CONNECT; }
+    if (code == _SANDHI_H2_ERR_TLS) { return SANDHI_ERR_TLS; }
+    if (code == _SANDHI_H2_ERR_OOM) { return SANDHI_ERR_INTERNAL; }
     return SANDHI_ERR_PROTOCOL;
 }
 
@@ -374,7 +397,7 @@ fn sandhi_h2_conn_send_frame(c, type, flags, stream_id, payload, payload_len): i
 
 # Read exactly `n` bytes into `buf` (room for n + 1: it is NUL-terminated),
 # each recv bounded by this exchange's read timeout and deadline. `n`, or
-# `_SANDHI_H2_ERR_TIMEOUT` / `_SANDHI_H2_ERR_IO`.
+# `_SANDHI_H2_ERR_TIMEOUT` / `_SANDHI_H2_ERR_TLS` / `_SANDHI_H2_ERR_IO`.
 fn _h2_conn_read_exact(c, conn, buf, n): i64 {
     var rms = load64(c + SANDHI_H2_CONN_OFF_EXCH_READ_MS);
     var dl = load64(c + SANDHI_H2_CONN_OFF_EXCH_DEADLINE);
@@ -382,6 +405,7 @@ fn _h2_conn_read_exact(c, conn, buf, n): i64 {
     while (have < n) {
         var r = _sandhi_conn_recv_dl(conn, buf + have, n - have, rms, dl);
         if (r == 0 - _SANDHI_EAGAIN) { return _SANDHI_H2_ERR_TIMEOUT; }
+        if (r == 0 - _SANDHI_RECV_TLS) { return _SANDHI_H2_ERR_TLS; }
         if (r <= 0) { return _SANDHI_H2_ERR_IO; }
         have = have + r;
     }
@@ -499,6 +523,34 @@ fn _h2_sock_timeout_ms(fd, ms, opt): i64 {
     var usec = (m - sec * 1000) * 1000;
     if (opt == _SANDHI_SO_SNDTIMEO) { return sock_set_send_timeout(fd, sec, usec); }
     return sock_set_recv_timeout(fd, sec, usec);
+}
+
+# Before an exchange with no timeouts of its own (the manual verbs), set the
+# socket's read and write timeouts back to the conn's own
+# (`_SANDHI_H2_CONN_OFF_OWN_READ_MS`): the read_ms / write_ms of the request
+# that promoted it, or none for a conn a caller built once an `_auto`
+# exchange has run on it. A conn a caller built that no `_auto` exchange has
+# touched keeps whatever its socket has. 1.14.1 — through 1.14.0 such an
+# exchange ran on what the last `_auto` exchange left on the socket.
+#
+# 1.14.1 — the own timeouts are this exchange's too (the EXCH_* slots: the
+# exchange clears them when it ends; after `sandhi_h2_request_send_a` they
+# stay until the conn's next exchange), so over TLS a read or write that
+# fails after lasting the whole of one is a timeout, as on plaintext and on
+# the `_auto` path. Through the third cut of 1.14.1 only the socket's were
+# set, and over TLS the manual verbs reported their own timeout as
+# SANDHI_ERR_CONNECT (S3-09, S5-07).
+fn _h2_conn_rw_restore(c): i64 {
+    var rms = load64(c + _SANDHI_H2_CONN_OFF_OWN_READ_MS);
+    var conn = sandhi_h2_conn_underlying(c);
+    if (rms < 0 || conn == 0) { return 0; }
+    var wms = load64(c + _SANDHI_H2_CONN_OFF_OWN_WRITE_MS);
+    var fd = sandhi_conn_fd(conn);
+    _h2_sock_timeout_ms(fd, rms, _SANDHI_SO_RCVTIMEO);
+    _h2_sock_timeout_ms(fd, wms, _SANDHI_SO_SNDTIMEO);
+    store64(c + SANDHI_H2_CONN_OFF_EXCH_READ_MS, rms);
+    store64(c + SANDHI_H2_CONN_OFF_EXCH_WRITE_MS, wms);
+    return 0;
 }
 
 fn sandhi_h2_conn_recv_frame(c, result_out): i64 {
@@ -675,8 +727,9 @@ fn _h2_conn_handshake_a(a, conn, rms, wms, dl, err_cell): i64 {
 # Make `c` the conn for `conn` with the settings the handshake struct `hs`
 # negotiated (the caller holds `c`'s lock): its tables emptied and at their
 # defaults, the encoder's maximum and any size update it owes from `hs`, a
-# fresh stream-id counter and flow-control state, and `c` live again. Used
-# for a conn the promotion builds and for one it revives. 1.14.1
+# fresh stream-id counter and flow-control state, its own timeouts the
+# handshake's (the promoting request's read_ms / write_ms), and `c` live
+# again. Used for a conn the promotion builds and for one it revives. 1.14.1
 fn _h2_conn_adopt_locked(c, hs, conn): i64 {
     var enc = sandhi_h2_conn_enc_table(c);
     _hpack_table_clear(enc);
@@ -699,6 +752,12 @@ fn _h2_conn_adopt_locked(c, hs, conn): i64 {
     store64(c + SANDHI_H2_CONN_OFF_EXCH_READ_MS, 0);
     store64(c + SANDHI_H2_CONN_OFF_EXCH_WRITE_MS, 0);
     store64(c + SANDHI_H2_CONN_OFF_EXCH_DEADLINE, 0);
+    var orm = load64(hs + SANDHI_H2_CONN_OFF_EXCH_READ_MS);
+    var owm = load64(hs + SANDHI_H2_CONN_OFF_EXCH_WRITE_MS);
+    if (orm < 0) { orm = 0; }
+    if (owm < 0) { owm = 0; }
+    store64(c + _SANDHI_H2_CONN_OFF_OWN_READ_MS, orm);
+    store64(c + _SANDHI_H2_CONN_OFF_OWN_WRITE_MS, owm);
     store64(c + SANDHI_H2_CONN_OFF_GOAWAY, 0);
     store64(c + SANDHI_H2_CONN_OFF_CONN, conn);
     store64(c + SANDHI_H2_CONN_OFF_DEAD, 0);

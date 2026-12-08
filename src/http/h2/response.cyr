@@ -14,7 +14,8 @@
 #     covers our stream, keep reading: the peer still finishes it (1.14.1).
 #     Otherwise surface SANDHI_ERR_REMOTE; the stream is dead. Either way
 #     the conn takes no further exchange.
-#   - WINDOW_UPDATE on stream 0: grows the conn's send window.
+#   - WINDOW_UPDATE on stream 0: grows the conn's send window. One that
+#     returns none of the request body sent carries nothing (1.14.1).
 #   - PUSH_PROMISE: refused as SANDHI_ERR_PROTOCOL. sandhi's SETTINGS turn
 #     push off, and a promise's header block would have to be decoded to
 #     keep HPACK in step.
@@ -54,7 +55,8 @@
 #   - A field name that is not lower case, a field that is
 #     connection-specific (RFC 9113 §8.2.2), or a value carrying CR or LF
 #     makes the response malformed (V-rest-03): through 1.14.0 they were
-#     kept, or dropped without a word.
+#     kept, or dropped without a word. So does a value that starts or ends
+#     with SP or HTAB (§8.2.1), which was kept, whitespace and all.
 #   - The body must be as long as a content-length says, unless the request
 #     was HEAD or the status is 204 or 304 (RFC 9113 §8.1.1, S5-13).
 #   - Frames that carry nothing for the exchange are counted, up to
@@ -113,7 +115,7 @@ const _H2RX_N1XX     = 144;
 const _H2RX_FAIL     = 152;
 const _H2RX_MSG      = 160;
 const _H2RX_IS_HEAD  = 168;
-const _H2RX_FRAG     = 176;
+const _H2RX_CREDIT   = 176;
 const _H2RX_SIZE     = 184;
 # Reader phase: the final response's headers are still to come.
 const _H2RX_PH_HEAD = 0;
@@ -161,6 +163,26 @@ fn _h2_field_name_ok(name): bool {
         var c = load8(name + i);
         if (c <= 32 || c >= 127 || c == 58) { return false; }
         if (c >= 65 && c <= 90) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+# 1 when `value` is a field value an h2 message may carry (RFC 9113 §8.2.1):
+# no CR or LF (the HPACK decoder refuses a NUL), and no SP or HTAB at its
+# start or its end. 1.14.1 — through 1.14.0 a value with whitespace at either
+# end was kept, and a dropped trailer field was not looked at.
+fn _h2_field_value_ok(value): bool {
+    if (value == 0) { return true; }
+    var n = strlen(value);
+    if (n == 0) { return true; }
+    var f = load8(value);
+    var l = load8(value + n - 1);
+    if (f == 32 || f == 9 || l == 32 || l == 9) { return false; }
+    var i = 0;
+    while (i < n) {
+        var c = load8(value + i);
+        if (c == 13 || c == 10) { return false; }
         i = i + 1;
     }
     return true;
@@ -254,8 +276,9 @@ fn _h2_decode_block_a(a, h2c, hblock, hblock_len, headers_out, trailers, list_ce
                 regular = regular + 1;
                 if (_h2_field_name_ok(name) == 0) { return 0; }
                 if (_h2_field_is_conn_specific(name) == 1) { return 0; }
+                if (_h2_field_value_ok(value) == 0) { return 0; }
                 if (trailers == 0 || _sandhi_resp_trailer_forbidden(name) == 0) {
-                    # -1: a CR or LF in the value (headers.cyr refuses it).
+                    # -1: a name that is not a token (headers.cyr refuses it).
                     if (sandhi_headers_add_a(a, headers_out, name, value) < 0) { return 0; }
                 }
             }
@@ -491,7 +514,11 @@ fn _h2_rx_block_bytes_a(a, h2c, rs, frag, n, fflags): i64 {
     return 0;
 }
 
-# A DATA frame. 0 to read on, 1 when the stream ended, -1 on failure.
+# A DATA frame. 0 to read on, 1 when the stream ended, -1 on failure. One
+# that does not end the stream and carries no data, padding or not, carries
+# nothing (`_h2_rx_idle`). 1.14.1 — through the first cut of 1.14.1 a
+# padding-only DATA frame was not counted (H2-2), and it never grew the
+# body, so a peer could send them without end.
 fn _h2_rx_data_a(a, h2c, rs, fflags, fsid, payload, flen): i64 {
     if (fsid != load64(rs + _H2RX_SID)) {
         return _h2_rx_fail(rs, SANDHI_ERR_PROTOCOL, "h2: DATA on a stream with no exchange");
@@ -525,7 +552,6 @@ fn _h2_rx_data_a(a, h2c, rs, fflags, fsid, payload, flen): i64 {
         store64(rs + _H2RX_PHASE, _H2RX_PH_DONE);
         return 1;
     }
-    if (flen == 0) { return _h2_rx_idle(rs); }
     # The stream's window, returned likewise while it stays open.
     var un = load64(rs + _H2RX_UNACKED) + flen;
     if (un >= _SANDHI_H2_WINDOW_RETURN_AT) {
@@ -534,6 +560,7 @@ fn _h2_rx_data_a(a, h2c, rs, fflags, fsid, payload, flen): i64 {
         un = 0;
     }
     store64(rs + _H2RX_UNACKED, un);
+    if (data_len == 0) { return _h2_rx_idle(rs); }
     return 0;
 }
 
@@ -544,19 +571,24 @@ fn _h2_rx_headers_a(a, h2c, rs, fflags, fsid, payload, flen): i64 {
     }
     store64(rs + _H2RX_INFO, load64(rs + _H2RX_INFO) | _SANDHI_H2X_STREAM_SEEN);
     if (load64(rs + _H2RX_PHASE) == _H2RX_PH_DONE) { return _h2_rx_fail(rs, SANDHI_ERR_PROTOCOL, 0); }
-    var n = _h2_headers_fragment(fflags, payload, flen, rs + _H2RX_FRAG);
+    var fo[8];
+    var n = _h2_headers_fragment(fflags, payload, flen, &fo);
     if (n < 0) { return _h2_rx_fail(rs, SANDHI_ERR_PROTOCOL, 0); }
     store64(rs + _H2RX_BLK_OPEN, 1);
     store64(rs + _H2RX_HB_LEN, 0);
     store64(rs + _H2RX_BLK_ES, 0);
     if ((fflags & SANDHI_H2_FLAG_END_STREAM) != 0) { store64(rs + _H2RX_BLK_ES, 1); }
-    return _h2_rx_block_bytes_a(a, h2c, rs, payload + load64(rs + _H2RX_FRAG), n, fflags);
+    return _h2_rx_block_bytes_a(a, h2c, rs, payload + load64(&fo), n, fflags);
 }
 
 # A GOAWAY: the conn takes no further exchange. A graceful one (NO_ERROR)
 # whose last-stream-id covers our stream lets the stream finish (RFC 9113
-# §6.8); one that does not cover it says the request was not processed.
+# §6.8); one that does not cover it says the request was not processed. A
+# graceful one after the conn's first carries nothing (`_h2_rx_idle`).
+# 1.14.1 — through the first cut of 1.14.1 a repeated one was not counted
+# (H2-2), so a peer could send them without end.
 fn _h2_rx_goaway(h2c, rs, payload, flen): i64 {
+    var seen = load64(h2c + SANDHI_H2_CONN_OFF_GOAWAY);
     store64(h2c + SANDHI_H2_CONN_OFF_GOAWAY, 1);
     var cells[16];
     if (sandhi_h2_goaway_decode(payload, flen, 0, &cells, &cells + 8) < 0) {
@@ -571,6 +603,7 @@ fn _h2_rx_goaway(h2c, rs, payload, flen): i64 {
         store64(rs + _H2RX_INFO, info);
         return _h2_rx_fail(rs, SANDHI_ERR_REMOTE, 0);
     }
+    if (seen != 0) { return _h2_rx_idle(rs); }
     return 0;
 }
 
@@ -585,6 +618,43 @@ fn _h2_rx_rst(rs, fsid, payload, flen): i64 {
     }
     store64(rs + _H2RX_INFO, info);
     return _h2_rx_fail(rs, SANDHI_ERR_REMOTE, 0);
+}
+
+# A WINDOW_UPDATE: on stream 0 the conn's send window grows. It carries
+# nothing (`_h2_rx_idle`) unless it is the connection's or our stream's and
+# returns body the request sent (`_H2RX_CREDIT`: what the sender counted the
+# peer as still owing, which it then owes that much less). 1.14.1 — through
+# the first cut of 1.14.1 none was counted (H2-2): a peer could keep an
+# exchange alive with WINDOW_UPDATE(0, 1) until the window overflowed after
+# 2^31 frames, and with one on our stream without end.
+fn _h2_rx_window_update(h2c, rs, fsid, payload, flen): i64 {
+    if (flen != 4) { return _h2_rx_fail(rs, SANDHI_ERR_PROTOCOL, 0); }
+    var inc = sandhi_h2_window_update_decode(payload, flen, 0);
+    if (fsid == 0 && _h2_conn_window_grant(h2c, inc) < 0) { return _h2_rx_fail(rs, SANDHI_ERR_PROTOCOL, 0); }
+    var owed = load64(rs + _H2RX_CREDIT);
+    if ((fsid == 0 || fsid == load64(rs + _H2RX_SID)) && inc > 0 && inc <= owed) {
+        store64(rs + _H2RX_CREDIT, owed - inc);
+        return 0;
+    }
+    return _h2_rx_idle(rs);
+}
+
+# The request sender's hooks into the reader state `rs`: the stream id, the
+# window the peer may still return for the body sent, and whether a header
+# block is open. 1.14.1
+fn _h2_rx_set_sid(rs, sid): i64 {
+    store64(rs + _H2RX_SID, sid);
+    return 0;
+}
+
+fn _h2_rx_add_credit(rs, n): i64 {
+    store64(rs + _H2RX_CREDIT, load64(rs + _H2RX_CREDIT) + n);
+    return 0;
+}
+
+fn _h2_rx_in_block(rs): bool {
+    if (load64(rs + _H2RX_BLK_OPEN) == 1) { return true; }
+    return false;
 }
 
 # One frame for the reader state `rs`. 0 to read on, 1 when the stream
@@ -608,19 +678,7 @@ fn _h2_rx_frame_a(a, h2c, rs, hdr, payload): i64 {
         return _h2_rx_fail(rs, SANDHI_ERR_PROTOCOL, 0);
     }
     if (ftype == SANDHI_H2_FRAME_RST_STREAM) { return _h2_rx_rst(rs, fsid, payload, flen); }
-    if (ftype == SANDHI_H2_FRAME_WINDOW_UPDATE) {
-        if (flen != 4) { return _h2_rx_fail(rs, SANDHI_ERR_PROTOCOL, 0); }
-        if (fsid == 0) {
-            if (_h2_conn_window_grant(h2c, sandhi_h2_window_update_decode(payload, flen, 0)) < 0) {
-                return _h2_rx_fail(rs, SANDHI_ERR_PROTOCOL, 0);
-            }
-            return 0;
-        }
-        # Our stream's send window: nothing more is sent on it. Another
-        # stream's carries nothing.
-        if (fsid == load64(rs + _H2RX_SID)) { return 0; }
-        return _h2_rx_idle(rs);
-    }
+    if (ftype == SANDHI_H2_FRAME_WINDOW_UPDATE) { return _h2_rx_window_update(h2c, rs, fsid, payload, flen); }
     if (ftype == SANDHI_H2_FRAME_GOAWAY) {
         if (fsid != 0) { return _h2_rx_fail(rs, SANDHI_ERR_PROTOCOL, 0); }
         return _h2_rx_goaway(h2c, rs, payload, flen);
@@ -718,7 +776,11 @@ fn _h2_rx_finish_a(a, rs): i64 {
 # header-block scratch, body buffer, frame scratch, decoded
 # headers + body, and resp struct from `a`, so a per-request arena reset
 # reclaims everything in one shot. The body may grow to
-# _SANDHI_H2_BODY_CAP (1 MiB).
+# _SANDHI_H2_BODY_CAP (1 MiB). Its reads run on what the
+# `sandhi_h2_request_send_a` before it left: the conn's own timeouts, which
+# the conn keeps until its next `sandhi_h2_request_a` or `_auto` exchange, or
+# the socket's for a conn a caller built that no `_auto` exchange touched
+# (1.14.1).
 fn sandhi_h2_response_recv_a(a, h2c, stream_id): i64 {
     return _sandhi_h2_response_recv_max_a(a, h2c, stream_id, _SANDHI_H2_BODY_CAP);
 }
@@ -738,16 +800,24 @@ fn _h2_response_recv_ex_a(a, h2c, stream_id, max_body, is_head, info_cell): i64 
     if (_h2_rx_init_a(a, &rs, stream_id, max_body, is_head) != 0) {
         return _sandhi_resp_err_a(a, SANDHI_ERR_INTERNAL);
     }
+    return _h2_response_recv_rs_a(a, h2c, &rs, info_cell);
+}
+
+# The reader on the state `rs` (`_h2_rx_init_a`), which the request sender
+# may already have fed the frames it read while its body waited for window
+# (`_h2_await_window_sc`): it reads on from there, unless the response has
+# already ended or failed. 1.14.1
+fn _h2_response_recv_rs_a(a, h2c, rs, info_cell): i64 {
     var sc[16];
     if (_h2_rx_scratch_a(a, &sc) < 0) { return _sandhi_resp_err_a(a, SANDHI_ERR_INTERNAL); }
     var res[16];
-    while (load64(&rs + _H2RX_PHASE) != _H2RX_PH_DONE && load64(&rs + _H2RX_FAIL) == SANDHI_OK) {
+    while (load64(rs + _H2RX_PHASE) != _H2RX_PH_DONE && load64(rs + _H2RX_FAIL) == SANDHI_OK) {
         var n = _h2_recv_frame_sc(a, h2c, &sc, &res);
-        if (n < 0) { _h2_rx_fail_code(&rs, n); }
-        else { _h2_rx_frame_a(a, h2c, &rs, load64(&res), load64(&res + 8)); }
+        if (n < 0) { _h2_rx_fail_code(rs, n); }
+        else { _h2_rx_frame_a(a, h2c, rs, load64(&res), load64(&res + 8)); }
     }
-    store64(info_cell, load64(info_cell) | load64(&rs + _H2RX_INFO));
-    return _h2_rx_finish_a(a, &rs);
+    store64(info_cell, load64(info_cell) | load64(rs + _H2RX_INFO));
+    return _h2_rx_finish_a(a, rs);
 }
 
 # What a GOAWAY on the connection means for the exchange on `stream_id`:

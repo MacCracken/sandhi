@@ -143,51 +143,63 @@ fn sandhi_http_pool_idle_count(p): i64 {
 }
 
 # Drop every idle conn (closes fds + TLS contexts). Pool struct stays
-# allocated and reusable; map is cleared.
+# allocated and reusable: each route keeps its key and its (emptied) list,
+# for its next put.
 #
 # 1.14.1 — the h2 conns are closed too (S3-14), through the h2 glue's
 # `sandhi_http_pool_close_h2_conns`, which pool.cyr cannot name (it builds
 # first) and which the glue installs when it first stores a conn. Through
 # 1.14.0 the h2 map was cleared with its conns open, so a pool the `_auto`
 # verbs had promoted kept each h2 conn's socket and memory after its close.
+#
+# 1.14.1 — the conns put before the close began are taken off their routes'
+# lists in batches of `_SANDHI_POOL_REAP_BATCH`, one lock hold each, into an
+# array on the stack, and closed after each release; a conn put while the
+# close runs may stay pooled. The close allocates nothing (R3-CLIENT-3):
+# through 1.14.0 every call took two vectors from the global heap (about
+# 300 B, an empty pool's close included) and `map_clear` dropped each
+# route's key and list, made again at the route's next put (about 470 B a
+# put and close). Nor does it clear the h2 map any more (S3-14's remainder):
+# that second clear, after the h2 closer had waited out an exchange in
+# flight, dropped an h2 conn stored meanwhile with its socket open.
 fn sandhi_http_pool_close(p): i64 {
     if (p == 0) { return 0; }
     var h2close = _sandhi_pool_h2_close_fp;
     if (h2close != 0) { fncall1(h2close, p); }
-    # 1.13.0 — collect the idle conns and clear the maps under the lock, then
-    # close the conns after releasing it.
-    var doomed = vec_new();
-    _sandhi_pool_lock(p);
-    var m = load64(p + SANDHI_POOL_OFF_MAP);
-    var keys = map_keys(m);
-    var i = 0;
-    var n = vec_len(keys);
-    while (i < n) {
-        var key = vec_get(keys, i);
-        var v = map_get(m, key);
-        if (v != 0) {
-            var j = 0;
-            var jn = vec_len(v);
-            while (j < jn) {
-                var c = vec_get(v, j);
-                if (c != 0) { vec_push(doomed, c); }
-                j = j + 1;
+    var t0 = clock_now_ms();
+    var doomed[128];
+    loop {
+        var n = 0;
+        _sandhi_pool_lock(p);
+        var m = load64(p + SANDHI_POOL_OFF_MAP);
+        var slots = map_entries(m);
+        var cap = map_cap(m);
+        var i = 0;
+        while (i < cap && n < _SANDHI_POOL_REAP_BATCH) {
+            var ep = slots + i * 24;
+            if (load64(ep + 16) == 1 && load64(ep + 8) != 0) {
+                var v = load64(ep + 8);
+                var j = 0;
+                while (j < vec_len(v) && n < _SANDHI_POOL_REAP_BATCH) {
+                    var c = vec_get(v, j);
+                    if (c != 0 && load64(c + SANDHI_CONN_OFF_LAST_USED) > t0) {
+                        j = j + 1;
+                    } else {
+                        vec_remove(v, j);
+                        if (c != 0) {
+                            store64(&doomed + n * 8, c);
+                            n = n + 1;
+                            store64(p + SANDHI_POOL_OFF_TOTAL_IDLE,
+                              load64(p + SANDHI_POOL_OFF_TOTAL_IDLE) - 1);
+                        }
+                    }
+                }
             }
+            i = i + 1;
         }
-        i = i + 1;
-    }
-    map_clear(m);
-    store64(p + SANDHI_POOL_OFF_TOTAL_IDLE, 0);
-    # Without the h2 glue nothing can have stored an h2 conn: the clear is
-    # all the h2 map needs.
-    var h2m = load64(p + SANDHI_POOL_OFF_H2_MAP);
-    if (h2m != 0) { map_clear(h2m); }
-    _sandhi_pool_unlock(p);
-    var k = 0;
-    var kn = vec_len(doomed);
-    while (k < kn) {
-        sandhi_conn_close(vec_get(doomed, k));
-        k = k + 1;
+        _sandhi_pool_unlock(p);
+        _sandhi_pool_close_doomed(&doomed, n);
+        if (n < _SANDHI_POOL_REAP_BATCH) { return 0; }
     }
     return 0;
 }
@@ -240,13 +252,20 @@ fn _sandhi_pool_route_key(host, port, tls): i64 {
     return _sandhi_pool_route_key_a(default_alloc(), host, port, tls);
 }
 
-# 1 when an idle plaintext conn can no longer carry a request: its socket is
-# readable while no request is outstanding, so the peer has closed it, reset it,
-# or written something unasked (a 408). A TLS conn is never judged this way: a
-# readable socket there may be a session ticket. A wait that cannot answer (no
-# poll on agnos) keeps the conn.
+# 1 when an idle conn can no longer carry a request: its socket is readable
+# while no request is outstanding, so the peer has closed it, reset it, or
+# written something unasked (a 408). A wait that cannot answer (no poll on
+# agnos) keeps the conn.
+#
+# 1.14.1 — a TLS conn is judged the same way, whatever the record is
+# (R13-TLSREAD-1). Through 1.14.0 it never was, for fear the record was a
+# session ticket: a TLS conn the server closed while idle was handed out (a
+# POST on it failed CONNECT), and a 408 the server sent on it was read as
+# the next request's answer. A late TLS 1.3 NewSessionTicket or KeyUpdate on
+# an idle conn costs one new handshake, which is rare and harmless: tickets
+# come before the first response, whose read drains them. Plaintext the TLS
+# layer already holds is not seen here (stdlib ask 6).
 fn _sandhi_pool_conn_dead(conn): bool {
-    if (sandhi_conn_kind(conn) != SANDHI_CONN_PLAIN) { return false; }
     if (fd_wait_ready(sandhi_conn_fd(conn), 0, 0) == 1) { return true; }
     return false;
 }
@@ -482,8 +501,11 @@ fn _sandhi_pool_put(pool, host, port, tls, conn): i64 {
 #   - 0 - _SANDHI_RECV_CAP_EXCEEDED when the response outgrows `max`
 #   - 0 - _SANDHI_RECV_TRUNCATED when the peer closed before the body its
 #     headers declared (Content-Length or chunked) was complete
-#   - 0 - _SANDHI_RECV_OOM when the buffer could not grow
-#   - 0 - 1 on a read error or a malformed chunk size
+#   - 0 - _SANDHI_RECV_OOM when the buffer could not grow, or `a` could not
+#     hold the header block (any field of it, 1.14.1)
+#   - 0 - _SANDHI_RECV_MALFORMED for a chunk size that is not hex or is over
+#     0x7FFFFFFF (1.14.1; it was 0 - 1, which the client read as CONNECT)
+#   - 0 - 1 on a read error
 #
 # Status: this function is the keep-alive correctness boundary. The
 # chunked body is complete at the empty line that ends its trailer
@@ -494,31 +516,21 @@ fn _sandhi_pool_put(pool, host, port, tls, conn): i64 {
 # A response header block longer than this is refused (64 KiB).
 const _SANDHI_RESP_HEADER_MAX = 65536;
 
-# The first header-block terminator in buf[0, have) — the first CRLFCRLF,
-# or without one the first LFLF, as `_sandhi_resp_headers_end` answers over
-# the same bytes — resumed where the last call on this block stopped: `hs`
-# holds where each pattern's scan goes on (+0 CRLFCRLF, +8 LFLF), both the
-# block's first byte at its start. -1 while the terminator has not arrived.
+# Where the head in buf[0, have) ends, as `_sandhi_resp_headers_end` answers
+# over the same bytes (the offset just past its first empty line), resumed
+# where the last call on this block stopped: the word at `hs` is where the
+# search goes on, the block's first byte at its start. -1 while the head has
+# not ended.
 #
 # 1.14.1 — each read used to search the whole buffer again, twice, so a
-# header block arriving in k reads cost O(k × its size) (S3-06).
+# header block arriving in k reads cost O(k × its size) (S3-06). And the
+# first CRLFCRLF anywhere won over an earlier bare-LF head end, so a body
+# holding one was framed from there or waited for.
 fn _sandhi_pool_hdr_scan(buf, have, hs): i64 {
-    var i = load64(hs);
-    while (i + 3 < have) {
-        if (load8(buf + i) == 13 && load8(buf + i + 1) == 10
-          && load8(buf + i + 2) == 13 && load8(buf + i + 3) == 10) {
-            return i;
-        }
-        i = i + 1;
-    }
-    store64(hs, i);
-    var j = load64(hs + 8);
-    while (j + 1 < have) {
-        if (load8(buf + j) == 10 && load8(buf + j + 1) == 10) { return j; }
-        j = j + 1;
-    }
-    store64(hs + 8, j);
-    return 0 - 1;
+    var from = load64(hs);
+    var he = _sandhi_resp_head_end_from(buf, from, have);
+    if (he < 0 && have - 2 > from) { store64(hs, have - 2); }
+    return he;
 }
 
 # Move buf[from, have) down to offset 0 (a forward copy: the ranges may
@@ -534,16 +546,16 @@ fn _sandhi_pool_move_down(buf, from, have): i64 {
     return n;
 }
 
-# Find where the FINAL response's header block ends in buf[0, have). Each
-# complete interim response before it (a 1xx other than 101) is dropped, and
-# the bytes after the last one moved down to offset 0, so the buffer starts at
-# the final status line. Returns the terminator's offset; -1 while more bytes
-# are needed; -2 for bytes no response can be framed from: a status line that
-# does not parse, or a header block running past _SANDHI_RESP_HEADER_MAX
-# without its end (a block bounded to the cap and one read: a read is at most
-# 16 KiB). On -2 the parser, given the same bytes, reports PROTOCOL.
-# `hs` is the search state (`_sandhi_pool_hdr_scan` at +0 / +8); +16 is set to
-# how many bytes this call dropped from the front.
+# Find where the FINAL response's head ends in buf[0, have). Each complete
+# interim response before it (a 1xx other than 101) is dropped, and the bytes
+# after the last one moved down to offset 0, so the buffer starts at the final
+# status line. Returns the offset just past the head's empty line (where its
+# body starts); -1 while more bytes are needed; -2 for bytes no response can
+# be framed from: a status line that does not parse, or a header block running
+# past _SANDHI_RESP_HEADER_MAX without its end (a block bounded to the cap and
+# one read: a read is at most 16 KiB). On -2 the parser, given the same bytes,
+# reports PROTOCOL. `hs` is the search state (`_sandhi_pool_hdr_scan` at +0);
+# +8 is set to how many bytes this call dropped from the front.
 #
 # 1.14.1 — RFC 9110 §15.2: a client parses and skips the interim responses a
 # server sends before the final one (100 Continue, 102, 103 Early Hints).
@@ -566,16 +578,13 @@ fn _sandhi_pool_final_head(buf, have, hs): i64 {
         }
         var st = _sandhi_resp_status(buf + base, he - base);
         if (st < 100 || st > 199 || st == 101) { break; }
-        base = he + 4;
-        if (load8(buf + he) == 10) { base = he + 2; }
+        base = he;
         store64(hs, base);
-        store64(hs + 8, base);
     }
-    store64(hs + 16, base);
+    store64(hs + 8, base);
     if (base > 0) {
         _sandhi_pool_move_down(buf, base, have);
         store64(hs, load64(hs) - base);
-        store64(hs + 8, load64(hs + 8) - base);
         if (he >= 0) { he = he - base; }
     }
     return he;
@@ -819,23 +828,72 @@ fn _sandhi_conn_arm_recv(conn, read_ms, deadline_ms): i64 {
     return eff;
 }
 
-# One read of up to `max` bytes under `deadline_ms`, armed as above: what
-# `sandhi_conn_recv` returns, except that a deadline already past, and a failed
-# read that took the whole timeout armed for it (a TLS read reports any failure
-# as -1), are `0 - _SANDHI_EAGAIN`. Shared by the buffered, streaming and
-# download reads. 1.14.0
+# One read of up to `max` bytes under `deadline_ms`, armed as above: the bytes
+# read, 0 at EOF, or a failure: `0 - _SANDHI_RECV_TLS` for a read the TLS layer
+# refused (below), `0 - _SANDHI_EAGAIN` for a deadline already past, a timeout,
+# or a failed read that took the whole timeout armed for it (a TLS read reports
+# its socket's timeout as -1), else -1 (`_sandhi_conn_recv_err_kind` names the
+# kind). Shared by the buffered, streaming, download and h2 reads. 1.14.0
+#
+# 1.14.1 — over TLS a read is bounded as a whole by the deadline
+# (`_sandhi_conn_tls_bound`); the TLS layer then waits on the socket itself,
+# so `read_ms` bounds TLS recvs only when there is no deadline. It is never
+# made a deadline of its own: the TLS layer takes in a whole record before it
+# returns any of it, and a response whose records each took longer than
+# `read_ms` to arrive would fail however steadily its bytes came.
+#
+# 1.14.1 — a plaintext read a signal interrupted before any byte arrived
+# (EINTR: a handler installed without SA_RESTART, and any handler while the
+# socket has SO_RCVTIMEO, which a read under a deadline always has) is made
+# again with what is left of the timeout armed for the first, so neither the
+# deadline nor `read_ms` stretches. It failed the request or stream as CONNECT.
+# A TLS read is not made again: without a deadline the TLS layer fails it (-1,
+# CONNECT; a stdlib limit), and under one it waits on the socket itself.
+#
+# 1.14.1 — a read the TLS layer refused (`_sandhi_conn_tls_refused`: the
+# peer's alert, a record that breaks TLS) is `0 - _SANDHI_RECV_TLS`, however
+# long it took; a plaintext failure is -1, not its errno. The refusal was -1,
+# CONNECT (R11-TLS-1): a TLS 1.3 server that refuses the client's certificate
+# sends its alert after the client's handshake has completed, so the client
+# reads it, and the _retry verbs sent the request again into the refusal.
 fn _sandhi_conn_recv_dl(conn, buf, max, read_ms, deadline_ms): i64 {
     var armed = _sandhi_conn_arm_recv(conn, read_ms, deadline_ms);
     if (armed < 0) { return 0 - _SANDHI_EAGAIN; }
     var t0 = clock_now_ms();
-    # 1.14.1 — over TLS the read is bounded as a whole too (_sandhi_conn_tls_bound).
-    _sandhi_conn_tls_bound(conn, read_ms, deadline_ms);
-    var n = sandhi_conn_recv(conn, buf, max);
-    _sandhi_conn_tls_bound(conn, 0, 0);
-    if (n < 0 && n != 0 - _SANDHI_EAGAIN && armed > 0 && clock_now_ms() - t0 >= armed) {
-        return 0 - _SANDHI_EAGAIN;
+    var n = 0;
+    var cut = 0;
+    loop {
+        _sandhi_conn_tls_bound(conn, deadline_ms);
+        n = sandhi_conn_recv(conn, buf, max);
+        _sandhi_conn_tls_bound(conn, 0);
+        if (n != 0 - _SANDHI_EINTR) { break; }
+        if (armed > 0) {
+            var left = armed - (clock_now_ms() - t0);
+            if (left <= 0) {
+                n = 0 - _SANDHI_EAGAIN;
+                break;
+            }
+            _sandhi_conn_set_timeout_ms(sandhi_conn_fd(conn), left, _SANDHI_SO_RCVTIMEO);
+            cut = 1;
+        }
     }
-    return n;
+    # Without a deadline nothing re-arms the socket before the next read: it
+    # keeps `read_ms`.
+    if (cut == 1 && deadline_ms <= 0) {
+        _sandhi_conn_set_timeout_ms(sandhi_conn_fd(conn), read_ms, _SANDHI_SO_RCVTIMEO);
+    }
+    if (n >= 0 || n == 0 - _SANDHI_EAGAIN) { return n; }
+    if (_sandhi_conn_tls_refused(conn) == 1) { return 0 - _SANDHI_RECV_TLS; }
+    if (armed > 0 && clock_now_ms() - t0 >= armed) { return 0 - _SANDHI_EAGAIN; }
+    return 0 - 1;
+}
+
+# The SANDHI_ERR_* kind of a failed read `n` from `_sandhi_conn_recv_dl`:
+# TIMEOUT, TLS for a read the TLS layer refused, else CONNECT. 1.14.1
+fn _sandhi_conn_recv_err_kind(n): i64 {
+    if (n == 0 - _SANDHI_EAGAIN) { return SANDHI_ERR_TIMEOUT; }
+    if (n == 0 - _SANDHI_RECV_TLS) { return SANDHI_ERR_TLS; }
+    return SANDHI_ERR_CONNECT;
 }
 
 # Receive a framed response into the buffer at `x` (the exchange cell above),
@@ -849,12 +907,15 @@ fn _sandhi_conn_recv_dl(conn, buf, max, read_ms, deadline_ms): i64 {
 # `max`. The header-terminator search and the chunked scan resume where the
 # last read left them, so a response costs time linear in its size. A
 # response that cannot be framed — a status line that does not parse, a
-# header block over 64 KiB, an unparseable Content-Length, a 101 — ends the
-# read at once, and the parser reports it (PROTOCOL; a 101 as itself) instead
-# of the read waiting for an EOF a kept-alive peer never sends. "Must close"
+# header block over 64 KiB or opening with an obs-fold line, an unparseable
+# Content-Length, a 101 — ends the read at once, and the parser reports it
+# (PROTOCOL; a 101 as itself) instead of the read waiting for an EOF a
+# kept-alive peer never sends. The head ends at its first empty line
+# (`_sandhi_resp_head_end_from`), where the parser ends it too. "Must close"
 # reads every Connection field and the status line's version, and is set
 # when bytes arrive past the end of the framed response, which a pooled conn
-# would otherwise hand to the next request.
+# would otherwise hand to the next request. A read the TLS layer refused is
+# `0 - _SANDHI_RECV_TLS` (R11-TLS-1: it was -1, a read error).
 # 1.14.0 — four changes:
 #   - The buffer starts at `x`'s capacity (the client's 16 KiB) and grows by
 #     doubling through `realloc_via(a, …)`, or straight to a declared
@@ -899,11 +960,10 @@ fn _sandhi_http_recv_framed_a(a, conn, x, max, read_ms, deadline_ms, no_body): i
     var is_chunked = 0;
     var must_close = 0;
     var body_none = 0;
-    var hs[24];                  # the header search (_sandhi_pool_final_head)
+    var hs[16];                  # the header search (_sandhi_pool_final_head)
     var cs[32];                  # the chunked scanner (_sandhi_pool_chunked_step)
     store64(&hs, 0);
     store64(&hs + 8, 0);
-    store64(&hs + 16, 0);
 
     # Read in whole-TLS-record steps (16384 = TLS_RECORD_MAX_PLAINTEXT) rather than
     # a small sub-record chunk. This is an EFFICIENCY choice, not a correctness
@@ -943,7 +1003,7 @@ fn _sandhi_http_recv_framed_a(a, conn, x, max, read_ms, deadline_ms, no_body): i
         var ask = step;
         if (ask > room) { ask = room; }
         var n = _sandhi_conn_recv_dl(conn, buf + have, ask, read_ms, deadline_ms);
-        if (n == 0 - _SANDHI_EAGAIN) { return 0 - _SANDHI_EAGAIN; }
+        if (n == 0 - _SANDHI_EAGAIN || n == 0 - _SANDHI_RECV_TLS) { return n; }
         if (n < 0) { return 0 - 1; }
         if (n == 0) {
             # EOF before framing satisfied. Close-delimited (no framing
@@ -966,17 +1026,17 @@ fn _sandhi_http_recv_framed_a(a, conn, x, max, read_ms, deadline_ms, no_body): i
 
         if (headers_end < 0) {
             var he = _sandhi_pool_final_head(buf, have, &hs);
-            have = have - load64(&hs + 16);
+            have = have - load64(&hs + 8);
             if (he == 0 - 2) {
                 # No response to frame: the parser reports what is here.
                 store64(close_cell, 1);
                 return have;
             }
             if (he >= 0) {
+                # 1.14.1 — `he` is where the body starts (the head's first empty
+                # line ends there), the head end the parser finds in these bytes.
                 headers_end = he;
-                body_start = headers_end + 4;
-                if (load8(buf + headers_end) == 10) { body_start = headers_end + 2; }
-                if (body_start > have) { body_start = have; }
+                body_start = he;
                 # Parse headers to figure out framing.
                 var sline_end = _sandhi_resp_eol(buf, 0, headers_end);
                 var hstart = sline_end;
@@ -984,12 +1044,17 @@ fn _sandhi_http_recv_framed_a(a, conn, x, max, read_ms, deadline_ms, no_body): i
                 if (hstart < headers_end && load8(buf + hstart) == 10) { hstart = hstart + 1; }
                 var hblock_len = headers_end - hstart;
                 if (hblock_len < 0) { hblock_len = 0; }
-                var headers = sandhi_headers_parse_a(a, buf + hstart, hblock_len);
+                var hbad[8];
+                # 0 when `a` could not hold the block or a field of it: framed
+                # without that field the response would read as OK (1.14.1).
+                var headers = _sandhi_headers_parse_x_a(a, buf + hstart, hblock_len, &hbad);
                 if (headers == 0) { return 0 - _SANDHI_RECV_OOM; }
                 var status = _sandhi_resp_status(buf, headers_end);
-                if (status == 0 || status == 101) {
-                    # Unparseable, or a switch to another protocol: the response
-                    # ends at its header block and the conn carries no more HTTP.
+                if (status == 0 || status == 101 || load64(&hbad) == 1) {
+                    # Unparseable (its status line, or a header section opening
+                    # with an obs-fold line), or a switch to another protocol: the
+                    # response ends at its header block and the conn carries no
+                    # more HTTP.
                     body_none = 1;
                     must_close = 1;
                 } elif (no_body == 1 || status == 204 || status == 304) {
@@ -1008,7 +1073,10 @@ fn _sandhi_http_recv_framed_a(a, conn, x, max, read_ms, deadline_ms, no_body): i
                     }
                 }
                 if (content_length >= 0) {
-                    if (body_start + content_length > max) {
+                    # 1.14.1 — compared without adding: `body_start + CL`
+                    # overflows for a Content-Length near 2^63 - 1, which was read
+                    # toward its end instead of refused here.
+                    if (content_length > max - body_start) {
                         store64(x + _SANDHI_XCHG_OFF_DECLARED, content_length);
                         return 0 - _SANDHI_RECV_CAP_EXCEEDED;
                     }
@@ -1027,7 +1095,7 @@ fn _sandhi_http_recv_framed_a(a, conn, x, max, read_ms, deadline_ms, no_body): i
                 break;
             } elif (is_chunked == 1) {
                 var done = _sandhi_pool_chunked_step(buf, have, &cs);
-                if (done == 0 - 1) { return 0 - 1; }
+                if (done == 0 - 1) { return 0 - _SANDHI_RECV_MALFORMED; }
                 if (done == 1) {
                     if (have > load64(&cs + _SANDHI_CHK_POS)) { must_close = 1; }
                     break;

@@ -30,12 +30,15 @@
 # and never answered held the lookup, and so the whole chain, forever).
 # A registry answer takes milliseconds; the bound only ends a wedged one.
 #
-# Allocator (`_a` constructor): the resolver, its context and every
-# lookup's allocations — the request, the response and the returned
-# service — come from the allocator given to it. It must outlive the
-# resolver and must not be reset while the resolver is in use: a reset
-# frees the resolver the chain still calls through. A lookup's memory
-# stays in it until then (a per-lookup allocator is a roadmap item).
+# Allocator (`_a` constructor): the resolver, its context and each
+# lookup's returned service (its struct and its copies of the host and the
+# name) come from the allocator given to it. The request, the response and
+# the parse run in a scratch allocator of the lookup's own, given back
+# before the lookup returns, so a resolver in a fixed arena serves
+# thousands of lookups. The allocator must outlive the resolver and must
+# not be reset while the resolver is in use: a reset frees the resolver the
+# chain still calls through. The returned services stay in it until then
+# (a per-lookup allocator for the results is a roadmap item).
 
 # One lookup's bound, ms.
 var _sandhi_daimon_timeout_ms = 5000;
@@ -98,50 +101,86 @@ fn _sandhi_daimon_url(base, name): i64 {
     return _sandhi_daimon_url_a(default_alloc(), base, name);
 }
 
-# The resolver callback. Matches fn(ctx, name) → *service. The
-# allocator stored on ctx (slot +16, 0 = process default) drives
-# every alloc on the resolved-service path: the URL, the HTTP exchange
-# and the parse (1.14.1: the exchange and the parse ran on the global
-# heap, about 18 KB per lookup, whatever the allocator). The exchange
-# is bounded by _sandhi_daimon_timeout_ms; a timeout is a miss.
-fn _sandhi_daimon_lookup(ctx, name): i64 {
-    if (ctx == 0 || name == 0) { return 0; }
-    var base = load64(ctx + SANDHI_DAIMON_CTX_OFF_BASE);
-    if (base == 0) { return 0; }
-    var a = load64(ctx + SANDHI_DAIMON_CTX_OFF_ALLOC);
-    if (a == 0) { a = default_alloc(); }
-    var url = _sandhi_daimon_url_a(a, base, name);
-    if (url == 0) { return 0; }
-    var opts = sandhi_http_options_new_a(a);
-    if (opts == 0) { return 0; }
-    sandhi_http_options_connect_ms(opts, _sandhi_daimon_timeout_ms);
-    sandhi_http_options_total_ms(opts, _sandhi_daimon_timeout_ms);
-    var resp = sandhi_http_get_opts_a(a, url, 0, opts);
-    # Any non-2xx or transport error → miss (fall-through for chain).
-    if (sandhi_http_err_kind(resp) != SANDHI_OK) { return 0; }
-    var status = sandhi_http_status(resp);
-    if (status < 200 || status >= 300) { return 0; }
-    var body = sandhi_http_body(resp);
-    if (body == 0) { return 0; }
-    return _sandhi_daimon_parse_service_a(a, body, name);
+# ---- a lookup's scratch allocator ----------------------------------------
+# An Allocator (lib/alloc.cyr's vtable contract) over fl_alloc / fl_free for
+# the memory one lookup uses and drops. Its state is one word, the newest
+# block; each block's first word links the block before it, so
+# `_sandhi_daimon_scratch_release` gives every block back at once.
+
+# Allocate `size` bytes on the scratch whose state is `state`; 0 on OOM.
+fn _sandhi_daimon_scratch_alloc(state, size): i64 {
+    if (size <= 0) { return 0; }
+    var blk = fl_alloc(size + 16);
+    if (blk == 0) { return 0; }
+    store64(blk, load64(state));
+    store64(state, blk);
+    return blk + 16;
 }
 
-# Parse daimon's {"host":"...","port":N} response into a service
-# allocated from `a` (its scratch too). Returns 0 on missing fields,
-# malformed input, or OOM.
-fn _sandhi_daimon_parse_service_a(a, body, name): i64 {
-    var host = sandhi_json_get_string_a(a, body, "host");
-    if (host == 0) { return 0; }
-    var port = sandhi_json_get_int_a(a, body, "port");
+# A new block holding the first min(old_size, new_size) bytes of `old_ptr`;
+# the old block is given back with the rest at release.
+fn _sandhi_daimon_scratch_realloc(state, old_ptr, old_size, new_size): i64 {
+    var np = _sandhi_daimon_scratch_alloc(state, new_size);
+    if (np == 0) { return 0; }
+    if (old_ptr != 0) {
+        var n = old_size;
+        if (new_size < n) { n = new_size; }
+        if (n > 0) { memcpy(np, old_ptr, n); }
+    }
+    return np;
+}
+
+# A single block is not given back on its own: release takes them all.
+fn _sandhi_daimon_scratch_free(state, ptr): i64 {
+    return 0;
+}
+
+# Give back every block of the scratch whose state is `state` (also its
+# reset entry).
+fn _sandhi_daimon_scratch_release(state): i64 {
+    var blk = load64(state);
+    while (blk != 0) {
+        var prev = load64(blk);
+        fl_free(blk);
+        blk = prev;
+    }
+    store64(state, 0);
+    return 0;
+}
+
+# Make an empty scratch in the 48 bytes at `sc` (the five-word Allocator,
+# then its state word) and return the Allocator. It is built in place, as
+# lib/alloc.cyr builds default_alloc(), because allocator_new would take
+# its 40 bytes from the global heap for good on every lookup.
+fn _sandhi_daimon_scratch_init(sc): i64 {
+    store64(sc, &_sandhi_daimon_scratch_alloc);
+    store64(sc + 8, &_sandhi_daimon_scratch_realloc);
+    store64(sc + 16, &_sandhi_daimon_scratch_free);
+    store64(sc + 24, &_sandhi_daimon_scratch_release);
+    store64(sc + 32, sc + 40);
+    store64(sc + 40, 0);
+    return sc;
+}
+
+# Parse daimon's {"host":"...","port":N} response into a service allocated
+# from `a` (the struct and its copies of the host and `name`), with the
+# parse's own scratch (a pre-resolved "address") from `s`. Nothing is taken
+# from `a` before the answer is known to be one. Returns 0 on missing
+# fields, malformed input, or OOM.
+fn _sandhi_daimon_parse_service_sa(a, s, body, name): i64 {
+    if (sandhi_json_has_path_a(s, body, "host") == 0) { return 0; }
+    var port = sandhi_json_get_int_a(s, body, "port");
     if (port <= 0) { return 0; }
     if (port > 65535) { return 0; }
     # Daimon might also include a pre-resolved "address" field.
     var ipv4 = 0;
-    var addr_str = sandhi_json_get_string_a(a, body, "address");
+    var addr_str = sandhi_json_get_string_a(s, body, "address");
     if (addr_str != 0) {
         var av4 = sandhi_net_parse_ipv4(addr_str);
         if (av4 != 0 - 1) { ipv4 = av4; }
     }
+    var host = sandhi_json_get_string_a(a, body, "host");
+    if (host == 0) { return 0; }
     # Dup the caller-passed name so the service is self-contained.
     var name_copy = 0;
     if (name != 0) {
@@ -154,12 +193,57 @@ fn _sandhi_daimon_parse_service_a(a, body, name): i64 {
     return sandhi_service_new_a(a, name_copy, host, port, ipv4);
 }
 
+# The same, with the parse's scratch from `a` too.
+fn _sandhi_daimon_parse_service_a(a, body, name): i64 {
+    return _sandhi_daimon_parse_service_sa(a, a, body, name);
+}
+
 fn _sandhi_daimon_parse_service(body, name): i64 {
     return _sandhi_daimon_parse_service_a(default_alloc(), body, name);
 }
 
+# Ask daimon at `base` for `name`: the service, allocated from `a`, or 0 on
+# a miss. Everything else the lookup allocates (the URL, the options, the
+# exchange and the parse) comes from the scratch allocator `s`. Any non-2xx
+# or transport error is a miss, so a chain falls through.
+fn _sandhi_daimon_fetch_a(a, s, base, name): i64 {
+    var url = _sandhi_daimon_url_a(s, base, name);
+    if (url == 0) { return 0; }
+    var opts = sandhi_http_options_new_a(s);
+    if (opts == 0) { return 0; }
+    sandhi_http_options_connect_ms(opts, _sandhi_daimon_timeout_ms);
+    sandhi_http_options_total_ms(opts, _sandhi_daimon_timeout_ms);
+    var resp = sandhi_http_get_opts_a(s, url, 0, opts);
+    if (sandhi_http_err_kind(resp) != SANDHI_OK) { return 0; }
+    var status = sandhi_http_status(resp);
+    if (status < 200 || status >= 300) { return 0; }
+    var body = sandhi_http_body(resp);
+    if (body == 0) { return 0; }
+    return _sandhi_daimon_parse_service_sa(a, s, body, name);
+}
+
+# The resolver callback. Matches fn(ctx, name) → *service. The allocator
+# stored on ctx (slot +16, 0 = process default) takes only the service a
+# lookup returns; the rest runs in a scratch allocator of the lookup's own
+# (`_sandhi_daimon_scratch_*`), given back before it returns, so a lookup
+# costs the resolver's allocator a few dozen bytes and the global heap
+# nothing. 1.14.1: the exchange and the parse ran on the global heap, about
+# 18 KB per lookup, whatever the allocator. The exchange is bounded by
+# _sandhi_daimon_timeout_ms; a timeout is a miss.
+fn _sandhi_daimon_lookup(ctx, name): i64 {
+    if (ctx == 0 || name == 0) { return 0; }
+    var base = load64(ctx + SANDHI_DAIMON_CTX_OFF_BASE);
+    if (base == 0) { return 0; }
+    var a = load64(ctx + SANDHI_DAIMON_CTX_OFF_ALLOC);
+    if (a == 0) { a = default_alloc(); }
+    var sc[48];
+    var svc = _sandhi_daimon_fetch_a(a, _sandhi_daimon_scratch_init(&sc), base, name);
+    _sandhi_daimon_scratch_release(&sc + 40);
+    return svc;
+}
+
 # Build a resolver for the given daimon base URL, owned by `a` (see
-# the module header: `a` also takes every lookup's allocations, so it
+# the module header: `a` also takes every lookup's returned service, so it
 # must outlive the resolver and not be reset under it). Returns 0 on OOM.
 fn sandhi_discovery_daimon_resolver_a(a, base_url): i64 {
     if (base_url == 0) { return 0; }
