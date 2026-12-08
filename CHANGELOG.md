@@ -4,6 +4,79 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.14.4] — 2026-12-07
+
+**A caller's own TLS ALPN list, on a raw connection.** The 1.14.x line's last proposal item.
+No pin change (6.7.18). Two new public verbs, `sandhi_conn_open_alpn_a` and
+`sandhi_conn_open_alpn`.
+
+Post-fold, none of this reaches a consumer until a cyrius release re-vendors
+`lib/sandhi.cyr` from this `dist/sandhi.cyr`.
+
+### Added
+
+- **tls_policy: `sandhi_conn_open_alpn_a(a, addr, port, sni_host, protos, policy, connect_ms,
+  read_ms, write_ms)` / `sandhi_conn_open_alpn(...)`** (`src/tls_policy/apply.cyr`): open a TLS
+  connection advertising the caller's own ALPN list (RFC 7301), for a protocol the caller then
+  speaks over `sandhi_conn_send` / `_recv`. `protos` is a comma-separated list in preference
+  order, the shape `SANDHI_ALPN_DEFAULT` and `sandhi_alpn_encode_protos` already use; `policy`
+  is any TLS policy (pin, trust store, mTLS) or 0 for default verification; the timeouts are
+  those of `sandhi_conn_open_fully_timed`. `sandhi_conn_alpn_selected(conn)` is what the server
+  picked, or 0 when it picked none: RFC 7301 lets a server ignore ALPN, so the open does not
+  fail on that and the caller checks before speaking.
+  - **Per open, never process-wide:** the list rides the open's own request context into the
+    ALPN hook and the policy hook alike. Nothing outlives the open; the TLS layer copies the
+    wire bytes.
+  - **Checked before connecting** (ADR 0004): at least one name, each 1-255 bytes, and at most
+    255 bytes on the wire (the native client's cap). `a,,b` is refused, not read as `a,b`. A
+    refused list fails as `SANDHI_CONN_OPEN_TLS`, as an unusable `sni_host` does, and nothing
+    is sent.
+  - **Advertised strictly:** a list the TLS layer will not take aborts the handshake
+    (`SANDHI_CONN_OPEN_TLS`) instead of going out with no ALPN, which a server routing by ALPN
+    would read as another protocol. sandhi's HTTP lists keep tolerating that, as before.
+  - **No session cache, no pool:** the open neither offers nor stores a cached TLS session (the
+    cache keys by host, hook and credentials, not by protocol), and the conn is the caller's.
+- **Why only raw connections:** after the handshake, sandhi's HTTP client speaks HTTP/1.1, and
+  h2 only on the promotion's own connection. Each already advertises exactly that (`http/1.1`,
+  or `h2,http/1.1`), and a caller's list on an HTTP request would let a server pick a protocol
+  the client then misreads as HTTP. The proposal records the design; it is archived as shipped.
+- **docs/guides/tls-policy.md:** "A protocol of your own over TLS (ALPN)".
+
+### Changed
+
+- **Struct sizes:** `SANDHI_REQCTX_SIZE` 64 → 72 (`+64 ALPN_LIST`, the caller's list).
+- **conn, tls_policy:** both hook paths build their ALPN context in one helper,
+  `_sandhi_alpn_hook_ctx_a`; the policy hook's context is 32 bytes (`+24`, strict). The HTTP
+  lists, their hooks and what they advertise are unchanged.
+
+### Not fixed here
+
+- **`programs/_alpn_hook_probe.cyr` segfaults** on the native default, at 1.14.2 as here. It is
+  a v5.6.40-era stdlib probe that drives libssl's `SSL_CTX_set_alpn_protos` through
+  `tls_dlsym` and includes no sandhi source; not a CI gate. Roadmap 2.0.0: it goes with the
+  libssl retirement.
+
+### Verification
+
+- **5,395 assertions** on Linux, all passing: sandhi 1,122, h2 1,794, alloc 629, rpc 389,
+  server 270, client 631, h2_live 227, stream 265, discovery 67, raw include 1. The 30 new
+  client rows: the list check, the wire form and the hook an open runs; and live, over loopback
+  against a native server on the fixture with its own list: its preference picks among the
+  caller's names, a shared name is picked, no shared name picks nothing and the open still
+  completes, the open with no policy offers the caller's list (the server records its pick
+  before the fixture's certificate fails default verification), and three refused lists fail
+  with no connection made. Two mutations each fail their path's rows: the policy hook
+  advertising sandhi's HTTP list instead of the caller's, and the plain open doing so. Under
+  wine 5,299 (1,106 / 1,792 / 622 / 375 / 264 / 604 / 227 / 256 / 53; every new row runs
+  there), and as aarch64 under qemu 5,394, all passing.
+- `cyrius fuzz` 15/15, plain and `--poison=ab`; `programs-compile-check` (36 programs),
+  `surface-link-check` (1,285 fns), lint, fmt and vet clean; the smoke builds (DCE, libssl,
+  aarch64, agnos) and the eight live gates pass, and `_alpn_runtime_probe` too; every suite
+  builds for agnos.
+- All five dist bundles regenerated with `cyrius distlib --all` (a second run changes nothing);
+  the change reaches all five (`-server` takes the `conn.cyr` half). `.deps` leaf sets
+  unchanged.
+
 ## [1.14.3] — 2026-12-07
 
 **JSON Merge Patch (RFC 7396); JSON-RPC batch held.** No pin change (6.7.18). Two new public

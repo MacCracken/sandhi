@@ -80,6 +80,29 @@ handshake: `sandhi_conn_open_with_policy` succeeds, and the refusal is the first
 `SANDHI_ERR_CONNECT`, as it still is on the deprecated libssl backend, which the `_retry`
 verbs retry).
 
+### A protocol of your own over TLS (ALPN)
+
+To speak your own protocol over a TLS connection to a server that negotiates it by ALPN
+(RFC 7301), open with your list of protocol names, in preference order (since 1.14.4):
+
+```
+var conn = sandhi_conn_open_alpn(addr, port, sni_host, "acme/2,acme/1", policy,
+                                 connect_ms, read_ms, write_ms);
+if (conn != 0) {
+    var proto = sandhi_conn_alpn_selected(conn);   # "acme/2", "acme/1", or 0
+    # 0: the server picked none (it may ignore ALPN). Decide before speaking.
+}
+```
+
+`policy` is any policy above, or 0 for default verification; the timeouts are those of
+`sandhi_conn_open_fully_timed` (0: none). The list must hold at least one name, each
+1-255 bytes, and fit 255 bytes on the wire (`a,,b` is refused, not read as `a,b`). A list
+outside that, or one the TLS layer will not take, fails the open as
+`SANDHI_CONN_OPEN_TLS`, and the first kind fails before anything is sent. The conn is
+yours: it is not pooled, and it neither offers nor stores a cached TLS session. sandhi's
+HTTP verbs keep their own lists (`http/1.1`, and `h2,http/1.1` on the h2 promotion), since
+each advertises only what the client then speaks.
+
 ## Applying to a high-level HTTP request
 
 Attach the policy to an options struct; the request opens through it (HTTPS only —

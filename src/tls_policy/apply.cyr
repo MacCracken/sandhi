@@ -81,10 +81,12 @@ fn sandhi_tls_policy_pin_available(): i64 {
 }
 
 # ================================================================
-# Hook context layout (24 bytes):
+# Hook context layout (32 bytes):
 #   +0   protos_ptr     (cstr — ALPN advertise wire bytes)
 #   +8   protos_len     (int  — length of the wire bytes)
 #   +16  policy_ptr     (sandhi_tls_policy* — for trust/mTLS lookup)
+#   +24  alpn_strict    (int  — 1: a list the TLS layer refuses aborts the
+#                        handshake; the caller's own list, 1.14.4)
 # ================================================================
 
 fn _sandhi_apply_hook(hook_ctx, ssl_ctx): i64 {
@@ -98,7 +100,7 @@ fn _sandhi_apply_hook(hook_ctx, ssl_ctx): i64 {
     var protos = load64(hook_ctx);
     var plen   = load64(hook_ctx + 8);
     if (protos != 0 && plen > 0) {
-        tls_set_alpn(ssl_ctx, protos, plen);
+        if (tls_set_alpn(ssl_ctx, protos, plen) != 0 && load64(hook_ctx + 24) == 1) { return 1; }
     }
 
     var policy = load64(hook_ctx + 16);
@@ -257,23 +259,22 @@ fn _sandhi_policy_pre_open_a(a, policy, ctx): i64 {
         return 0 - 1;
     }
 
-    # Build the policy hook ctx and arm conn.cyr's override mechanism.
-    var wire = _sandhi_alpn_wire_get();
-    var protos = wire;
-    var plen   = _sandhi_alpn_h11_wire_len;
-    if (_sandhi_reqctx_alpn_h2(ctx) == 1) {
-        protos = wire + _sandhi_alpn_h2h11_wire_off;
-        plen   = _sandhi_alpn_h2h11_wire_len;
-    }
+    # Build the policy hook ctx and arm conn.cyr's override mechanism. Its
+    # ALPN list is the open's own (`_sandhi_alpn_hook_ctx_a`): the caller's,
+    # held strictly (1.14.4), or sandhi's HTTP list.
+    var fpc[8];
+    var alpn = _sandhi_alpn_hook_ctx_a(a, ctx, &fpc);
     var hook_ctx = 0;
-    if (wire != 0) { hook_ctx = alloc_via(a, 24); }
+    if (alpn != 0) { hook_ctx = alloc_via(a, 32); }
     if (hook_ctx == 0) {
         _sandhi_reqctx_set_err(ctx, SANDHI_CONN_OPEN_TLS);
         return 0 - 1;
     }
-    store64(hook_ctx,      protos);
-    store64(hook_ctx + 8,  plen);
+    store64(hook_ctx,      load64(alpn));
+    store64(hook_ctx + 8,  load64(alpn + 8));
     store64(hook_ctx + 16, policy);
+    store64(hook_ctx + 24, 0);
+    if (load64(&fpc) == &_sandhi_alpn_hook_strict) { store64(hook_ctx + 24, 1); }
 
     _sandhi_reqctx_set_hook(ctx, &_sandhi_apply_hook, hook_ctx);
     return 0;
@@ -330,5 +331,53 @@ fn sandhi_conn_open_with_policy_a(a, addr, port, use_tls, sni_host, policy): i64
 
 fn sandhi_conn_open_with_policy(addr, port, use_tls, sni_host, policy): i64 {
     return sandhi_conn_open_with_policy_a(default_alloc(), addr, port, use_tls, sni_host, policy);
+}
+
+# Open a TLS connection advertising the caller's own ALPN list (1.14.4), for a
+# protocol the caller speaks itself over `sandhi_conn_send` / `_recv`.
+# `protos` is a comma-separated list in preference order ("acme/2,acme/1");
+# `policy` is a TLS policy (pin, trust store, mTLS) or 0 for default
+# verification; `connect_ms` / `read_ms` / `write_ms` are those of
+# `sandhi_conn_open_fully_timed` (0: none). Returns the conn, or 0 with
+# `sandhi_conn_last_open_err()` saying why.
+#
+#   - The list is checked before anything is sent: at least one name, each
+#     1-255 bytes, the whole at most 255 bytes on the wire. Any other is
+#     SANDHI_CONN_OPEN_TLS, as an unusable `sni_host` is.
+#   - It is advertised strictly: a list the TLS layer will not take aborts the
+#     handshake (SANDHI_CONN_OPEN_TLS) rather than going out with no ALPN.
+#   - `sandhi_conn_alpn_selected(conn)` is the protocol the server picked, or
+#     0 when it picked none (RFC 7301 lets a server ignore ALPN): the open does
+#     not fail on that, so check it before speaking.
+#   - The open neither offers nor stores a cached TLS session, and the conn is
+#     the caller's (sandhi pools only its HTTP conns).
+#
+# sandhi's HTTP verbs keep their own lists (`http/1.1`, and `h2,http/1.1` on
+# the h2 promotion): each advertises only what the client then speaks.
+fn sandhi_conn_open_alpn_a(a, addr, port, sni_host, protos, policy, connect_ms, read_ms, write_ms): i64 {
+    if (_sandhi_alpn_csv_len(protos) < 0) {
+        _sandhi_conn_last_err = SANDHI_CONN_OPEN_TLS;
+        return 0;
+    }
+    var rc = _sandhi_reqctx_new_a(a);
+    if (rc == 0) {
+        _sandhi_conn_last_err = SANDHI_CONN_OPEN_TLS;
+        return 0;
+    }
+    _sandhi_reqctx_set_alpn_list(rc, protos);
+    if (_sandhi_policy_pre_open_a(a, policy, rc) != 0) {
+        _sandhi_conn_last_err = _sandhi_reqctx_err(rc);
+        return 0;
+    }
+    var conn = _sandhi_conn_open_fully_timed_ctx_a(a, addr, port, 1, sni_host,
+      connect_ms, read_ms, write_ms, rc);
+    conn = _sandhi_policy_post_open_a(a, conn, policy, rc);
+    _sandhi_conn_last_err = _sandhi_reqctx_err(rc);
+    return conn;
+}
+
+fn sandhi_conn_open_alpn(addr, port, sni_host, protos, policy, connect_ms, read_ms, write_ms): i64 {
+    return sandhi_conn_open_alpn_a(default_alloc(), addr, port, sni_host, protos, policy,
+      connect_ms, read_ms, write_ms);
 }
 

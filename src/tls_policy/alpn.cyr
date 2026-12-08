@@ -16,7 +16,8 @@
 # connections opened via `sandhi_conn_open*` and the HTTP/1.1 client
 # advertise `http/1.1` only, so a server cannot pick a protocol the
 # caller does not speak (1.13.1); the h2 promotion's open alone, which
-# sets its request context's ALPN_H2 slot, advertises `h2,http/1.1`.
+# sets its request context's ALPN_H2 slot, advertises `h2,http/1.1`; and
+# `sandhi_conn_open_alpn` advertises the caller's own list (1.14.4).
 # Whatever the server picks is stored at `SANDHI_CONN_OFF_ALPN_DATA`.
 # The runtime lives in `src/http/conn.cyr` (the wire lists, hook
 # callback, post-handshake read); this file's accessors just load the

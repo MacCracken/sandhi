@@ -4495,6 +4495,189 @@ fn test_tls_pooled_conn_closed_while_idle() {
     return 0;
 }
 
+# ================================================================
+# 1.14.4 — a caller's own ALPN list (sandhi_conn_open_alpn)
+# ================================================================
+
+# `got` (a cstr, or 0) is `want`; 0 fails the row instead of crashing it.
+fn _tc_str_is(got, want, name) {
+    if (got == 0) {
+        assert_eq(1, 0, name);
+        return 0;
+    }
+    assert_streq(got, want, name);
+    return 0;
+}
+
+# The list check, the wire form and the hook an open runs. Mutation: reading
+# an empty name as nothing again fails the `a,,b` row.
+fn test_alpn_list_check() {
+    assert_eq(_sandhi_alpn_csv_len("h2"), 3, "alpn list: one name, its wire length");
+    assert_eq(_sandhi_alpn_csv_len("foo/1,bar"), 10, "alpn list: two names");
+    assert_eq(_sandhi_alpn_csv_len(0), 0 - 1, "alpn list: no list is refused");
+    assert_eq(_sandhi_alpn_csv_len(""), 0 - 1, "alpn list: an empty list");
+    assert_eq(_sandhi_alpn_csv_len("a,,b"), 0 - 1, "alpn list: an empty name between two");
+    assert_eq(_sandhi_alpn_csv_len(",a"), 0 - 1, "alpn list: a leading comma");
+    assert_eq(_sandhi_alpn_csv_len("a,"), 0 - 1, "alpn list: a trailing comma");
+    var big = alloc(400);
+    memset(big, 120, 254);
+    store8(big + 254, 0);
+    assert_eq(_sandhi_alpn_csv_len(big), 255, "alpn list: a 254-byte name fills the 255-byte wire list");
+    memset(big, 120, 255);
+    store8(big + 255, 0);
+    assert_eq(_sandhi_alpn_csv_len(big), 0 - 1, "alpn list: a 255-byte name does not fit");
+    memset(big, 120, 300);
+    store8(big + 120, 44);
+    store8(big + 240, 44);
+    store8(big + 300, 0);
+    assert_eq(_sandhi_alpn_csv_len(big), 0 - 1, "alpn list: nor do names past 255 bytes together");
+    var a = arena_allocator(4096);
+    var w = _sandhi_alpn_csv_wire_a(a, "bar,foo/1", 10);
+    assert_neq(w, 0, "alpn list: encoded");
+    if (w != 0) { assert_eq(memeq(w, "\x03bar\x05foo/1", 10), 1, "alpn list: in the RFC 7301 wire form"); }
+    var ctx = _sandhi_reqctx_new_a(a);
+    var fp[8];
+    var hc = _sandhi_alpn_hook_ctx_a(a, ctx, &fp);
+    assert_eq(load64(&fp), &_sandhi_alpn_hook, "alpn hook: an open with no list runs the HTTP hook");
+    if (hc != 0) { assert_eq(load64(hc + 8), 9, "alpn hook: offering http/1.1 alone"); }
+    _sandhi_reqctx_set_alpn_list(ctx, "bar,foo/1");
+    hc = _sandhi_alpn_hook_ctx_a(a, ctx, &fp);
+    assert_eq(load64(&fp), &_sandhi_alpn_hook_strict, "alpn hook: an open with a list runs the strict hook");
+    if (hc != 0) {
+        assert_eq(load64(hc + 8), 10, "alpn hook: offering the list");
+        assert_eq(memeq(load64(hc), "\x03bar\x05foo/1", 10), 1, "alpn hook: as given");
+    }
+    _sandhi_reqctx_set_alpn_list(ctx, "a,,b");
+    assert_eq(_sandhi_alpn_hook_ctx_a(a, ctx, &fp), 0, "alpn hook: a refused list builds no hook");
+    return 0;
+}
+
+# A native TLS server on the fixture whose own ALPN list is `foo/1,bar` (its
+# preference, RFC 7301 §3.2). Each conn: the handshake, then the protocol it
+# picked into `_tc_ap_seen` (empty for none) and "hi" when the handshake
+# completed; `_tc_ap_done` counts the conns recorded.
+var _tc_ap_lfd = 0 - 1;
+var _tc_ap_stop = 0;
+var _tc_ap_conns = 0;
+var _tc_ap_done = 0;
+var _tc_ap_seen = 0;
+var _tc_ap_wire = 0;
+
+fn _tc_ap_hook(hctx, handle) {
+    if (tls_set_alpn(handle, _tc_ap_wire, 10) != 0) { return 1; }
+    return 0;
+}
+
+fn _tc_ap_server(arg) {
+    while (atomic_load(&_tc_ap_stop) == 0) {
+        if (fd_wait_ready(_tc_ap_lfd, 0, 50) == 1) {
+            var at, c = sock_accept(_tc_ap_lfd);
+            if (is_err_result(at) == 0) {
+                atomic_fetch_add(&_tc_ap_conns, 1);
+                _sandhi_conn_set_timeout_ms(c, 3000, _SANDHI_SO_RCVTIMEO);
+                _sandhi_conn_set_timeout_ms(c, 3000, _SANDHI_SO_SNDTIMEO);
+                var creds[32];
+                store64(&creds, _tc_tls_cert);
+                store64(&creds + 8, _tc_tls_cert_len);
+                store64(&creds + 16, _tc_tls_key);
+                store64(&creds + 24, _tc_tls_key_len);
+                var t = tls_accept_alloc(c, &creds, &_tc_ap_hook, 0);
+                if (t != 0) {
+                    var ok = tls_accept_complete(t);
+                    var n = tls_get_alpn_selected(t, _tc_ap_seen, 64);
+                    if (n < 0) { n = 0; }
+                    store8(_tc_ap_seen + n, 0);
+                    atomic_fetch_add(&_tc_ap_done, 1);
+                    if (ok == 1) {
+                        tls_write(t, "hi", 2);
+                        _tc_al_drain(c);
+                    }
+                    tls_close(t);
+                } else {
+                    atomic_fetch_add(&_tc_ap_done, 1);
+                }
+                sock_close(c);
+            }
+        }
+    }
+    return 0;
+}
+
+# Wait (3 s at most) until the server has recorded `n` conns.
+fn _tc_ap_wait(n) {
+    var end = clock_now_ms() + 3000;
+    while (atomic_load(&_tc_ap_done) < n && clock_now_ms() < end) { sleep_ms(5); }
+    return atomic_load(&_tc_ap_done);
+}
+
+# A conn opened with `protos` (and `policy`), and the server's pick for it in
+# `_tc_ap_seen`. Mutation: an open that advertises sandhi's HTTP list instead
+# of the caller's (the policy hook's list, or the plain open's) fails the
+# rows of that path: the server shares no protocol with http/1.1.
+fn test_conn_open_alpn() {
+    if (_tc_tls_ready() == 0) { assert_eq(1, 1, "alpn open: TLS, threads or the fixtures unavailable — skipped"); return 0; }
+    _tc_ap_lfd = _tc_listen(24514);
+    if (_tc_ap_lfd < 0) { assert_eq(1, 1, "alpn open: loopback unavailable — skipped"); return 0; }
+    _tc_ap_seen = alloc(80);
+    _tc_ap_wire = _sandhi_alpn_csv_wire_a(default_alloc(), "foo/1,bar", 10);
+    atomic_store(&_tc_ap_stop, 0);
+    var th = thread_create(&_tc_ap_server, 0);
+    var trust = sandhi_tls_policy_new_trust_store("programs/_tls_fixtures/cert.pem");
+    var ip = INADDR_LOOPBACK();
+    var buf[16];
+
+    var c = sandhi_conn_open_alpn(ip, 24514, "127.0.0.1", "bar,foo/1", trust, 2000, 2000, 2000);
+    _tc_ap_wait(1);
+    assert_neq(c, 0, "alpn open: a trusted server answers");
+    if (c != 0) {
+        _tc_str_is(sandhi_conn_alpn_selected(c), "foo/1", "alpn open: the server's preference among the caller's names");
+        assert_eq(sandhi_conn_recv(c, &buf, 16), 2, "alpn open: and the conn carries the caller's protocol");
+        sandhi_conn_close(c);
+    }
+    _tc_str_is(_tc_ap_seen, "foo/1", "alpn open: the server saw the caller's list");
+
+    c = sandhi_conn_open_alpn(ip, 24514, "127.0.0.1", "bar,baz", trust, 2000, 2000, 2000);
+    _tc_ap_wait(2);
+    if (c != 0) {
+        _tc_str_is(sandhi_conn_alpn_selected(c), "bar", "alpn open: the one name both lists hold");
+        sandhi_conn_close(c);
+    } else {
+        assert_neq(c, 0, "alpn open: the second open answers");
+    }
+
+    c = sandhi_conn_open_alpn(ip, 24514, "127.0.0.1", "nope", trust, 2000, 2000, 2000);
+    _tc_ap_wait(3);
+    assert_neq(c, 0, "alpn open: a server that picks nothing still completes the open");
+    if (c != 0) {
+        assert_eq(sandhi_conn_alpn_selected(c), 0, "alpn open: and the conn says no protocol was picked");
+        sandhi_conn_close(c);
+    }
+
+    c = sandhi_conn_open_alpn(ip, 24514, "127.0.0.1", "bar", 0, 2000, 2000, 2000);
+    _tc_ap_wait(4);
+    assert_eq(c, 0, "alpn open: default verification refuses the fixture's certificate (the setup holds)");
+    assert_eq(sandhi_conn_last_open_err(), SANDHI_CONN_OPEN_TLS, "alpn open: as a TLS failure");
+    _tc_str_is(_tc_ap_seen, "bar", "alpn open: but the open with no policy offered the caller's list");
+
+    var before = atomic_load(&_tc_ap_conns);
+    var refused = 0;
+    if (sandhi_conn_open_alpn(ip, 24514, "127.0.0.1", "", trust, 2000, 2000, 2000) == 0
+      && sandhi_conn_last_open_err() == SANDHI_CONN_OPEN_TLS) { refused = refused + 1; }
+    if (sandhi_conn_open_alpn(ip, 24514, "127.0.0.1", "a,,b", 0, 2000, 2000, 2000) == 0
+      && sandhi_conn_last_open_err() == SANDHI_CONN_OPEN_TLS) { refused = refused + 1; }
+    if (sandhi_conn_open_alpn(ip, 24514, "127.0.0.1", 0, trust, 2000, 2000, 2000) == 0
+      && sandhi_conn_last_open_err() == SANDHI_CONN_OPEN_TLS) { refused = refused + 1; }
+    sleep_ms(100);
+    assert_eq(refused, 3, "alpn open: a list it cannot advertise is refused as TLS");
+    assert_eq(atomic_load(&_tc_ap_conns), before, "alpn open: before a connection is made");
+
+    atomic_store(&_tc_ap_stop, 1);
+    thread_join(th);
+    sock_close(_tc_ap_lfd);
+    _tc_ap_lfd = 0 - 1;
+    return 0;
+}
+
 fn main() {
     # Forked rows first, while no other thread exists.
     test_group("client/1141/location_oom_no_crash");
@@ -4669,6 +4852,11 @@ fn main() {
 
     test_group("client/1141/tls_pooled_conn_closed_while_idle");
     test_tls_pooled_conn_closed_while_idle();
+
+    test_group("client/1144/alpn_list_check");
+    test_alpn_list_check();
+    test_group("client/1144/conn_open_alpn");
+    test_conn_open_alpn();
 
     test_group("client/1141/recv_all_deadline_plain");
     test_recv_all_deadline_plain();

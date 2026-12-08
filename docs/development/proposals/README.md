@@ -27,7 +27,6 @@ append-only. Proposals moved here from `docs/proposals/` (the shipped ones, now 
 | Proposal | Touches | Scheduled |
 |----------|---------|-----------|
 | [`2026-06-23-json-merge-patch-and-rpc-batch.md`](2026-06-23-json-merge-patch-and-rpc-batch.md) | `src/rpc/` | Merge patch **shipped at 1.14.3**; batch **held for a consumer ask** (MCP removed batching; see the file) |
-| [`2026-06-23-tls-alpn-extensions.md`](2026-06-23-tls-alpn-extensions.md) | `src/http/conn.cyr` ALPN wire | **1.14.4** (after the 1.13 request-context slot) |
 | [`2026-06-23-connect-proxy-tunneling.md`](2026-06-23-connect-proxy-tunneling.md) | `src/http/conn.cyr` + client | **1.15.0** |
 | [`2026-06-23-cookie-jar.md`](2026-06-23-cookie-jar.md) | `src/http/` (new) | **1.15.x** |
 
@@ -35,5 +34,6 @@ append-only. Proposals moved here from `docs/proposals/` (the shipped ones, now 
 
 | Proposal | Outcome |
 |----------|---------|
+| [`archive/2026-06-23-tls-alpn-extensions.md`](archive/2026-06-23-tls-alpn-extensions.md) | Shipped at 1.14.4: `sandhi_conn_open_alpn`, a caller's own ALPN list on a raw TLS conn (the HTTP verbs keep theirs). |
 | [`archive/2026-05-03-allocator-migration.md`](archive/2026-05-03-allocator-migration.md) | Shipped at 1.1.0 and across the 1.2.x arc: the Allocator-as-first-arg `_a` variants. |
 | [`archive/2026-04-24-cyrius-fixup-table-cap.md`](archive/2026-04-24-cyrius-fixup-table-cap.md) | Resolved sandhi-side by splitting the test suites (0.8.0, 1.2.8); never filed upstream. The cap-drift watch is in the roadmap's standing watches. |

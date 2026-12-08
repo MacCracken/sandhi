@@ -21,9 +21,9 @@ at 1.0.0 / Cyrius v5.7.0 ([ADR 0002](docs/adr/0002-clean-break-fold-at-cyrius-v5
 Patches land here first; `dist/sandhi.cyr` is regenerated each release and a
 small cyrius slot re-folds it.
 
-Current: **1.14.3**, pinned to **Cyrius 6.7.18**. **5,365 test assertions green** across ten
+Current: **1.14.4**, pinned to **Cyrius 6.7.18**. **5,395 test assertions green** across ten
 suites (sandhi, h2, alloc, rpc, server, client, h2_live, stream, discovery, raw-include) on
-Linux. CI also runs the suites on macOS and on Windows (5,269 under wine, where rows that
+Linux. CI also runs the suites on macOS and on Windows (5,299 under wine, where rows that
 need fork, signals or AF_UNIX skip), plus a `cyrius fuzz` harness suite (15
 parser-robustness harnesses). Builds clean for x86_64,
 aarch64, and the **AGNOS** target.
@@ -91,7 +91,7 @@ is in [`cyrius.cyml`](cyrius.cyml) `[deps].stdlib`.
 | `src/http/h2/*` | Full HTTP/2 stack: frames (RFC 7540), HPACK + Huffman (RFC 7541), connection lifecycle, request/response, dispatch |
 | `src/rpc/*` | JSON-RPC dialects: W3C WebDriver, Appium extensions, MCP-over-HTTP + SSE — transport only per [ADR 0001](docs/adr/0001-sandhi-is-a-composer-not-a-reimplementer.md); a small JSON builder / reader with RFC 7396 merge patch (`sandhi_json_merge_patch`) |
 | `src/discovery/*` | Service discovery: chain composition, daimon-backed resolver, mDNS — QU-bit unicast (default) + opt-in multicast (QM) resolver `sandhi_discovery_local_mc_resolver` (1.5.5, over Cyrius 6.2.7 multicast primitives) |
-| `src/tls_policy/*` | Cert pinning (SPKI, constant-time compare), mTLS, trust store, ALPN, backend selection. Enforcement is live + **native on every mode** (1.6.0 / Batch A1): pinning + trust-store + mTLS all enforce on the native default backend; high-level threading via `sandhi_http_options_tls_policy` (1.4.6); fail-closed |
+| `src/tls_policy/*` | Cert pinning (SPKI, constant-time compare), mTLS, trust store, ALPN (a caller's own list on a raw conn: `sandhi_conn_open_alpn`), backend selection. Enforcement is live + **native on every mode** (1.6.0 / Batch A1): pinning + trust-store + mTLS all enforce on the native default backend; high-level threading via `sandhi_http_options_tls_policy` (1.4.6); fail-closed |
 | `src/tls_policy/session_cache.cyr` | TLS 1.3/1.2 client session-resumption cache — TTL + max-size LRU eviction, cred-strip-aware keying, safe under concurrent opens (1.3.1–1.13.5) |
 | `src/server/mod.cyr` | HTTP/1.1 **+ HTTPS** server — sync `sandhi_server_run` / `_run_opts`, epoll-cooperative `sandhi_server_run_async` (1.4.9), thread-pool `sandhi_server_run_pooled` (true multi-core, 1.6.7), and **server-side TLS** `sandhi_server_run_tls` / `_run_pooled_tls` (1.6.8; concurrent handshakes safe at `max_conns > 1` since 1.8.1); method+path **routing** with `:name` params (`sandhi_router_*` / `route_match`, 1.6.7); SIGPIPE-guarded (1.6.6; macOS since 1.10.6); built-in CL+TE / dup-header smuggling guards |
 | `src/net/resolve.cyr` | Native UDP DNS resolver — A + AAAA, randomized TXID + answer-name verification, RFC 1035 |
@@ -162,7 +162,7 @@ cyrius test  tests/h2.tcyr                                  # h2-specific (1,794
 cyrius test  tests/alloc.tcyr                               # allocator / arena (629 assertions)
 cyrius test  tests/rpc.tcyr                                 # RPC dialects + JSON (389 assertions)
 cyrius test  tests/server.tcyr                              # server (270 assertions)
-cyrius test  tests/client.tcyr                              # client over loopback (601 assertions)
+cyrius test  tests/client.tcyr                              # client over loopback (631 assertions)
 cyrius test  tests/h2_live.tcyr                             # h2 over loopback (227 assertions)
 cyrius test  tests/stream.tcyr                              # SSE / stream / download (265 assertions)
 cyrius test  tests/discovery.tcyr                           # discovery (67 assertions)

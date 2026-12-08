@@ -6,10 +6,11 @@
 > [`proposals/`](proposals/README.md); bugs + consumer-coordination in
 > [`issues/`](issues/README.md). When an item ships it moves out of this file
 > (into the CHANGELOG), so everything here is still to-do. Last swept clean of
-> completed work on **2026-12-07** at 1.14.3, JSON Merge Patch (RFC 7396). JSON-RPC batch,
-> scheduled there, is held for a consumer ask: MCP, its motivating use, removed batching
-> (the proposal has the details). 1.14.2 took the roadmap's quick items in one patch (the
-> maintainer's call). 1.14.1 was the P(-1) audit and repair sweep; what it left open is the
+> completed work on **2026-12-07** at 1.14.4, a caller's own TLS ALPN list on a raw
+> connection (`sandhi_conn_open_alpn`), the line's last proposal item. 1.14.3 shipped JSON
+> Merge Patch (RFC 7396) and held JSON-RPC batch for a consumer ask: MCP, its motivating use,
+> removed batching (the proposal has the details). 1.14.2 took the roadmap's quick items in
+> one patch (the maintainer's call). 1.14.1 was the P(-1) audit and repair sweep; what it left open is the
 > last 1.14.x entry and, where it needs a stdlib verb, *Blocked on another repo*. 1.14.0 opened the line with the pin to
 > cyrius 6.7.18 and the eight consumer-filed defects of 2026-11-02 – 11-17. The 1.11.x,
 > 1.12.x and 1.13.x lines are complete (the 1.12.x traits item was re-scoped to the
@@ -41,12 +42,8 @@ is currently **cyrius 6.7.18** (since 1.14.0; the full trail is in `state.md`).
 
 ## 1.14.x — Proposals: RPC and TLS surface
 
-- **1.14.4 — TLS ALPN protocols beyond `http/1.1` + `h2`** (`src/http/conn.cyr` ALPN wire
-  buffers + `_sandhi_alpn_*`): a caller-supplied advertise list, per request (it
-  builds on the 1.13 request-context slot, not a process-wide list).
-  [Proposal](proposals/2026-06-23-tls-alpn-extensions.md).
-- **1.14.5 — what the 1.14.1 audit left open** (provisional, may slip; after the
-  proposal item above). Each is the remainder of a finding whose main fix shipped in
+- **1.14.5 — what the 1.14.1 audit left open** (provisional, may slip; the line's
+  proposal items have shipped). Each is the remainder of a finding whose main fix shipped in
   1.14.1; the finding ids are the CHANGELOG [1.14.1] ones.
   - **`run_async` cooperative per-connection I/O** (`src/server/mod.cyr`; S2-06, P2). Each
     connection's budget now starts at accept, so a batch of slow clients costs about one
@@ -186,6 +183,11 @@ move a sandhi pin.
   (since 1.6.0), so the deprecated backend has no functional role. Drop
   `sandhi_tls_use_libssl()`, the `-D CYRIUS_TLS_LIBSSL` build flag, and the libssl
   branches in `src/tls_policy/*` and `src/http/conn.cyr`.
+  - **`programs/_alpn_hook_probe.cyr` goes with it.** A v5.6.40-era probe that drives
+    libssl's `SSL_CTX_set_alpn_protos` through `tls_dlsym`; it includes no sandhi source and
+    segfaults on the native default (seen at 1.14.4, the same at 1.14.2). Not a CI gate;
+    `programs-compile-check` only builds it. `_alpn_runtime_probe.cyr` covers ALPN through
+    sandhi's own hooks.
   - **The libssl smoke CI step goes with it.** It was `continue-on-error` from
     cyrius 6.3.5 through sandhi 1.10.8 and gates again since 1.10.9
     ([`issues/archive/2026-06-29-cyrius-libssl-dce-reachable-undef-6.3.x.md`](issues/archive/2026-06-29-cyrius-libssl-dce-reachable-undef-6.3.x.md)).
