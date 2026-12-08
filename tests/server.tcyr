@@ -1686,18 +1686,45 @@ fn _sv147_cycles(kind, o, n): i64 {
     return ok;
 }
 
+# A thread for `_sv147_detached_cost` to start: it returns at once.
+fn _sv147_noop(arg): i64 {
+    return 0;
+}
+
+# What lib/thread keeps on the global heap for each detached thread it starts,
+# rounded up: 0 on Linux, where a detached thread keeps nothing; 48 B on
+# Windows (its CreateThread parameter block); on macOS its control block, and on
+# arm64 a 1 KiB thread-local slot block too (stdlib ask 16). Measured over 8
+# threads.
+fn _sv147_detached_cost(): i64 {
+    var g0 = alloc_used();
+    var started = 0;
+    var i = 0;
+    while (i < 8) {
+        if (thread_create_detached(&_sv147_noop, 0) != 0) { started = started + 1; }
+        i = i + 1;
+    }
+    sleep_ms(100);
+    if (started == 0) { return 0; }
+    return (alloc_used() - g0 + started - 1) / started;
+}
+
 # 1.14.7: each pooled start took its start-up slots, worker arguments, peer
 # table (with its own mutex) and accept state from the global heap and kept
 # them: 664 B a start here (4 workers, backlog 4, a per-peer cap), and
 # run_async kept its peer table. They are one freelist block now, freed by the
 # last thread to let go of it, and the peer table goes with it. What a start
-# keeps is lib/thread's channel (stdlib ask 15) and lib/net's sockaddr: 144 B
-# here on Linux. Mutations: a release that does not free, a worker that does
-# not release as it exits, or a release that keeps the peer table each grow
-# the freelist every cycle; run_async without its table's free does too.
+# keeps is lib/thread's channel (stdlib ask 15) and lib/net's sockaddr, 144 B,
+# and what lib/thread keeps for each of its 4 workers (`_sv147_detached_cost`:
+# nothing on Linux, 48 B on Windows, about 1 KiB on macOS arm64, where the
+# first run of this row failed a flat 256 B bound). Mutations: a release that does not free, a
+# worker that does not release as it exits, or a release that keeps the peer
+# table each grow the freelist every cycle; run_async without its table's free
+# does too.
 fn test_1147_pool_records_freed() {
     if (_sv_threads() == 0) { assert_eq(1, 1, "1.14.7: no concurrent threads — skipped"); return 0; }
     var flag = alloc(8);
+    var thr = _sv147_detached_cost();
     var kind = 1;
     while (kind <= 4) {
         if (kind != 3) {
@@ -1712,9 +1739,11 @@ fn test_1147_pool_records_freed() {
             if (_sv147_cycles(kind, o, 10) == 0) { ok = 0; }
             var per = (alloc_used() - g0) / 10;
             var fgrew = _fl_arena_pos - f0;
+            var bound = 256;
+            if (kind != 1) { bound = 256 + 4 * thr; }
             assert_eq(ok, 1, "1.14.7: each start listens, sees its stop flag and returns 0");
             assert_eq(fgrew, 0, "1.14.7: ten starts (run_async, run_pooled, run_pooled_tls) take no freelist block they keep");
-            assert_lte(per, 256, "1.14.7: and keep at most the channel and the sockaddr of the global heap (was 664 B)");
+            assert_lte(per, bound, "1.14.7: and keep at most the channel, the sockaddr and lib/thread's per-worker blocks of the global heap (was 664 B + those)");
         }
         kind = kind + 1;
     }

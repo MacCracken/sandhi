@@ -212,7 +212,9 @@ move a sandhi pin.
   client-certificate refusal then reads TLS, not CONNECT); a park with a deadline in
   `lib/async.cyr` (ask 13, below); a public `sendto` on every target (ask 14, below); a
   channel that can be freed (ask 15, below); and a detached thread on macOS that keeps nothing
-  once it exits (ask 16, below). Each takes a patch on the open line once its cyrius release
+  once it exits (ask 16, below). Each is filed as its own issue in cyrius's
+  `docs/development/issues/` (2026-12-08; ask 15 joins pravash's `chan_free` issue of 2026-11-13),
+  named under each ask in the doc. Each takes a patch on the open line once its cyrius release
   ships.
 - **`run_async` cooperative per-connection I/O** (`src/server/mod.cyr`; audit S2-06, P2;
   stdlib ask 13). Each connection's budget starts at accept (1.14.1), so a batch of slow

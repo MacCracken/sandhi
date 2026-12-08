@@ -54,6 +54,10 @@ Post-fold, none of this reaches a consumer until a cyrius release re-vendors
   filed in
   [`issues/2026-12-07-stdlib-asks-from-the-1-14-1-audit.md`](docs/development/issues/2026-12-07-stdlib-asks-from-the-1-14-1-audit.md).
 - **README:** the snapshot names 1.14.7 (it still named 1.14.5).
+- **The stdlib asks are filed in cyrius.** Each of the sixteen asks in the asks doc is now its own
+  issue in cyrius's `docs/development/issues/` (fifteen filed 2026-12-08; ask 15 joins pravash's
+  `chan_free` issue of 2026-11-13). All sixteen are core stdlib, none in a folded library. Through
+  this release the doc said "routed upstream", but none of asks 1–14 had been filed there.
 
 ### Not fixed here
 
@@ -71,8 +75,10 @@ Post-fold, none of this reaches a consumer until a cyrius release re-vendors
   server 284, client 642, h2_live 227, stream 265, discovery 73, raw include 1. The 14 new
   assertions (server, `server/1147/pool_records`): ten start/stop cycles each of `run_async`,
   `run_pooled` and `run_pooled_tls` (4 workers, backlog 4, a per-peer cap) keep no freelist
-  block (`_fl_arena_pos` unmoved) and at most 256 B of the global heap a start (144 B measured;
-  was 664 B); and a `run_pooled` stopped with its only worker in a handler returns 0 within
+  block (`_fl_arena_pos` unmoved) and at most 256 B of the global heap a start beyond what
+  lib/thread keeps for each of its 4 workers (on Linux nothing, so 144 B measured, was 664 B; on
+  Windows a 48-byte CreateThread block, on macOS arm64 about 1 KiB, stdlib ask 16: the row's
+  first macOS CI run failed a flat 256 B bound, and the bound now measures that cost first); and a `run_pooled` stopped with its only worker in a handler returns 0 within
   1 s, the worker still answers 200, and a freelist block of the records' size taken right after
   the stop is untouched by that worker's exit. Six mutations each fail a row: a release that
   does not free; a plaintext, or a TLS, worker that does not release; a release that keeps the

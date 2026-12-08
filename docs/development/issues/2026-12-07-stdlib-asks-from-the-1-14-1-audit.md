@@ -1,7 +1,11 @@
 # Sixteen stdlib gaps the 1.14.1 audit could not close from sandhi's side — routed upstream (1.14.1)
 
-**Status:** 🟡 **OPEN, routed upstream** (none is a sandhi defect to patch here: each needs a
-stdlib primitive sandhi must not reimplement). Found 2026-12-07 by the 1.14.1 P(-1) audit, against
+**Status:** 🟡 **OPEN, filed in cyrius 2026-12-08** (none is a sandhi defect to patch here: each
+needs a stdlib primitive sandhi must not reimplement). Every ask is its own issue in cyrius's
+`docs/development/issues/`, named under each item; ask 15 joined pravash's existing `chan_free` issue.
+All are core stdlib (`lib/net`, `sync`, `freelist`, `vec`, `thread_local`, `tls_native_conn`, `alloc`,
+`hashmap`, `async`, `thread`); none is in a folded library (sigil, sakshi, bayan, yantra). Through
+2026-12-08 this doc said "routed upstream", but nothing had been filed in cyrius. Found 2026-12-07 by the 1.14.1 P(-1) audit, against
 cyrius **6.7.18** (`lib/` resolved by `cyrius deps` from the pin).
 **Affects:** sandhi as vendored into stdlib (`lib/sandhi.cyr`), and so every consumer of it.
 **Severity:** Low to medium. Asks 1–14 each have a sandhi-side mitigation in 1.14.1, and ask 15
@@ -17,6 +21,8 @@ sixteenth came from freeing a pooled server's per-start records in 1.14.7.)
 
 ## 1. A DNS lookup that takes a deadline on Windows (`lib/net.cyr`)
 
+**Filed:** `cyrius/docs/development/issues/2026-12-08-net-resolve-ipv4-takes-no-deadline-on-windows.md` (2026-12-08).
+
 On Windows `net_resolve_ipv4` is the system resolver (`getaddrinfo`, lib/net.cyr:1550), which takes
 no timeout. sandhi checks `total_ms` before the lookup but cannot bound it, so a request's
 `total_ms` does not cover DNS on Windows (audit S4-25). Linux and macOS lookups are sandhi's own
@@ -28,6 +34,8 @@ UDP exchange there too). sandhi then passes its deadline through.
 `_sandhi_resolve_ipv4_query_tmo_a`.
 
 ## 2. `net_conf_scan` / `net_is_localhost` public, and an IPv6 text parser (`lib/net.cyr`)
+
+**Filed:** `cyrius/docs/development/issues/2026-12-08-net-conf-scan-and-is-localhost-are-private-no-ipv6-parser.md` (2026-12-08).
 
 sandhi 1.14.1 answers `localhost`, `*.localhost` and `/etc/hosts` IPv4 entries without DNS, and
 reads the first IPv4 nameserver of `/etc/resolv.conf`, by calling the stdlib's **private**
@@ -48,6 +56,8 @@ parser, its IPv6 scan and the private calls.
 
 ## 3. A timed lock or trylock (`lib/sync.cyr`) — no longer needed for correctness
 
+**Filed:** `cyrius/docs/development/issues/2026-12-08-sync-has-no-trylock-or-timed-lock.md` (2026-12-08).
+
 An `_auto` request that shares a pooled h2 connection waits for it under `total_ms`. In the first
 1.14.1 build it polled the connection's in-exchange flag and then took its mutex, so a waiter that
 lost the mutex to another thread waited out that thread's whole exchange, past its own deadline.
@@ -61,6 +71,8 @@ With either, a deadline exchange blocks instead of polling.
 
 ## 4. An allocation-failure hook in `lib/freelist.cyr` and `vec` growth
 
+**Filed:** `cyrius/docs/development/issues/2026-12-08-fl-alloc-and-vec-growth-have-no-failure-injection.md` (2026-12-08).
+
 The HPACK decoder's dynamic-table insert now fails the field when its `fl_alloc` or vector growth
 fails (audit S5-19(b)), but no test can make those fail: `fl_alloc` and default-allocator vector
 growth have no failure injection, unlike `alloc_via` with `fail_after_n_allocs`. The fix has no
@@ -70,6 +82,8 @@ regression row until one exists.
 growth on the default allocator.
 
 ## 5. `thread_local_alloc` is not safe off the main thread (`lib/thread_local.cyr`)
+
+**Filed:** `cyrius/docs/development/issues/2026-12-08-thread-local-alloc-is-not-atomic.md` (2026-12-08).
 
 `thread_local_alloc` is a plain read-then-bump (lib/thread_local.cyr:396); its contract is to call
 it on the main thread before any worker exists. sandhi claims its request-arena slot lazily, and
@@ -81,6 +95,8 @@ first crypto use on a running TLS worker) can be handed the same slot.
 supported way for a library to claim a slot after workers exist.
 
 ## 6. An inactivity timeout for native TLS I/O beside the deadline (`lib/tls_native_conn.cyr`)
+
+**Filed:** `cyrius/docs/development/issues/2026-12-08-native-tls-has-no-idle-timeout-beside-the-deadline.md` (2026-12-08).
 
 With a ctx deadline set (`tls_set_deadline`), a native record read waits for readiness until the
 deadline and a write runs non-blocking until it, so `SO_RCVTIMEO` / `SO_SNDTIMEO` no longer apply.
@@ -114,6 +130,8 @@ reads are bounded by `request_ms` alone, as in 1.14.0 (plaintext there has no id
 
 ## 7. `sock_bind` allocates its sockaddr on every call (`lib/net.cyr`)
 
+**Filed:** `cyrius/docs/development/issues/2026-12-08-sock-bind-allocates-its-sockaddr.md` (2026-12-08).
+
 `sock_bind` builds its address with `sockaddr_in()`, an `alloc(16)` on the global heap that is
 never freed, so every bind, failed or not, keeps 16 bytes. A server restarted in a loop, or one
 retrying a busy port, grows the heap by 16 bytes a try. Since the review of 1.14.1 sandhi's serve
@@ -124,6 +142,8 @@ is left.
 nothing.
 
 ## 8. An arena that can give its memory back (`lib/alloc.cyr`)
+
+**Filed:** `cyrius/docs/development/issues/2026-12-08-arena-free-never-returns-its-memory.md` (2026-12-08).
 
 `arena_free` never returns an arena's chunks to the global heap. So that a serve loop gives its
 arenas back when it returns, sandhi 1.14.1 keeps each idle one on a process-wide list keyed by its
@@ -136,6 +156,8 @@ per-lookup arena.
 gives it back. sandhi then drops the list and the scratch allocator.
 
 ## 9. A socket's timeouts, read back (`lib/net.cyr`)
+
+**Filed:** `cyrius/docs/development/issues/2026-12-08-net-has-no-socket-timeout-getters.md` (2026-12-08).
 
 lib/net.cyr can set `SO_RCVTIMEO` / `SO_SNDTIMEO` (`sock_set_recv_timeout` /
 `sock_set_send_timeout`) but not read them. Two places in sandhi need the value they cannot see.
@@ -155,6 +177,8 @@ reporting a read or write that its socket's timeout ended (-EAGAIN) apart from a
 handshakes, where a slow exchange the peer then resets reads as a timeout.
 
 ## 10. Native TLS I/O, and the non-blocking connect, that survive a signal (`lib/tls_native_conn.cyr`, `lib/net.cyr`)
+
+**Filed:** `cyrius/docs/development/issues/2026-12-08-native-tls-io-and-nb-connect-fail-on-eintr.md` (2026-12-08).
 
 With no ctx deadline, `_tn_io_read_full` and the blocking loop of `_tn_io_write_all` treat a
 `read(2)` / `write(2)` that a signal interrupts (-EINTR) as a dead connection: they return
@@ -185,6 +209,8 @@ for what is left of `timeout_ms` instead of failing the connect.
 
 ## 11. A hashmap lookup that returns the stored key (`lib/hashmap.cyr`)
 
+**Filed:** `cyrius/docs/development/issues/2026-12-08-hashmap-has-no-get-key-and-entry-layout-is-private.md` (2026-12-08).
+
 sandhi's h2 pool keys each route with a key record from the pool's own allocator, kept for the
 pool's life, and a store must reuse that record, not the key the caller built (the review of
 1.14.1 found a conn stored in two pools keying one pool's route with the other pool's record,
@@ -203,6 +229,8 @@ then drops the private call and the layout reads.
 
 ## 12. A peer's alert lost behind a failed write (`lib/tls_native_conn.cyr`)
 
+**Filed:** `cyrius/docs/development/issues/2026-12-08-native-tls-loses-the-peer-alert-behind-a-failed-write.md` (2026-12-08).
+
 A TLS 1.3 server that refuses the client's certificate sends its fatal alert
 (`certificate_required` or `bad_certificate`) after the client's handshake has completed, and
 closes. When it closes with the client's bytes still unread, its kernel resets the connection, and
@@ -220,6 +248,8 @@ ctx with `TLS_ERR_ALERT` instead, so a later `tls_read` reports it, as a read th
 would. (A stack whose reset discards the receive queue loses the alert either way.)
 
 ## 13. A park with a deadline (`lib/async.cyr`)
+
+**Filed:** `cyrius/docs/development/issues/2026-12-08-async-has-no-park-with-a-deadline.md` (2026-12-08).
 
 `async_wait_fd(rt, fd)` and `async_wait_writable(rt, fd)` park the running task until `fd` is ready,
 with no deadline: when no task is ready the epoll reactor waits on its set without limit
@@ -252,6 +282,8 @@ its own connection.
 
 ## 14. A public `sendto`, on Windows too (`lib/net.cyr`)
 
+**Filed:** `cyrius/docs/development/issues/2026-12-08-net-has-no-public-sendto.md` (2026-12-08).
+
 lib/net.cyr sends only on a connected socket (`sock_send`), and a socket connected to the mDNS
 group drops the answer, which comes from the responder's own address. sandhi 1.14.6's default mDNS
 lookup is an RFC 6762 §5.1 one-shot query: one unconnected socket on an ephemeral port sends to
@@ -269,6 +301,8 @@ Windows QU path.
 
 ## 15. A channel that can be freed (`lib/thread.cyr`)
 
+**Filed:** `cyrius/docs/development/issues/2026-11-13-thread-handle-tls-and-channels-never-freed.md` (pravash's, from 2026-11-13; sandhi added as a second consumer 2026-12-08).
+
 `chan_new` takes a channel's header (56 B), its ring and wait block (`cap * 8 + 32` B) and, on
 Linux and macOS, its mutex (8 B) from the global heap, and nothing gives them back: lib/thread has
 no `chan_free`, and a closed channel cannot be opened again. sandhi's pooled servers
@@ -285,6 +319,8 @@ lib/freelist). sandhi then frees the channel in `_sandhi_pool_rec_release`
 
 ## 16. A detached thread that keeps nothing on macOS (`lib/thread_macos.cyr`)
 
+**Filed:** `cyrius/docs/development/issues/2026-12-08-macos-detached-thread-keeps-its-control-block-and-stack.md` (2026-12-08).
+
 On Linux `thread_create_detached` (6.5.8) keeps nothing once its thread exits: the TLS block is
 carved from the thread's stack mapping, which the thread unmaps. On macOS it is `thread_create`
 with the handle dropped, so each detached thread keeps its control block on the global heap
@@ -293,6 +329,8 @@ created joinable and never joined, so libpthread keeps its stack until the proce
 (lib/thread_macos.cyr says so: binding `_pthread_detach` is not done yet). sandhi's pooled
 servers start their workers detached (since 1.14.1), so on macOS arm64 each start of a pool
 keeps, for every worker, about 1 KiB of heap and that worker's pthread stack after it exits.
+Windows keeps less, the same way: `thread_create` takes a 48-byte CreateThread parameter block
+from the heap (lib/thread_win.cyr) for every thread, detached or joined, and never frees it.
 
 **Ask:** a `thread_create_detached` on macOS that leaves nothing once its thread exits, as on
 Linux: on arm64 the pthread detached (`pthread_detach`, or a detached attribute), and on both
@@ -308,5 +346,6 @@ sandhi 2.0 (roadmap, *2.0.0*), so this is listed only for completeness.
 
 ## Tracking
 
-Roadmap: *Blocked on another repo*, "stdlib asks from the 1.14.1 audit". Each item moves to
-`archive/` when its cyrius release ships and sandhi has adopted it.
+Roadmap: *Blocked on another repo*, "stdlib asks from the 1.14.1 audit". Upstream: the cyrius issue
+named under each item (filed 2026-12-08), which cyrius's agent triages and places. Each item moves
+to `archive/` when its cyrius release ships and sandhi has adopted it.

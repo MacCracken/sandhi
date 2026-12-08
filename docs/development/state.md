@@ -14,7 +14,8 @@
 - **Struct:** `SANDHI_POOL_WORKER_ARG_SIZE` 72 → 80, `SANDHI_POOL_TLS_WORKER_ARG_SIZE`
   104 → 112.
 - **Blocked:** freeing the channel needs `chan_free` (stdlib ask 15); on macOS a detached worker
-  keeps lib/thread's control block, and on arm64 its pthread stack (ask 16).
+  keeps lib/thread's control block, and on arm64 its pthread stack (ask 16). All sixteen stdlib asks
+  are filed as cyrius issues (2026-12-08; through then none of 1–14 had been).
 - **Next on the line:** 1.14.8 the shared bind row on macOS (provisional; a test change).
 - **Counts:** **5,436 assertions** on Linux (server 284); 5,335 under wine, 5,435 as aarch64 under
   qemu; 15/15 fuzz plain and `--poison=ab`.
