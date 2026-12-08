@@ -52,6 +52,12 @@ Post-fold, none of this reaches a consumer until a cyrius release re-vendors
   `_sandhi_local_query_a` keeps `_sandhi_local_query_2sock_a` with the QU bit.
 - **discovery/local: the QM receive socket binds the group** (`_sandhi_local_mc_rx_open`),
   except on Windows.
+- **tests/discovery: the exclusive-holder bind row holds the address the RX binds** (the
+  group; INADDR_ANY on Windows). Its holder bound INADDR_ANY, which refuses the group-bound
+  RX on Linux only: XNU lets a SO_REUSEADDR socket bind a specific address beside a wildcard
+  holder that shares nothing, so on macOS the RX bound and `mdns/bind: a port held without
+  sharing still refuses` and `and the failure is logged` failed. Found by the macOS arm64 CI
+  job; a test fix only, since the group-bound RX is correct on macOS.
 
 ### Changed
 
@@ -88,7 +94,10 @@ Post-fold, none of this reaches a consumer until a cyrius release re-vendors
   passed without reading a datagram. `qu_unicast` (tests/sandhi.tcyr) runs on Windows only,
   where the QU query still is (checked under wine: it fails on a wrong expected address).
   Under wine 5,321 (1,106 / 1,792 / 623 / 383 / 264 / 615 / 227 / 256 / 55; the group-bound
-  and one-shot rows skip there), and as aarch64 under qemu 5,421, all passing.
+  and one-shot rows skip there), and as aarch64 under qemu 5,421, all passing. The exclusive
+  bind row's holder fix keeps both counts (discovery 73 on Linux, 55 under wine); a mutant
+  whose holder shares the port fails both of its rows. macOS is covered by CI's arm64 job
+  only.
 - **Live, against systemd-resolved 262** (the host's own mDNS responder, on 5353):
   `programs/_mdns_probe.cyr` resolves the host's own name in under 1 ms; the 1.14.5 build of
   it missed (502 ms), as did the QM query on either build.
