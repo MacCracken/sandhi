@@ -467,6 +467,20 @@ fn _h2_promote_dl_a(a, u, method, opts, host, port, pool, seed, dl, err_cell): i
     return h2c;
 }
 
+# 1 when a promotion that failed with the SANDHI_ERR_* kind `pe` has the
+# request's answer, so the HTTP/1.1 fallback would only meet it again: the
+# deadline (TIMEOUT), the lookup (DISCOVERY, 1.14.1), or, on the native TLS
+# backend, a TLS refusal (TLS: the certificate, the name, the peer's alert,
+# in the handshake or the h2 SETTINGS exchange after it). 1.14.5 — a refusal
+# fell back to a second TLS handshake into the same refusal, a second round
+# trip to a server that had said no. The deprecated libssl backend reports
+# every failed handshake as TLS, a reset included, so it keeps the fallback.
+fn _h2_promote_final(pe): i64 {
+    if (pe == SANDHI_ERR_TIMEOUT || pe == SANDHI_ERR_DISCOVERY) { return 1; }
+    if (pe == SANDHI_ERR_TLS && tls_get_backend() == TLS_BACKEND_NATIVE) { return 1; }
+    return 0;
+}
+
 fn _sandhi_http_try_h2_promote(url, opts, host, port, pool): i64 {
     return _sandhi_http_try_h2_promote_a(default_alloc(), url, opts, host, port, pool, 0);
 }
@@ -590,9 +604,9 @@ fn _sandhi_http_auto_once_a(a, method, url, user_headers, body, body_len, opts, 
                         h2c = _h2_promote_dl_a(a, u, method, opts, host, port, pool, seed, deadline, &pe);
                         # 1.14.1 — a failed lookup is the answer too: the 1.1 path would
                         # ask the same resolver again, doubling a DNS black hole's
-                        # 10 s (R13-CROSS-1).
-                        if (h2c == 0 && (load64(&pe) == SANDHI_ERR_TIMEOUT
-                            || load64(&pe) == SANDHI_ERR_DISCOVERY)) {
+                        # 10 s (R13-CROSS-1). 1.14.5 — and so is a TLS refusal on the
+                        # native backend (`_h2_promote_final`).
+                        if (h2c == 0 && _h2_promote_final(load64(&pe)) == 1) {
                             return _sandhi_resp_err_a(a, load64(&pe));
                         }
                     }

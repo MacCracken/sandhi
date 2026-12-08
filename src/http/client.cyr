@@ -577,10 +577,10 @@ fn _sandhi_http_do_impl_a(a, method, url, user_headers, body, body_len, max_byte
         store64(&again, 0);
         if (keep_alive == 1) {
             resp = _sandhi_http_exchange_keepalive_rc_a(a, conn, req, body, body_len, max_bytes,
-              read_ms, write_ms, deadline_ms, pool, host, port, use_tls, reused, retry_ok, &again);
+              read_ms, write_ms, deadline_ms, pool, host, port, use_tls, reused, retry_ok, &again, ctx);
         } else {
             resp = _sandhi_http_exchange_a(a, conn, req, body, body_len, max_bytes,
-              read_ms, write_ms, deadline_ms);
+              read_ms, write_ms, deadline_ms, ctx);
         }
         sandhi_prof_capture(SANDHI_PROF_PHASE_EXCHANGE_END);
         # Anything but the exchange's own "send it again" is the answer, a 0
@@ -725,8 +725,9 @@ fn _sandhi_req_is_head(req_data): bool {
 
 # Send `len` bytes under `deadline_ms` (0 = none), each write bounded by what
 # is left of it or `write_ms`, whichever is sooner; the bytes written are added
-# to the word at `sent_cell`. Returns 0, `0 - _SANDHI_EAGAIN` on a timeout, or
-# -1 on any other failure. 1.14.0
+# to the word at `sent_cell`. Returns 0, `0 - _SANDHI_EAGAIN` on a timeout,
+# `0 - _SANDHI_RECV_TLS` for a write the TLS layer refused (1.14.5), or -1 on
+# any other failure. 1.14.0
 #
 # 1.14.1 — over TLS a write is bounded as a whole by the deadline
 # (`_sandhi_conn_tls_bound`); the TLS layer then waits on the socket itself,
@@ -746,7 +747,7 @@ fn _sandhi_conn_send_all_dl(conn, buf, len, write_ms, deadline_ms, sent_cell): i
             _sandhi_conn_set_timeout_ms(sandhi_conn_fd(conn), armed, _SANDHI_SO_SNDTIMEO);
         }
         var n = _sandhi_conn_send_dl(conn, buf + sent, len - sent, armed, write_ms, deadline_ms);
-        if (n == 0 - _SANDHI_EAGAIN) { return 0 - _SANDHI_EAGAIN; }
+        if (n == 0 - _SANDHI_EAGAIN || n == 0 - _SANDHI_RECV_TLS) { return n; }
         if (n <= 0) { return 0 - 1; }
         sent = sent + n;
         store64(sent_cell, load64(sent_cell) + n);
@@ -767,10 +768,12 @@ fn _sandhi_conn_send_all_dl(conn, buf, len, write_ms, deadline_ms, sent_cell): i
 # write is not made again: without a deadline the TLS layer fails it (-1,
 # CONNECT; a stdlib limit), and under one it waits on the socket itself.
 #
-# 1.14.1 — unlike a read (`_sandhi_conn_recv_dl`), a failed TLS write is not
-# asked what failed: a write reads nothing, so no refusal by the server
-# reaches it, and an alert the server sent before resetting the conn under
-# the write is never read: CONNECT (a stdlib limit).
+# 1.14.5 — a failed write is named as a failed read is
+# (`_sandhi_conn_io_verdict`): on a native TLS conn the TLS layer says whether
+# it was the deadline (TIMEOUT), the socket (CONNECT) or the TLS layer itself
+# (an OOM: TLS; it read CONNECT). A refusal by the server still cannot reach a
+# write: an alert the server sent before resetting the conn under the write
+# is never read, so that stays CONNECT (stdlib ask 12).
 fn _sandhi_conn_send_dl(conn, buf, len, armed, write_ms, deadline_ms): i64 {
     var t0 = clock_now_ms();
     var n = 0;
@@ -795,9 +798,8 @@ fn _sandhi_conn_send_dl(conn, buf, len, armed, write_ms, deadline_ms): i64 {
     if (cut == 1 && deadline_ms <= 0) {
         _sandhi_conn_set_timeout_ms(sandhi_conn_fd(conn), write_ms, _SANDHI_SO_SNDTIMEO);
     }
-    if (n <= 0 && n != 0 - _SANDHI_EAGAIN && armed > 0 && clock_now_ms() - t0 >= armed) {
-        return 0 - _SANDHI_EAGAIN;
-    }
+    if (n < 0 && n != 0 - _SANDHI_EAGAIN) { return _sandhi_conn_io_verdict(conn, t0, armed, deadline_ms); }
+    if (n == 0 && armed > 0 && clock_now_ms() - t0 >= armed) { return 0 - _SANDHI_EAGAIN; }
     return n;
 }
 
@@ -817,10 +819,11 @@ fn _sandhi_conn_send_dl(conn, buf, len, armed, write_ms, deadline_ms): i64 {
 #     request line and headers of every later request on it and sent only
 #     the body, which the server read as a request of its own.
 fn _sandhi_http_exchange_io_a(a, conn, req, body, body_len, max_bytes,
-  read_ms, write_ms, deadline_ms, x): i64 {
+  read_ms, write_ms, deadline_ms, x, ctx): i64 {
     var i = 0;
     while (i < _SANDHI_XCHG_SIZE) { store64(x + i, 0); i = i + 8; }
     store64(x + _SANDHI_XCHG_OFF_CLOSE, 1);
+    store64(x + _SANDHI_XCHG_OFF_STOP, _sandhi_reqctx_sse_stop(ctx));
     store64(x + _SANDHI_XCHG_OFF_DECLARED, 0 - 1);
     if (deadline_ms > 0 && clock_now_ms() >= deadline_ms) { return 0 - _SANDHI_EAGAIN; }
     var req_data = str_data(req);
@@ -916,10 +919,10 @@ fn _sandhi_http_exchange_err_a(a, nread, x, max_bytes): i64 {
 # already ended it at the header block). A read the TLS layer refused is TLS
 # (`_sandhi_http_exchange_err_a`).
 fn _sandhi_http_exchange_a(a, conn, req, body, body_len, max_bytes,
-  read_ms, write_ms, deadline_ms): i64 {
-    var x[48];
+  read_ms, write_ms, deadline_ms, ctx): i64 {
+    var x[64];
     var nread = _sandhi_http_exchange_io_a(a, conn, req, body, body_len, max_bytes,
-      read_ms, write_ms, deadline_ms, &x);
+      read_ms, write_ms, deadline_ms, &x, ctx);
     sandhi_conn_close(conn);
     if (nread < 0) { return _sandhi_http_exchange_err_a(a, nread, &x, max_bytes); }
     if (load64(&x + _SANDHI_XCHG_OFF_GOT) == 0) { return _sandhi_resp_err_a(a, SANDHI_ERR_CONNECT); }
@@ -930,7 +933,7 @@ fn _sandhi_http_exchange_a(a, conn, req, body, body_len, max_bytes,
 
 fn _sandhi_http_exchange(conn, req, body, body_len, max_bytes, deadline_ms): i64 {
     return _sandhi_http_exchange_a(default_alloc(), conn, req, body, body_len, max_bytes,
-      0, 0, deadline_ms);
+      0, 0, deadline_ms, 0);
 }
 
 # Keep-alive variant — does framed recv (Content-Length or chunked
@@ -949,7 +952,7 @@ fn _sandhi_http_exchange_keepalive_a(a, conn, req, body, body_len, max_bytes,
   read_ms, write_ms, deadline_ms, pool, host, port, use_tls, reused, retry_ok): i64 {
     var again[8];
     return _sandhi_http_exchange_keepalive_rc_a(a, conn, req, body, body_len, max_bytes,
-      read_ms, write_ms, deadline_ms, pool, host, port, use_tls, reused, retry_ok, &again);
+      read_ms, write_ms, deadline_ms, pool, host, port, use_tls, reused, retry_ok, &again, 0);
 }
 
 # `_sandhi_http_exchange_keepalive_a` with its "send it again" answer in the
@@ -966,11 +969,11 @@ fn _sandhi_http_exchange_keepalive_a(a, conn, req, body, body_len, max_bytes,
 # again once too, as one the peer closed is; a refusal on the fresh conn is
 # TLS (R11-TLS-1).
 fn _sandhi_http_exchange_keepalive_rc_a(a, conn, req, body, body_len, max_bytes,
-  read_ms, write_ms, deadline_ms, pool, host, port, use_tls, reused, retry_ok, again_cell): i64 {
+  read_ms, write_ms, deadline_ms, pool, host, port, use_tls, reused, retry_ok, again_cell, ctx): i64 {
     store64(again_cell, 0);
-    var x[48];
+    var x[64];
     var nread = _sandhi_http_exchange_io_a(a, conn, req, body, body_len, max_bytes,
-      read_ms, write_ms, deadline_ms, &x);
+      read_ms, write_ms, deadline_ms, &x, ctx);
     if (nread < 0 || load64(&x + _SANDHI_XCHG_OFF_GOT) == 0) {
         # The cap or a truncation leaves the socket mid-response, not at a
         # message boundary, so the conn is closed rather than returned.
@@ -1680,6 +1683,13 @@ fn _sandhi_http_follow(method, url, headers, body, body_len, max_hops,
 # the no-follow and follow paths thread `a` end-to-end (the 1.2.0
 # partial-arena leak on follow=1 is closed).
 fn _sandhi_http_dispatch_a(a, method, url, headers, body, body_len, opts): i64 {
+    return _sandhi_http_dispatch_stop_a(a, method, url, headers, body, body_len, opts, 0);
+}
+
+# The same with the SSE stop cell `stop` ({fn, ctx}, or 0) in the request's
+# context, so that a 2xx event stream is read only up to the event it accepts
+# (`_sandhi_sse_watch`). The unary MCP call's. 1.14.5
+fn _sandhi_http_dispatch_stop_a(a, method, url, headers, body, body_len, opts, stop): i64 {
     var max_bytes = sandhi_http_options_bytes(opts);
     var read_ms = sandhi_http_options_get_read_ms(opts);
     var write_ms = sandhi_http_options_get_write_ms(opts);
@@ -1707,6 +1717,7 @@ fn _sandhi_http_dispatch_a(a, method, url, headers, body, body_len, opts): i64 {
     store64(ctx + SANDHI_REQCTX_OFF_CRED_DIGEST, _sandhi_compute_cred_digest(headers));
     store64(ctx + SANDHI_REQCTX_OFF_TLS_POLICY, sandhi_http_options_get_tls_policy(opts));
     store64(ctx + SANDHI_REQCTX_OFF_LAST_ERR, SANDHI_CONN_OPEN_OK);
+    store64(ctx + SANDHI_REQCTX_OFF_SSE_STOP, stop);
     var r = 0;
     if (sandhi_http_options_follow(opts) == 1) {
         var hops = sandhi_http_options_hops(opts);

@@ -226,6 +226,16 @@ fn _sandhi_policy_pre_open_a(a, policy, ctx): i64 {
         _sandhi_reqctx_set_err(ctx, SANDHI_CONN_OPEN_TLS);
         return 0 - 1;
     }
+    # 1.14.5 — a pin no SPKI can match (anything but the 64 hex digits of a
+    # SHA-256: a SHA-1, a base64 `sha256/...`, a typo) refuses the open here,
+    # before anything is sent. It connected and ran the whole handshake to a
+    # pin check that could only fail (S6-17). The constructor keeps such a pin
+    # rather than returning 0, which would leave a caller who skips the check
+    # with no policy at all.
+    if (pinned != 0 && _sandhi_fp_pin_ok(pinned) == 0) {
+        _sandhi_reqctx_set_err(ctx, SANDHI_CONN_OPEN_TLS);
+        return 0 - 1;
+    }
     if ((flags & SANDHI_TLS_POLICY_MTLS) != 0 && (mtls_cert == 0 || sandhi_tls_policy_mtls_key(policy) == 0)) {
         _sandhi_reqctx_set_err(ctx, SANDHI_CONN_OPEN_TLS);
         return 0 - 1;

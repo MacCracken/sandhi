@@ -4058,6 +4058,52 @@ fn test_h2_frame_oom() {
     return 0;
 }
 
+# 1.14.5 (S3-16): a route the sweep finds empty is deleted and its key and
+# list given back. Twenty rounds each put a conn (a freelist block, as a real
+# plaintext conn is) on ten fresh routes, then let them go stale; the next
+# round's first put sweeps them away. Through 1.14.4 every route stayed: 200
+# map entries, their keys from the pool's allocator and their lists from the
+# global heap. The map's slot array may grow once, from 16 to 32 slots, to hold
+# a round's routes (when depends on the process's hash seed); past that, live
+# routes stay under its doubling threshold and it rebuilds in place. Mutation:
+# not deleting empty routes in `_sandhi_pool_sweep` fails both rows (about
+# 22 KB on the heap).
+fn test_pool_empty_routes_deleted() {
+    var fds[16];
+    if (sys_socketpair(1, 1, 0, &fds) != 0) { assert_eq(1, 1, "pool routes: socketpair unavailable — skipped"); return 0; }
+    sock_close(load32(&fds));
+    sock_close(load32(&fds + 4));
+    var pool = sandhi_http_pool_new(4, 30);
+    var m = load64(pool + SANDHI_POOL_OFF_MAP);
+    var host = alloc(32);
+    var g1 = 0;
+    var r = 0;
+    while (r < 20) {
+        if (r == 2) { g1 = alloc_used(); }
+        var i = 0;
+        while (i < 10) {
+            memcpy(host, "r", 1);
+            var w = 1 + fmt_int_buf(r, host + 1);
+            store8(host + w, 104);
+            w = w + 1 + fmt_int_buf(i, host + w + 1);
+            store8(host + w, 0);
+            if (sys_socketpair(1, 1, 0, &fds) == 0) {
+                sock_close(load32(&fds + 4));
+                var pc = _sandhi_conn_plain_wrap(fl_alloc(SANDHI_CONN_STRUCT_SIZE), load32(&fds), 0);
+                _sandhi_pool_put(pool, host, 80, 0, pc);
+            }
+            i = i + 1;
+        }
+        sleep_ms(40);
+        r = r + 1;
+    }
+    var g2 = alloc_used();
+    assert(map_count(m) <= 11, "pool routes: emptied routes are deleted (at most a round's ten and one more remain)");
+    assert(g2 - g1 <= 32 * 24 + 8, "pool routes: eighteen rounds of new routes take from the global heap at most the map's one growth to 32 slots");
+    sandhi_http_pool_close(pool);
+    return 0;
+}
+
 # Twenty exchanges on a pair with no TCP_NODELAY from the test: the h2 conn sets
 # its own. Through 1.13.5 each took about 80 ms over loopback (measured at 1.13.3).
 fn test_h2_exchange_latency() {
@@ -5679,6 +5725,9 @@ fn main() {
 
     test_group("alloc/1142/h2_frame_oom");
     test_h2_frame_oom();
+
+    test_group("alloc/1145/pool_empty_routes_deleted");
+    test_pool_empty_routes_deleted();
 
     test_group("alloc/132/conn_0rtt_status_accessor");
     test_alloc_132_conn_0rtt_status_accessor();

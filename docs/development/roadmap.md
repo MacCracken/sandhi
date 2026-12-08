@@ -6,8 +6,10 @@
 > [`proposals/`](proposals/README.md); bugs + consumer-coordination in
 > [`issues/`](issues/README.md). When an item ships it moves out of this file
 > (into the CHANGELOG), so everything here is still to-do. Last swept clean of
-> completed work on **2026-12-07** at 1.14.4, a caller's own TLS ALPN list on a raw
-> connection (`sandhi_conn_open_alpn`), the line's last proposal item. 1.14.3 shipped JSON
+> completed work on **2026-12-08** at 1.14.5, six of the 1.14.1 audit's remainders (the
+> maintainer's call: the three larger ones are 1.14.6-1.14.8). 1.14.4 shipped a caller's
+> own TLS ALPN list on a raw connection (`sandhi_conn_open_alpn`), the line's last proposal
+> item. 1.14.3 shipped JSON
 > Merge Patch (RFC 7396) and held JSON-RPC batch for a consumer ask: MCP, its motivating use,
 > removed batching (the proposal has the details). 1.14.2 took the roadmap's quick items in
 > one patch (the maintainer's call). 1.14.1 was the P(-1) audit and repair sweep; what it left open is the
@@ -42,54 +44,35 @@ is currently **cyrius 6.7.18** (since 1.14.0; the full trail is in `state.md`).
 
 ## 1.14.x — Proposals: RPC and TLS surface
 
-- **1.14.5 — what the 1.14.1 audit left open** (provisional, may slip; the line's
-  proposal items have shipped). Each is the remainder of a finding whose main fix shipped in
-  1.14.1; the finding ids are the CHANGELOG [1.14.1] ones.
-  - **`run_async` cooperative per-connection I/O** (`src/server/mod.cyr`; S2-06, P2). Each
-    connection's budget now starts at accept, so a batch of slow clients costs about one
-    `request_ms`, not one each; but reads and writes still block inside the batch, so one
-    slow client holds the loop for up to `request_ms` (a refused one for the 1 s drain, a
-    non-reading one for `idle_ms`). Park non-blocking reads and writes on the runtime's
-    epoll fd with a per-task timer.
-  - **The pool keeps an emptied route** (`src/http/pool.cyr`; S3-16, P3). Stale conns are
-    now reaped on every route, but a route's key (the pool's allocator) and vector (the
-    global heap) stay for the pool's life: about 150-300 B per distinct host. Deleting the
-    route reclaims nothing until route storage is freelist-backed; do both together.
-  - **A pin that cannot match is accepted by the constructor** (`src/tls_policy/policy.cyr`;
-    S6-17, P3). Only a 64-hex-digit SHA-256 pin can match (it fails closed otherwise).
-    Validating at construction must stay fail-closed: a constructor that returned 0 would
-    leave a caller who skips the check with no policy at all. The policy rows that build
-    with placeholder pins (`tests/sandhi.tcyr` "abc123", "pin", "old-pin";
-    `tests/alloc.tcyr` "deadbeef") change with it.
+1.14.5 shipped six of the 1.14.1 audit's narrowed remainders; the three larger ones follow,
+one per patch, in this order (provisional, may slip). The finding ids are the CHANGELOG
+[1.14.1] ones.
+
+- **1.14.6 — `run_async` cooperative per-connection I/O** (`src/server/mod.cyr`; S2-06, P2). Each
+  connection's budget now starts at accept, so a batch of slow clients costs about one
+  `request_ms`, not one each; but reads and writes still block inside the batch, so one
+  slow client holds the loop for up to `request_ms` (a refused one for the 1 s drain, a
+  non-reading one for `idle_ms`). Park non-blocking reads and writes on the runtime's
+  epoll fd with a per-task timer.
+- **1.14.7 — mDNS lookups bind 5353 beside the resident responder** (`src/discovery/local.cyr`;
+  found by the 1.14.1 review). With `SO_REUSEADDR` the kernel may hand a unicast datagram
+  meant for avahi / systemd-resolved to sandhi's socket during its 500 ms window, and two
+  QU lookups run at once from two threads of one process share a `SO_REUSEPORT` group on
+  5353, so a unicast reply reaches only one of them and the other misses (since 1.6.12).
+  Weigh one-shot queries from an ephemeral port (RFC 6762 §5.1, answered by unicast)
+  against the QU/QM behaviour the rows pin.
+- **1.14.8 — Pooled servers keep their per-start records** (`src/server/mod.cyr`; the remainder of
+  the 1.14.1 review's SERVER-1, P3). Since 1.14.1 every serve loop gives its request buffer
+  and arenas back, but `run_pooled` and `run_pooled_tls` still take, on each start, their
+  start slots (8 B a worker), worker args (72 or 104 B each), the handoff channel, the peer
+  table (with `max_conns_per_peer`) and the 16-byte accept state from the global heap,
+  plus lib/thread's per-thread control blocks: about 4.6 KB per start of a 4-worker pool.
+  Freeing them needs the accept loop to wait for its workers to exit, which is S2-10's
+  wait (below); `run_async`'s peer table (only with `max_conns_per_peer`) goes with it.
+- **What else the 1.14.1 audit left open** (no patch yet: optional, or waiting on a stdlib
+  verb, or held for a consumer ask).
   - **`programs/_policy_runtime_probe.cyr` has no libssl trust-store row** (S6-03; optional,
     moot at 2.0). The fail-closed refusal is covered offline by `tests/stream.tcyr`.
-  - **A unary MCP call whose event stream the server keeps open** (`src/rpc/mcp.cyr`; found
-    by the 1.14.1 review). The spec says a server SHOULD close the stream after its
-    response; one that does not holds the call until it closes or a registered `total_ms`
-    ends it. Read the stream incrementally and stop at the matching response event.
-  - **mDNS lookups bind 5353 beside the resident responder** (`src/discovery/local.cyr`;
-    found by the 1.14.1 review). With `SO_REUSEADDR` the kernel may hand a unicast datagram
-    meant for avahi / systemd-resolved to sandhi's socket during its 500 ms window, and two
-    QU lookups run at once from two threads of one process share a `SO_REUSEPORT` group on
-    5353, so a unicast reply reaches only one of them and the other misses (since 1.6.12).
-    Weigh one-shot queries from an ephemeral port (RFC 6762 §5.1, answered by unicast)
-    against the QU/QM behaviour the rows pin.
-  - **Pooled servers keep their per-start records** (`src/server/mod.cyr`; the remainder of
-    the 1.14.1 review's SERVER-1, P3). Since 1.14.1 every serve loop gives its request buffer
-    and arenas back, but `run_pooled` and `run_pooled_tls` still take, on each start, their
-    start slots (8 B a worker), worker args (72 or 104 B each), the handoff channel, the peer
-    table (with `max_conns_per_peer`) and the 16-byte accept state from the global heap,
-    plus lib/thread's per-thread control blocks: about 4.6 KB per start of a 4-worker pool.
-    Freeing them needs the accept loop to wait for its workers to exit, which is S2-10's
-    wait (below); `run_async`'s peer table (only with `max_conns_per_peer`) goes with it.
-  - **A TLS failure under a deadline reads as a timeout** (`src/http/client.cyr`,
-    `src/http/pool.cyr`; found by the 1.14.1 review, P3, unchanged since 1.14.0). The
-    elapsed check that turns a TLS read or write failing after its armed `SO_RCVTIMEO` /
-    `SO_SNDTIMEO` into `SANDHI_ERR_TIMEOUT` also catches a slow but live transfer under a
-    TLS deadline that then fails for another reason (a reset mid-upload): that reads
-    TIMEOUT, not CONNECT. The buffered, stream, download and `_auto` h2 paths have it, and
-    since 1.14.1 the manual h2 verbs on a connection a promotion built. Apply the check only
-    when no TLS deadline was armed.
   - **A TLS handshake whose socket fails after lasting its timeout reads as a timeout**
     (`src/http/conn.cyr`, `_sandhi_conn_hs_err`; found by the 1.14.1 review, P3). With no
     `total_ms`, a native handshake that fails on its socket (`TLS_ERR_IO`) is
@@ -100,14 +83,11 @@ is currently **cyrius 6.7.18** (since 1.14.0; the full trail is in `state.md`).
     `write_ms` does too. The no-deadline read and write check above has the same shape.
     Needs the TLS layer to report an expired socket timeout apart from a dead socket
     (stdlib ask 9).
-  - **TLS refusals the client cannot read yet** (`src/http/conn.cyr`, `src/http/pool.cyr`,
-    `src/http/h2/dispatch.cyr`; found by the 1.14.1 review, P3). When stdlib ask 12 lands, a
-    TLS 1.3 client-certificate refusal whose server resets the connection before the
-    request's write reads `SANDHI_ERR_TLS` too (today CONNECT, retried). Also ask a failed
-    TLS write what failed, as reads do since 1.14.1: a TLS-layer OOM on a write still reads
-    CONNECT, on a read TLS. And make the h2 `_auto` promotion return a TLS refusal at once,
-    as it does a TIMEOUT: it falls back to an HTTP/1.1 handshake into the same refusal, as it
-    always has for a refused handshake.
+  - **A TLS refusal behind a reset** (`src/http/conn.cyr`, `src/http/pool.cyr`; found by
+    the 1.14.1 review, P3). When stdlib ask 12 lands, a TLS 1.3 client-certificate refusal
+    whose server resets the connection before the request's write reads `SANDHI_ERR_TLS` too
+    (today CONNECT, retried). The rest of this item shipped in 1.14.5: a failed TLS write is
+    asked what failed, and the h2 promotion returns a TLS refusal at once.
   - **A manual h2 verb's timeout on a TLS connection you built reads as CONNECT**
     (`src/http/h2/conn.cyr`; found by the 1.14.1 review, P3). When the caller set the
     socket's own timeout and no `_auto` request has used the connection, sandhi does not
@@ -135,6 +115,7 @@ is currently **cyrius 6.7.18** (since 1.14.0; the full trail is in `state.md`).
     `sandhi_discovery_chain_resolve_a` (S7-20; the `_a` resolvers keep each lookup's
     results in the resolver's allocator); and a way for a pooled server's caller to wait
     for its in-flight workers after a stop (S2-10).
+
 
 ## 1.15.x — Proposals: client egress
 

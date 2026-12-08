@@ -149,6 +149,23 @@ fn _sandhi_mcp_sse_response_a(a, body, blen, id, err_cell): i64 {
     return null_err;
 }
 
+# The SSE stop of a unary MCP call (`_sandhi_http_dispatch_stop_a`): 1 when the
+# event data `d` is what `_sandhi_mcp_sse_response_a` takes for the answer to
+# the request whose id is at `id_cell`: a JSON object with that `id` and a
+# `result` or `error` member, or an error envelope whose id is null. The read
+# ends there, so a server that keeps the stream open after its answer no
+# longer holds the call (1.14.5). Allocates nothing.
+fn _sandhi_mcp_sse_stop(id_cell, d, dlen): i64 {
+    var a = default_alloc();
+    if (sandhi_json_has_path_a(a, d, "id") == 0) { return 0; }
+    if (sandhi_json_get_int_a(a, d, "id") == load64(id_cell)) {
+        if (sandhi_json_has_path_a(a, d, "result") == 1 || sandhi_json_has_path_a(a, d, "error") == 1) { return 1; }
+        return 0;
+    }
+    if (_sandhi_mcp_id_is_null(d) == 1 && sandhi_json_has_path_a(a, d, "error.code") == 1) { return 1; }
+    return 0;
+}
+
 # One MCP request/response: build the envelope, POST it with the MCP
 # Accept (and the caller's headers, only read), and wrap the answer — the
 # JSON body, or the response event of an event-stream body
@@ -163,7 +180,10 @@ fn _sandhi_mcp_call_impl_a(a, endpoint_url, method_name, params_json, user_heade
     var idc[8];
     var body = _sandhi_mcp_build_request_id_a(a, method_name, params_json, &idc);
     if (body == 0) { return _sandhi_rpc_fail_a(a, SANDHI_ERR_INTERNAL); }
-    var hr = _sandhi_rpc_send_hdrs_a(a, endpoint_url, "POST", body, user_headers, _SANDHI_MCP_ACCEPT);
+    var stop[16];
+    store64(&stop, &_sandhi_mcp_sse_stop);
+    store64(&stop + 8, &idc);
+    var hr = _sandhi_rpc_send_hdrs_stop_a(a, endpoint_url, "POST", body, user_headers, _SANDHI_MCP_ACCEPT, &stop);
     var ek = sandhi_http_err_kind(hr);
     if (ek != SANDHI_OK) { return _sandhi_rpc_fail_a(a, ek); }
     var status = sandhi_http_status(hr);

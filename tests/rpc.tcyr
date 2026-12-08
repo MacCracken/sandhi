@@ -356,6 +356,7 @@ fn _t_has(hay, needle): i64 {
 var _t_stub_lfd = 0 - 1;
 var _t_stub_stop = 0;
 var _t_stub_silent = 0;
+var _t_stub_hold = 0;
 var _t_stub_resp = 0;
 var _t_stub_req = 0;
 var _t_stub_accepts = 0;
@@ -400,6 +401,15 @@ fn _t_stub_loop(arg) {
             } else {
                 var r = _t_stub_resp;
                 sock_send_all(fd, r, strlen(r));
+                # Hold the conn open (`_t_stub_hold` ms) unless the client closes it.
+                var h0 = clock_now_ms();
+                var hb[16];
+                while (_t_stub_hold > 0 && _t_stub_stop == 0 && clock_now_ms() - h0 < _t_stub_hold) {
+                    if (fd_wait_ready(fd, 0, 10) == 1) {
+                        var hrt, hn = sock_recv(fd, &hb, 16);
+                        if (is_err_result(hrt) == 1 || hn <= 0) { h0 = 0 - _t_stub_hold; }
+                    }
+                }
             }
             sock_close(fd);
         }
@@ -420,6 +430,7 @@ fn _t_stub_start(port): i64 {
     _t_stub_lfd = lfd;
     _t_stub_stop = 0;
     _t_stub_silent = 0;
+    _t_stub_hold = 0;
     _t_stub_accepts = 0;
     store8(_t_stub_req, 0);
     return thread_create(&_t_stub_loop, 0);
@@ -1104,6 +1115,98 @@ fn test_mcp_sse_response() {
     _t_streq(sandhi_rpc_mcp_result_raw(r), "{\"tools\":[]}", "mcp/sse: its result is the matching event's");
     assert_eq(sandhi_json_get_int(sandhi_rpc_body(r), "id"), next, "mcp/sse: the body is the response to this request");
     assert_eq(sandhi_rpc_err_kind(r2), SANDHI_ERR_PROTOCOL, "mcp/sse: a stream with no response is PROTOCOL");
+    return 0;
+}
+
+# Append `s` to `dst` at `o` as one HTTP chunk ("<hex size>\r\n<s>\r\n"); the new end.
+fn _t_chunk(dst, o, s): i64 {
+    var n = strlen(s);
+    var hex = "0123456789abcdef";
+    var digs[24];
+    var k = 0;
+    var v = n;
+    while (v > 0 || k == 0) {
+        store8(&digs + k, load8(hex + (v & 15)));
+        v = v >> 4;
+        k = k + 1;
+    }
+    while (k > 0) {
+        k = k - 1;
+        store8(dst + o, load8(&digs + k));
+        o = o + 1;
+    }
+    memcpy(dst + o, "\r\n", 2);
+    memcpy(dst + o + 2, s, n);
+    memcpy(dst + o + 2 + n, "\r\n", 2);
+    store8(dst + o + n + 4, 0);
+    return o + n + 4;
+}
+
+# 1.14.5: a unary call answered with an event stream that the server keeps
+# open returns at the response event. The stub sends a chunked stream (a
+# comment, a notification, then the response split across two chunks) and
+# holds the conn for 3 s unless the client closes it; then the same with no
+# framing (close-delimited); then a null-id error, which is an answer too.
+# Through 1.14.4 each call waited for the server to close. Mutation: never
+# arming the watch in `_sandhi_http_recv_framed_a` fails the time rows (each
+# call then lasts the 3 s hold).
+fn test_mcp_sse_kept_open() {
+    var t = _t_stub_start(26326);
+    if (t == 0) { assert_eq(1, 1, "mcp/kept open: loopback unavailable — skipped"); return 0; }
+    _t_stub_hold = 3000;
+    var url = _t_url(26326, "/mcp");
+    var resp = alloc(2048);
+    var idb = alloc(64);
+    var next = _sandhi_mcp_next_id;
+    var o = 0;
+    var head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+    memcpy(resp, head, strlen(head) + 1);
+    o = strlen(head);
+    o = _t_chunk(resp, o, ": ping\n\n");
+    o = _t_chunk(resp, o, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n");
+    var pre = "data: {\"jsonrpc\":\"2.0\",\"id\":";
+    var w = strlen(pre);
+    memcpy(idb, pre, w);
+    w = w + fmt_int_buf(next, idb + w);
+    store8(idb + w, 0);
+    o = _t_chunk(resp, o, idb);
+    o = _t_chunk(resp, o, ",\"result\":{\"tools\":[]}}\n\n");
+    _t_stub_resp = resp;
+    var t0 = clock_now_ms();
+    var r = sandhi_rpc_mcp_call(url, "tools/list", 0);
+    var ms1 = clock_now_ms() - t0;
+    assert_eq(sandhi_rpc_ok(r), 1, "mcp/kept open: a chunked stream's answer is ok");
+    _t_streq(sandhi_rpc_mcp_result_raw(r), "{\"tools\":[]}", "mcp/kept open: with the response event's result");
+    assert_lt(ms1, 1500, "mcp/kept open: at the response event, not when the server closes");
+
+    next = _sandhi_mcp_next_id;
+    var resp2 = alloc(1024);
+    var h2 = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":";
+    memcpy(resp2, h2, strlen(h2));
+    o = strlen(h2);
+    o = o + fmt_int_buf(next, resp2 + o);
+    var tail = ",\"result\":{\"n\":2}}\n\n";
+    memcpy(resp2 + o, tail, strlen(tail) + 1);
+    _t_stub_resp = resp2;
+    t0 = clock_now_ms();
+    r = sandhi_rpc_mcp_call(url, "tools/list", 0);
+    var ms2 = clock_now_ms() - t0;
+    _t_streq(sandhi_rpc_mcp_result_raw(r), "{\"n\":2}", "mcp/kept open: a close-delimited stream's answer");
+    assert_lt(ms2, 1500, "mcp/kept open: at its response event too");
+
+    var resp3 = alloc(1024);
+    o = strlen(head);
+    memcpy(resp3, head, o + 1);
+    o = _t_chunk(resp3, o, "data: {\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"parse error\"}}\n\n");
+    _t_stub_resp = resp3;
+    t0 = clock_now_ms();
+    r = sandhi_rpc_mcp_call(url, "tools/list", 0);
+    var ms3 = clock_now_ms() - t0;
+    _t_stub_hold = 0;
+    _t_stub_end(t);
+    assert_eq(sandhi_rpc_err_kind(r), SANDHI_ERR_REMOTE, "mcp/kept open: a null-id error is the answer");
+    _t_streq(sandhi_rpc_err_message(r), "parse error", "mcp/kept open: with its message");
+    assert_lt(ms3, 1500, "mcp/kept open: at that event");
     return 0;
 }
 
@@ -2055,6 +2158,8 @@ fn main() {
     test_rpc_policy_precedence();
     test_group("rpc/mcp/sse_null_id");
     test_mcp_sse_null_id();
+    test_group("rpc/1145/mcp_sse_kept_open");
+    test_mcp_sse_kept_open();
     test_group("rpc/mcp/sse_oom");
     test_mcp_sse_oom();
     test_group("rpc/json/int_range");

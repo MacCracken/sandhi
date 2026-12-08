@@ -66,6 +66,27 @@ fn sandhi_fp_normalize(hex): i64 {
     return sandhi_fp_normalize_a(default_alloc(), hex);
 }
 
+# 1 when `hex` is a pin the SPKI check can match: exactly 64 hex digits (a
+# SHA-256) once the delimiters `sandhi_fp_normalize` skips are left out, and
+# no other byte. Allocates nothing. 1.14.5
+fn _sandhi_fp_pin_ok(hex): bool {
+    if (hex == 0) { return false; }
+    var n = 0;
+    var i = 0;
+    loop {
+        var c = load8(hex + i);
+        if (c == 0) { break; }
+        if (_sandhi_fp_is_hex(c) == 1) {
+            n = n + 1;
+        } elif (c != 58 && c != 32 && c != 9 && c != 13 && c != 10) {
+            return false;
+        }
+        i = i + 1;
+    }
+    if (n == 64) { return true; }
+    return false;
+}
+
 # Case- and delimiter-insensitive equality. Returns 1 if the two
 # strings represent the same hex fingerprint, 0 otherwise. Either
 # operand being 0 returns 0 (null-safe; absent pin never matches).

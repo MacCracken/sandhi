@@ -337,8 +337,9 @@ fn _h2_err_kind(code): i64 {
 }
 
 # Write `len` bytes to the conn under this exchange's write timeout and
-# deadline. 0, `_SANDHI_H2_ERR_TIMEOUT`, `_SANDHI_H2_ERR_IO`, or
-# `_SANDHI_H2_ERR_TRUNCATED` when the conn is detached.
+# deadline. 0, `_SANDHI_H2_ERR_TIMEOUT`, `_SANDHI_H2_ERR_TLS` (a write the TLS
+# layer refused, 1.14.5), `_SANDHI_H2_ERR_IO`, or `_SANDHI_H2_ERR_TRUNCATED`
+# when the conn is detached.
 fn _h2_conn_write(c, buf, len): i64 {
     var conn = sandhi_h2_conn_underlying(c);
     if (conn == 0) { return _SANDHI_H2_ERR_TRUNCATED; }
@@ -348,6 +349,7 @@ fn _h2_conn_write(c, buf, len): i64 {
       load64(c + SANDHI_H2_CONN_OFF_EXCH_DEADLINE), &sent);
     if (r == 0) { return 0; }
     if (r == 0 - _SANDHI_EAGAIN) { return _SANDHI_H2_ERR_TIMEOUT; }
+    if (r == 0 - _SANDHI_RECV_TLS) { return _SANDHI_H2_ERR_TLS; }
     return _SANDHI_H2_ERR_IO;
 }
 

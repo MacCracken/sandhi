@@ -191,7 +191,7 @@ fn _sandhi_dl_open_drain_a(a, url, headers, opts): i64 {
     }
     if (sw < 0) {
         sandhi_conn_close(conn);
-        store64(hop + SANDHI_DL_HOP_ERR, SANDHI_ERR_CONNECT);
+        store64(hop + SANDHI_DL_HOP_ERR, _sandhi_conn_recv_err_kind(sw));
         return hop;
     }
 

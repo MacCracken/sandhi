@@ -732,12 +732,17 @@ fn _sandhi_rpc_endpoint_opts_a(a, url, err_cell): i64 {
 # uniformly; nothing registered (opts == 0) is byte-identical to the
 # bare sandhi_http_* calls.
 fn _sandhi_rpc_http_send_a(a, url, http_method, body_json, headers): i64 {
+    return _sandhi_rpc_http_send_stop_a(a, url, http_method, body_json, headers, 0);
+}
+
+# The same with the SSE stop cell `stop` (`_sandhi_http_dispatch_stop_a`). 1.14.5
+fn _sandhi_rpc_http_send_stop_a(a, url, http_method, body_json, headers, stop): i64 {
     var body_len = 0;
     if (body_json != 0) { body_len = strlen(body_json); }
     var ec[8];
     var opts = _sandhi_rpc_endpoint_opts_a(a, url, &ec);
     if (load64(&ec) != SANDHI_OK) { return _sandhi_resp_err_a(a, load64(&ec)); }
-    return _sandhi_http_dispatch_a(a, http_method, url, headers, body_json, body_len, opts);
+    return _sandhi_http_dispatch_stop_a(a, http_method, url, headers, body_json, body_len, opts, stop);
 }
 
 fn _sandhi_rpc_http_send(url, http_method, body_json, headers): i64 {
@@ -777,13 +782,18 @@ fn _sandhi_rpc_headers_a(a, user_headers, has_body, accept): i64 {
 # error response: PARSE for a method that is not a token, INTERNAL for
 # a missing URL or method, or on OOM).
 fn _sandhi_rpc_send_hdrs_a(a, url, http_method, body_json, user_headers, accept): i64 {
+    return _sandhi_rpc_send_hdrs_stop_a(a, url, http_method, body_json, user_headers, accept, 0);
+}
+
+# The same with the SSE stop cell `stop` (`_sandhi_http_dispatch_stop_a`). 1.14.5
+fn _sandhi_rpc_send_hdrs_stop_a(a, url, http_method, body_json, user_headers, accept, stop): i64 {
     if (url == 0 || http_method == 0) { return _sandhi_resp_err_a(a, SANDHI_ERR_INTERNAL); }
     if (_sandhi_hdr_is_token(http_method) == 0) { return _sandhi_resp_err_a(a, SANDHI_ERR_PARSE); }
     var has_body = 0;
     if (body_json != 0) { has_body = 1; }
     var headers = _sandhi_rpc_headers_a(a, user_headers, has_body, accept);
     if (headers == 0) { return _sandhi_resp_err_a(a, SANDHI_ERR_INTERNAL); }
-    return _sandhi_rpc_http_send_a(a, url, http_method, body_json, headers);
+    return _sandhi_rpc_http_send_stop_a(a, url, http_method, body_json, headers, stop);
 }
 
 # Core RPC call backed by `a`. Header block, error envelope, and

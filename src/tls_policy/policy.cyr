@@ -81,7 +81,11 @@ fn sandhi_tls_policy_new_default(): i64 {
 # into `a` so the policy is self-contained against arena reset. The pin is
 # the SHA-256 of the peer's SubjectPublicKeyInfo as 64 hex digits (any case;
 # ':', spaces, tabs and line ends ignored). Any other value (a SHA-1 or a
-# base64 pin) builds a policy that fails every open closed.
+# base64 pin) builds a policy that fails every open closed, and since 1.14.5
+# before anything is sent (`_sandhi_policy_pre_open_a`): the handshake could
+# only end in a failed pin check. The policy is still built, so a caller that
+# skips checking it still has one that demands pinning; to check a pin at
+# startup, `sandhi_fp_normalize(pin)` must give 64 digits.
 fn sandhi_tls_policy_new_pinned_a(a, spki_hex): i64 {
     var p = _sandhi_tls_policy_empty_a(a);
     if (p == 0) { return 0; }

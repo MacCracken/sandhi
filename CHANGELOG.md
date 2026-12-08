@@ -4,6 +4,108 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.14.5] — 2026-12-08
+
+**Six remainders of the 1.14.1 audit.** No pin change (6.7.18), no new public verb. The
+maintainer's call: these six ship now, and the three larger remainders (`run_async`
+cooperative I/O, mDNS one-shot queries, pooled servers' per-start records) become roadmap
+1.14.6-1.14.8, one per patch. The ones that wait on a stdlib verb stay where they were.
+
+Post-fold, none of this reaches a consumer until a cyrius release re-vendors
+`lib/sandhi.cyr` from this `dist/sandhi.cyr`.
+
+**Visible to a consumer:**
+- **A TLS read or write that fails under `total_ms` is named by the TLS layer, not by the
+  time it took.** A deadline that passed is `SANDHI_ERR_TIMEOUT`, a socket that failed
+  `SANDHI_ERR_CONNECT`, and a TLS-layer refusal `SANDHI_ERR_TLS`. A slow but live transfer
+  that then failed for another reason (a reset mid-upload, a close with no close_notify) read
+  TIMEOUT, so the `_retry` verbs treated a dead connection as a slow one. Applies on the
+  native backend: buffered, stream, download and h2 paths.
+- **A failed TLS write is asked what failed, as reads have been since 1.14.1:** a TLS-layer
+  failure (OOM) is `SANDHI_ERR_TLS`, where it read CONNECT.
+- **An `_auto` request whose h2 promotion the TLS layer refuses answers `SANDHI_ERR_TLS` at
+  once** (native backend), instead of opening a second connection for the HTTP/1.1 path into
+  the same refusal.
+- **A pin no SPKI can match is refused before anything is sent:** an open or request whose
+  policy pins anything but the 64 hex digits of a SHA-256 (a SHA-1, a base64 `sha256/...`, a
+  typo) fails `SANDHI_CONN_OPEN_TLS` / `SANDHI_ERR_TLS` without connecting. It connected and
+  handshook to a pin check that could only fail. `sandhi_tls_policy_new_pinned` still builds
+  the policy (returning 0 would leave a caller who skips the check with no policy at all); to
+  check a pin at startup, `sandhi_fp_normalize(pin)` must give 64 digits.
+- **A unary MCP call answered with an event stream returns at its response event,** however
+  long the server keeps the stream open (MCP asks a server to close it, SHOULD); it waited
+  for the server to close, or for a registered `total_ms`. JSON answers, keep-alive pooling
+  and redirect following are unchanged; the conn that carried a stream is closed.
+- **The connection pool gives back a route it finds empty:** each HTTP/1.1 route's key and
+  list are freelist blocks now, deleted by the pool's periodic sweep. A pool serving many
+  distinct hosts no longer keeps about 150-300 B per host for its life.
+
+### Fixed
+
+- **conn, client, pool, stream, download, h2: a failed TLS read or write takes the TLS
+  layer's verdict** (`_sandhi_conn_io_verdict`; found by the 1.14.1 review, unchanged since
+  1.14.0). Every failed native read or write records a sticky code: under a request deadline
+  the TLS layer waits on the socket itself and SO_RCVTIMEO / SO_SNDTIMEO never fire, so its
+  `TLS_ERR_TIMEOUT` is the deadline and `TLS_ERR_IO` a dead socket. The elapsed check, which
+  read any failure that took the whole armed timeout as TIMEOUT, stays only where the TLS layer
+  cannot tell those apart: with no deadline (an expired SO_*TIMEO is `TLS_ERR_IO` too, stdlib
+  ask 9), on plaintext and on libssl. Writes now return the read side's TLS sentinel for a
+  refusal, mapped to `SANDHI_ERR_TLS` by every caller.
+- **h2: a promotion refused by the TLS layer is the request's answer** (`_h2_promote_final`;
+  native backend). DNS failures and timeouts already were (1.14.1). The deprecated libssl
+  backend reports every failed handshake as TLS, resets included, so it keeps the fallback.
+- **tls_policy: an unmatchable pin is refused in `_sandhi_policy_pre_open_a`** (S6-17), the one
+  place every policied open goes through, by `_sandhi_fp_pin_ok` (allocates nothing).
+- **pool, rpc: the buffered reader ends a 2xx event stream at the answer** (found by the
+  1.14.1 review). A request whose context carries an SSE stop (`_sandhi_reqctx_sse_stop`, set
+  by the unary MCP call through `_sandhi_http_dispatch_stop_a`) has a `text/event-stream` body
+  watched as it arrives (`_sandhi_sse_watch`): the complete events so far are decoded (complete
+  chunks only) and their data handed to the stop, here `_sandhi_mcp_sse_stop` (the request's
+  id with a `result` or `error`, or a null-id error). On a yes the body is cut after the last
+  complete chunk and given the terminating chunk, so the parser reads a whole message, and the
+  conn is not pooled. The scratch is freelist memory, given back each read.
+- **pool: emptied routes are deleted** (S3-16). The sweep that reaps stale conns once per idle
+  timeout now deletes a route it leaves empty and frees its key and list; a route a request
+  still uses is made again at its next put. Lists are built in freelist blocks at
+  `max_per_host` (at most 16) and grow by doubling with the old room given back; a list that
+  cannot grow drops the conn (closed), where `vec_push` aborted the process.
+
+### Changed
+
+- **Struct sizes:** `SANDHI_REQCTX_SIZE` 72 → 80 (`+72 SSE_STOP`); the exchange cell 48 → 64
+  (`+48 STOP`, `+56 WATCH`). The pool's route keys no longer come from the pool's allocator.
+- **Internal signatures:** `_sandhi_http_exchange_a`, `_sandhi_http_exchange_keepalive_rc_a`
+  and `_sandhi_http_exchange_io_a` take the request context last;
+  `_sandhi_http_exchange_keepalive_a` is unchanged.
+
+### Not fixed here
+
+- **Roadmap 1.14.6-1.14.8**, one per patch: `run_async` cooperative per-connection I/O
+  (S2-06, P2); mDNS lookups from an ephemeral port (RFC 6762 §5.1 one-shot queries) instead
+  of beside the resident responder on 5353; pooled servers' per-start records (the accept loop
+  waiting for its workers). Optional, and waiting on stdlib verbs, as before: the libssl
+  trust-store probe row, a 408 over TLS, a TLS handshake reset after its timeout (ask 9), a TLS
+  refusal behind a reset (ask 12) and a manual h2 verb's timeout on a caller's TLS conn (ask 9).
+
+### Verification
+
+- **5,416 assertions** on Linux, all passing: sandhi 1,122, h2 1,794, alloc 631, rpc 397,
+  server 270, client 642, h2_live 227, stream 265, discovery 67, raw include 1. The 21 new
+  rows: a close after a pause past `read_ms` under a deadline is CONNECT (and TIMEOUT with no
+  deadline); a refused promotion makes one handshake, not two; four unmatchable pins and an
+  HTTPS request refused before the listener sees a connection, a well-formed pin still tried;
+  twenty rounds of fresh routes keep the map at a round's size and the heap flat; a chunked
+  stream (the answer split across two chunks), a close-delimited one and a null-id error each
+  answered within 1.5 s while the server holds the conn 3 s. Each was checked by a mutation
+  that fails it. Under wine 5,319 (1,106 / 1,792 / 623 / 383 / 264 / 615 / 227 / 256 / 53; the
+  route row skips there, having no socketpair), and as aarch64 under qemu 5,415, all passing.
+- `cyrius fuzz` 15/15, plain and `--poison=ab`; `programs-compile-check` (36 programs),
+  `surface-link-check` (1,304 fns), lint, fmt and vet clean; the smoke builds (DCE, libssl,
+  aarch64, agnos), the eight live gates and `_alpn_runtime_probe` pass; every suite builds for
+  agnos.
+- All five dist bundles regenerated with `cyrius distlib --all` (a second run changes nothing);
+  `.deps` leaf sets unchanged.
+
 ## [1.14.4] — 2026-12-07
 
 **A caller's own TLS ALPN list, on a raw connection.** The 1.14.x line's last proposal item.

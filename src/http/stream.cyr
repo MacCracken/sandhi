@@ -726,7 +726,7 @@ fn _sandhi_stream_run_mode_a(a, conn, req, body, body_len, cb, ctx, cap, deadlin
     }
     if (sw < 0) {
         sandhi_conn_close(conn);
-        return _sandhi_stream_result_a(a, 0, 0, SANDHI_ERR_CONNECT, 0);
+        return _sandhi_stream_result_a(a, 0, 0, _sandhi_conn_recv_err_kind(sw), 0);
     }
     if (body_len > 0 && body != 0) {
         var sb = _sandhi_conn_send_all_dl(conn, body, body_len, write_ms, deadline_ms, &sent);
@@ -736,7 +736,7 @@ fn _sandhi_stream_run_mode_a(a, conn, req, body, body_len, cb, ctx, cap, deadlin
         }
         if (sb < 0) {
             sandhi_conn_close(conn);
-            return _sandhi_stream_result_a(a, 0, 0, SANDHI_ERR_CONNECT, 0);
+            return _sandhi_stream_result_a(a, 0, 0, _sandhi_conn_recv_err_kind(sb), 0);
         }
     }
     var out = _sandhi_stream_read_loop_mode_a(a, conn, cb, ctx, cap, deadline_ms, opts, mode);
