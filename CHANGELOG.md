@@ -70,6 +70,12 @@ Post-fold, none of this reaches a consumer until a cyrius release re-vendors
   `max_per_host` (at most 16) and grow by doubling with the old room given back; a list that
   cannot grow drops the conn (closed), where `vec_push` aborted the process.
 
+- **tests: "S1-05: whole" (`tests/server.tcyr`) reads its response until it is all in.** It took
+  one `recv` for a response the server writes in two sends (its head, then its body), and on
+  the macOS CI job the second, small send waited for the first's ACK (Nagle), so the row read
+  the head alone: CI failed at 7c4672d, and the 1.14.3 release run failed the same step.
+  `_sv_read_n_ms` reads up to the expected length or the timeout. Test-only.
+
 ### Changed
 
 - **Struct sizes:** `SANDHI_REQCTX_SIZE` 72 → 80 (`+72 SSE_STOP`); the exchange cell 48 → 64

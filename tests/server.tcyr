@@ -200,6 +200,26 @@ fn _sv_peek_ms(fd, buf, cap, ms): i64 {
     return n;
 }
 
+# Read from `fd` into `buf` until `want` bytes are in or `ms` has passed: the
+# bytes read, NUL-terminated. A response the server writes in two sends (its
+# head, then its body) can reach the peer in two parts, so one recv may return
+# only the head: on macOS the second, small send waits for the first one's ACK
+# (Nagle), and the macOS CI job read "S1-05: whole" short (1.14.5).
+fn _sv_read_n_ms(fd, buf, cap, want, ms): i64 {
+    var n = 0;
+    var end = clock_now_ms() + ms;
+    while (n < want && n < cap - 1) {
+        var left = end - clock_now_ms();
+        if (left <= 0) { break; }
+        _sandhi_conn_set_timeout_ms(fd, left, _SANDHI_SO_RCVTIMEO);
+        var rt, k = sock_recv(fd, buf + n, cap - 1 - n);
+        if (is_err_result(rt) == 1 || k <= 0) { break; }
+        n = n + k;
+    }
+    store8(buf + n, 0);
+    return n;
+}
+
 # A server on its own thread: { kind @0, port @8, fp @16, ctx @24, opts @32,
 # its return @40, when it returned (ms) @48, its stop flag @56, thread @64 }.
 fn _sv_srv_body(s) {
@@ -743,11 +763,11 @@ fn test_s105_builders_send_whole_heads() {
     var big = arena_allocator(4096);
     assert_eq(sandhi_server_send_response_a(big, srv, 200, "OK", "text/plain", "ok", 2, "X-A: 1\r\n"), 0,
       "S1-05: a head that fits is sent");
-    _sv_peek_ms(cli, buf, 2048, 1000);
     var head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n";
     var hl = strlen(head);
-    assert_eq(memeq(buf, head, hl) == 1 && streq(buf + hl, "X-A: 1\r\nConnection: close\r\n\r\nok") == 1, 1,
-      "S1-05: whole");
+    var rest = "X-A: 1\r\nConnection: close\r\n\r\nok";
+    _sv_read_n_ms(cli, buf, 2048, hl + strlen(rest), 1000);
+    assert_eq(memeq(buf, head, hl) == 1 && streq(buf + hl, rest) == 1, 1, "S1-05: whole");
     sock_close(srv);
     sock_close(cli);
     return 0;
