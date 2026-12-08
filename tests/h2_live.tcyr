@@ -40,6 +40,35 @@ include "src/rpc/appium.cyr"
 include "src/rpc/mcp.cyr"
 include "src/main.cyr"  # sandhi_version() — referenced by http/client.cyr's UA builder
 
+# Wait for the child `pid` (with `nohang` 1 only if it has exited: 0 while it
+# lives), storing its wait status at `st` (when not 0) in the Linux layout:
+# the exit code in bits 8-15, a killing signal in bits 0-6. The pid, 0, or a
+# negative error. agnos's waitpid takes the pid alone, polls, and answers an
+# agnos status (lib/syscalls_x86_64_agnos.cyr), so the suite builds for every
+# target the library does.
+fn _t_waitpid(pid, st, nohang) {
+    #ifdef CYRIUS_TARGET_AGNOS
+    var r = sys_waitpid(pid);
+    while (r == 0 - 2 && nohang == 0) {
+        sleep_ms(1);
+        r = sys_waitpid(pid);
+    }
+    if (r == 0 - 2) { return 0; }
+    if (r < 0) { return r; }
+    if (st != 0) {
+        if (WIFSIGNALED(r) == 1) {
+            store64(st, WTERMSIG(r) & 127);
+        } else {
+            store64(st, (WEXITSTATUS(r) & 255) << 8);
+        }
+    }
+    return pid;
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    return sys_waitpid(pid, st, nohang);
+    #endif
+}
+
 # ================================================================
 # Fixture: a loopback pair and a scripted h2 peer on its server end
 # ================================================================
@@ -1222,7 +1251,7 @@ fn test_h2l_authority_under_oom() {
         }
         var st[8];
         store64(&st, 0);
-        sys_waitpid(pid, &st, 0);
+        _t_waitpid(pid, &st, 0);
         if ((load64(&st) & 127) != 0) { died = died + 1; }
         n = n + 8;
     }
@@ -2281,6 +2310,7 @@ fn _l_sockbuf(fd, snd, n): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
     return 0 - 38;
     #endif
+    #ifndef CYRIUS_TARGET_AGNOS
     var opt = 8;
     if (snd == 1) { opt = 7; }
     #ifdef CYRIUS_TARGET_MACOS
@@ -2292,6 +2322,7 @@ fn _l_sockbuf(fd, snd, n): i64 {
     if (snd == 1) { opt = 0x1001; }
     #endif
     return _net_setopt_int(fd, SOL_SOCKET, opt, n);
+    #endif
 }
 
 # One TLS conn on the listener `arg`, with the fixture's certificate, that

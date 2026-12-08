@@ -8,45 +8,62 @@
 # see discovery/local.cyr for the rationale. Register/deregister
 # against daimon is the primary path for AGNOS services.
 
+# One exchange with daimon: `method` on `url` (0 when building it ran out of
+# memory), bounded as a lookup is (daimon.cyr): the connect and the whole
+# exchange together get `_sandhi_daimon_timeout_ms`. SANDHI_OK for a 2xx,
+# SANDHI_ERR_REMOTE for any other status, else the request's own kind.
+fn _sandhi_daimon_call(method, url, headers, body, body_len): i64 {
+    if (url == 0) { return SANDHI_ERR_INTERNAL; }
+    var opts = sandhi_http_options_new();
+    if (opts == 0) { return SANDHI_ERR_INTERNAL; }
+    sandhi_http_options_connect_ms(opts, _sandhi_daimon_timeout_ms);
+    sandhi_http_options_total_ms(opts, _sandhi_daimon_timeout_ms);
+    var resp = _sandhi_http_dispatch(method, url, headers, body, body_len, opts);
+    var ek = sandhi_http_err_kind(resp);
+    if (ek != SANDHI_OK) { return ek; }
+    var status = sandhi_http_status(resp);
+    if (status < 200 || status >= 300) { return SANDHI_ERR_REMOTE; }
+    return SANDHI_OK;
+}
+
 # Register a service with the daimon registry. `base_url` is daimon's
 # listening endpoint (e.g. "http://127.0.0.1:9000"). `host` + `port`
 # are the published location of the service being registered.
 #
 # Returns SANDHI_OK on success, or one of:
 #   SANDHI_ERR_CONNECT    — daimon unreachable
+#   SANDHI_ERR_TIMEOUT    — daimon did not answer within 5 s
 #   SANDHI_ERR_REMOTE     — daimon answered but refused (non-2xx)
-#   SANDHI_ERR_INTERNAL   — malformed input
+#   SANDHI_ERR_INTERNAL   — malformed input, or out of memory
+# or the request's own kind (SANDHI_ERR_PARSE for a base URL that does not
+# parse, SANDHI_ERR_DISCOVERY for a host name that does not resolve).
+#
+# 1.14.2 — bounded at `_sandhi_daimon_timeout_ms`, as the lookup is since
+# 1.14.1: a daimon that accepted and never answered held the caller until
+# the peer went away. An allocation that fails is INTERNAL; through 1.14.1
+# a body object that could not be allocated registered `{}`, and a body that
+# could not be built crashed (strlen of 0).
 fn sandhi_discovery_register(base_url, name, host, port): i64 {
     if (base_url == 0 || name == 0 || host == 0) { return SANDHI_ERR_INTERNAL; }
     if (port <= 0 || port > 65535) { return SANDHI_ERR_INTERNAL; }
 
-    var url = _sandhi_daimon_url(base_url, name);
     var body_obj = sandhi_json_obj_new();
-    sandhi_json_add_string(body_obj, "host", host);
-    sandhi_json_add_int(body_obj, "port", port);
+    if (body_obj == 0) { return SANDHI_ERR_INTERNAL; }
+    if (sandhi_json_add_string(body_obj, "host", host) < 0) { return SANDHI_ERR_INTERNAL; }
+    if (sandhi_json_add_int(body_obj, "port", port) < 0) { return SANDHI_ERR_INTERNAL; }
     var body = sandhi_json_build(body_obj);
-    var body_len = strlen(body);
+    if (body == 0) { return SANDHI_ERR_INTERNAL; }
 
     var headers = sandhi_headers_new();
-    sandhi_headers_set(headers, "Content-Type", "application/json");
+    if (headers == 0) { return SANDHI_ERR_INTERNAL; }
+    if (sandhi_headers_set(headers, "Content-Type", "application/json") < 0) { return SANDHI_ERR_INTERNAL; }
 
-    var resp = sandhi_http_post(url, headers, body, body_len);
-    var ek = sandhi_http_err_kind(resp);
-    if (ek != SANDHI_OK) { return ek; }
-    var status = sandhi_http_status(resp);
-    if (status < 200 || status >= 300) { return SANDHI_ERR_REMOTE; }
-    return SANDHI_OK;
+    return _sandhi_daimon_call("POST", _sandhi_daimon_url(base_url, name), headers, body, strlen(body));
 }
 
-# Withdraw a previously-registered service.
+# Withdraw a previously-registered service. Bounded and answered as
+# `sandhi_discovery_register` is (1.14.2: it had no bound).
 fn sandhi_discovery_deregister(base_url, name): i64 {
     if (base_url == 0 || name == 0) { return SANDHI_ERR_INTERNAL; }
-    var url = _sandhi_daimon_url(base_url, name);
-    var resp = sandhi_http_delete(url, 0);
-    var ek = sandhi_http_err_kind(resp);
-    if (ek != SANDHI_OK) { return ek; }
-    var status = sandhi_http_status(resp);
-    if (status < 200 || status >= 300) { return SANDHI_ERR_REMOTE; }
-    return SANDHI_OK;
+    return _sandhi_daimon_call("DELETE", _sandhi_daimon_url(base_url, name), 0, 0, 0);
 }
-

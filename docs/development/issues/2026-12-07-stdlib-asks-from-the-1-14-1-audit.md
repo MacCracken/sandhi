@@ -93,8 +93,12 @@ says so.
 applied with the deadline in `_tn_wait`; or a `tls_pending(ctx)` accessor (held plaintext), so the
 caller can wait for readiness itself. sandhi then honours `read_ms` / `write_ms` under `total_ms` too.
 The same accessor would let the client pool tell a TLS conn holding plaintext past its response
-(a server that sent more than it framed, in the response's last record) from a clean one; today
-such bytes are read as the next request's answer.
+(a server that sent more than it framed, in the response's last record) from a clean one. Since
+sandhi 1.14.2 every buffered TLS read has room for a whole record while the buffer can still grow,
+so such bytes land in sandhi's buffer and the conn is not pooled (the 1.14.1 re-review's RV-1: a
+response over 16 KiB grew the buffer to exactly its length, and the stray bytes stayed in the TLS
+layer and answered the next request). Only a response that ends at `max_response_bytes` still
+leaves them where sandhi cannot see them.
 **sandhi meanwhile:** with `total_ms` set, a client TLS read or write is bounded by the deadline only
 (documented in `docs/guides/timeouts.md`). The server waits for readiness itself, up to `idle_ms`,
 before the handshake and before each read of a request, and arms only `request_ms` for the TLS call:

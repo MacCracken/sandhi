@@ -28,6 +28,35 @@ include "src/http/pool.cyr"
 include "src/http/h2/pool_glue.cyr"
 include "src/http/h2/dispatch.cyr"
 
+# Wait for the child `pid` (with `nohang` 1 only if it has exited: 0 while it
+# lives), storing its wait status at `st` (when not 0) in the Linux layout:
+# the exit code in bits 8-15, a killing signal in bits 0-6. The pid, 0, or a
+# negative error. agnos's waitpid takes the pid alone, polls, and answers an
+# agnos status (lib/syscalls_x86_64_agnos.cyr), so the suite builds for every
+# target the library does.
+fn _t_waitpid(pid, st, nohang) {
+    #ifdef CYRIUS_TARGET_AGNOS
+    var r = sys_waitpid(pid);
+    while (r == 0 - 2 && nohang == 0) {
+        sleep_ms(1);
+        r = sys_waitpid(pid);
+    }
+    if (r == 0 - 2) { return 0; }
+    if (r < 0) { return r; }
+    if (st != 0) {
+        if (WIFSIGNALED(r) == 1) {
+            store64(st, WTERMSIG(r) & 127);
+        } else {
+            store64(st, (WEXITSTATUS(r) & 255) << 8);
+        }
+    }
+    return pid;
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    return sys_waitpid(pid, st, nohang);
+    #endif
+}
+
 # ================================================================
 # HPACK tests (Bite 2 of 0.8.0) — RFC 7541 Appendix C
 # ================================================================
@@ -348,7 +377,7 @@ fn _t_child_exit(fp, arg) {
     }
     var st[8];
     store64(&st, 0);
-    sys_waitpid(pid, &st, 0);
+    _t_waitpid(pid, &st, 0);
     var status = load64(&st) & 0xFFFFFFFF;
     if ((status & 127) != 0) { return 1000 + (status & 127); }
     return (status >> 8) & 255;

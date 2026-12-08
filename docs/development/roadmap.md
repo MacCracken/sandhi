@@ -6,13 +6,14 @@
 > [`proposals/`](proposals/README.md); bugs + consumer-coordination in
 > [`issues/`](issues/README.md). When an item ships it moves out of this file
 > (into the CHANGELOG), so everything here is still to-do. Last swept clean of
-> completed work on **2026-12-07** at 1.14.1, the P(-1) audit and repair sweep (the
-> maintainer's call), which also shipped the four items 1.13.6 had found; the line's first
-> proposal item, JSON-RPC batch, moves to 1.14.2. What the audit left open is the last
-> 1.14.x entry and, where it needs a stdlib verb, *Blocked on another repo*. 1.14.0 opened
-> the line with the pin to cyrius 6.7.18 and the eight consumer-filed defects of 2026-11-02
-> – 11-17. The 1.11.x, 1.12.x and 1.13.x lines are complete (the 1.12.x traits item was
-> re-scoped to the transport seam: CHANGELOG [1.12.3]). History is in the CHANGELOG.
+> completed work on **2026-12-07** at 1.14.2, the roadmap's quick items in one patch (the
+> maintainer's call): what the 1.14.1 wrap-up left undone and five of the audit's narrowed
+> remainders. The line's first proposal item, JSON-RPC batch, moves to 1.14.3. 1.14.1 was the
+> P(-1) audit and repair sweep; what it left open is the last 1.14.x entry and, where it
+> needs a stdlib verb, *Blocked on another repo*. 1.14.0 opened the line with the pin to
+> cyrius 6.7.18 and the eight consumer-filed defects of 2026-11-02 – 11-17. The 1.11.x,
+> 1.12.x and 1.13.x lines are complete (the 1.12.x traits item was re-scoped to the
+> transport seam: CHANGELOG [1.12.3]). History is in the CHANGELOG.
 
 ## Context (post-fold)
 
@@ -40,36 +41,11 @@ is currently **cyrius 6.7.18** (since 1.14.0; the full trail is in `state.md`).
 
 ## 1.14.x — Proposals: RPC and TLS surface
 
-- **1.14.2 — JSON-RPC 2.0 batch** (`src/rpc/dispatch.cyr` + `src/rpc/mcp.cyr`):
+- **1.14.3 — JSON-RPC 2.0 batch** (`src/rpc/dispatch.cyr` + `src/rpc/mcp.cyr`):
   send an array of requests in one POST, demultiplex the responses by `id`. MCP
   tool discovery (many small calls) is the motivating use. Settle partial failure,
   notification-vs-request mixing and ordering in the proposal before coding.
   [Proposal](proposals/2026-06-23-json-merge-patch-and-rpc-batch.md).
-- **1.14.2 — what the 1.14.1 wrap-up left undone** (the 1.14.1 release was closed before
-  these; do them before the batch work lands on top):
-  - **Re-review the last 1.14.1 fix round** (`src/http/pool.cyr` `_sandhi_pool_conn_dead`;
-    `src/http/h2/dispatch.cyr` `_sandhi_http_auto_once_a`). Every earlier fix round of the
-    audit was reviewed again by a finder with an independent reproducer and a skeptic; the
-    last one (R13-TLSREAD-1: an idle pooled TLS conn whose socket is readable is closed at
-    take; R13-CROSS-1: a promotion that fails `SANDHI_ERR_DISCOVERY` returns at once) was
-    not. Check the take against every reader of idle conns (`_sandhi_pool_has_idle` stays
-    time-only by decision), a late TLS 1.3 ticket or key update on an idle conn (one extra
-    handshake; on libssl the promotion's donated conn can meet one), and the early return
-    against the `_retry` verbs and `total_ms`. Review in the same pass the text written
-    after the last review: the R13-CROSS-2 libssl qualifiers in `docs/guides/tls-policy.md`
-    and `docs/guides/http2-manual.md`, stdlib asks 6 and 12, and the CHANGELOG [1.14.1],
-    `state.md` and README entries against the code and the counts.
-  - **A row for a body sent after a HEAD's head on a pooled TLS conn**
-    (`tests/client.tcyr`). R13-TLSREAD-1's third case (the leftover body read as the next
-    GET's answer, PROTOCOL) is covered by the same readable-socket check, but no row pins
-    it; the round-14 fix added rows for the unsolicited 408 and the POST only.
-  - **The forking test suites do not build for agnos** (`tests/*.tcyr`; noticed in the
-    1.14.1 review, not a library defect). `cyrius build --agnos` refuses sandhi, h2, rpc,
-    server, client, h2_live and stream: their fork helpers call `sys_waitpid` with three
-    arguments (one on agnos), and client also calls `sys_unlink` with one (two on agnos).
-    alloc and discovery build. CI does not build the suites for agnos, so nothing gates
-    it; guard the helpers with `#ifdef CYRIUS_TARGET_AGNOS` (or skip the forking rows
-    there) if the suites should cross-build for every target the library does.
 - **JSON Merge Patch (RFC 7396)** (`src/rpc/json.cyr`): recursive object merge,
   `null` deletes a member. Same proposal; ships separately.
 - **TLS ALPN protocols beyond `http/1.1` + `h2`** (`src/http/conn.cyr` ALPN wire
@@ -89,9 +65,6 @@ is currently **cyrius 6.7.18** (since 1.14.0; the full trail is in `state.md`).
     now reaped on every route, but a route's key (the pool's allocator) and vector (the
     global heap) stay for the pool's life: about 150-300 B per distinct host. Deleting the
     route reclaims nothing until route storage is freelist-backed; do both together.
-  - **daimon register / deregister are unbounded** (`src/discovery/daimon.cyr`; with
-    S7-11, P3). The lookup is bounded at 5 s since 1.14.1; bound the other two calls the
-    same way.
   - **A pin that cannot match is accepted by the constructor** (`src/tls_policy/policy.cyr`;
     S6-17, P3). Only a 64-hex-digit SHA-256 pin can match (it fails closed otherwise).
     Validating at construction must stay fail-closed: a constructor that returned 0 would
@@ -111,13 +84,6 @@ is currently **cyrius 6.7.18** (since 1.14.0; the full trail is in `state.md`).
     5353, so a unicast reply reaches only one of them and the other misses (since 1.6.12).
     Weigh one-shot queries from an ephemeral port (RFC 6762 §5.1, answered by unicast)
     against the QU/QM behaviour the rows pin.
-  - **`sandhi_server_find_header` returns the RFC 9110 field value**
-    (`src/server/mod.cyr`, `fuzz/server_request.fcyr`; the remainder of the 1.14.1 review's
-    SERVER-3, P3). The server's own reads (Expect, Transfer-Encoding, Content-Length) use the
-    RFC 9110 §5.5 value since 1.14.1, but the public lookup keeps its documented one: leading
-    SP and a trailing CR trimmed, so a leading HTAB or trailing whitespace reaches the copy.
-    Return `_hsv_header_span`'s value, and move the fuzz harness's `_ref_find_header_a` with
-    it; consumer-visible, so it gets its own CHANGELOG line.
   - **Pooled servers keep their per-start records** (`src/server/mod.cyr`; the remainder of
     the 1.14.1 review's SERVER-1, P3). Since 1.14.1 every serve loop gives its request buffer
     and arenas back, but `run_pooled` and `run_pooled_tls` still take, on each start, their
@@ -158,30 +124,10 @@ is currently **cyrius 6.7.18** (since 1.14.0; the full trail is in `state.md`).
     know that timeout, so a TLS read or write it ends is `SANDHI_ERR_CONNECT` (1.14.0:
     PROTOCOL; plaintext: TIMEOUT). Needs a socket-timeout getter (stdlib ask 9), or a verb
     that tells sandhi the connection's timeouts (new surface: wait for a consumer ask).
-  - **A redirect whose `Location` cannot be resolved for lack of memory is not followed**
-    (`src/http/client.cyr`, `src/http/download.cyr`; P3, unchanged since 1.14.0, the
-    outcome S4-03 accepted). In a tight `_a` arena the 3xx is returned as it came: the
-    buffered client returns it `SANDHI_OK`, the download `SANDHI_ERR_REMOTE` with the 3xx
-    status, neither distinguishable from an unusable `Location`. Make
-    `_sandhi_resolve_location_a` tell an allocation failure from "no URL", and fail
-    `SANDHI_ERR_INTERNAL`.
-  - **A URL host the client accepts but a server must refuse** (`src/http/url.cyr`; P3,
-    unchanged since 1.14.0). `_sandhi_url_host_byte_ok` admits host bytes outside RFC 3986
-    reg-name (`"` `<` `>` `\` `^` `` ` `` `{` `|` `}`, a `%` not followed by two hex digits,
-    and non-ASCII), so such a URL produces a `Host` value a conforming server (sandhi's
-    included, since 1.14.1) answers 400. Refuse those at parse (`SANDHI_ERR_PARSE`); an
-    internationalized name is sent in its `xn--` form.
   - **A 408 over TLS when the server's idle wait times out** (`src/server/mod.cyr`; parity,
     optional). Since 1.14.1 the readiness wait before a TLS read leaves the session sound,
     so the server could answer 408 as it does over plaintext; today it closes with a TLS
     close_notify and no HTTP answer, as documented.
-  - **h2 response-side memory exhaustion reads as PROTOCOL** (`src/http/h2/frame.cyr`,
-    `src/http/h2/response.cyr`; found by the 1.14.1 review, P3, unchanged since 1.14.0).
-    Since 1.14.1 running out of memory while an h2 request is built is
-    `SANDHI_ERR_INTERNAL`, but the reader's frame scratch growing (`_h2_recv_frame_sc`)
-    still answers `_SANDHI_H2_ERR_TRUNCATED`, which the exchange reports as PROTOCOL, and
-    the frame-level `sandhi_h2_conn_send_frame_a` / `_recv_frame_a` answer TRUNCATED on
-    OOM too. Map those to the OOM sentinel so every allocation failure reads INTERNAL.
   - **New surface, held for a consumer ask** (CLAUDE.md: small and earned surface; listed so
     they are not lost): `sandhi_sse_event_data_len` for SSE data holding a NUL (S6-14; the
     data is a NUL-terminated string, cut at a NUL, and so is the one event an MCP stream

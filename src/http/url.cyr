@@ -71,13 +71,31 @@ fn _sandhi_url_sceq(a, b, n): bool {
     return true;
 }
 
-# 1 when `c` may appear in a bare (unbracketed) host: not a byte that
-# ends or splits an authority elsewhere ('@', backslash, '[', ']') and not a
-# control byte. The scan stops at ':', '/', '?', '#' and NUL first.
+# 1 when `c` may appear as itself in a bare (unbracketed) host: an RFC 3986
+# reg-name byte, unreserved (ALPHA, DIGIT, '-', '.', '_', '~') or a sub-delim
+# (! $ & ' ( ) * + , ; =). A '%' is taken only as the start of a %HH triplet
+# (`_sandhi_url_scan`). The scan stops at ':', '/', '?', '#' and NUL first.
+#
+# 1.14.2 — it refused only '@', backslash, '[', ']' and control bytes, so a
+# host holding '"' '<' '>' '^' '`' '{' '|' '}', a '%' not followed by two hex
+# digits, or a byte past ASCII went out in a Host value a conforming server
+# answers 400 (sandhi's own since 1.14.1). An internationalized name is given
+# in its `xn--` form.
 fn _sandhi_url_host_byte_ok(c): bool {
-    if (c < 33 || c == 127) { return false; }
-    if (c == 64 || c == 92 || c == 91 || c == 93) { return false; }
-    return true;
+    if (c >= 97 && c <= 122) { return true; }
+    if (c >= 65 && c <= 90) { return true; }
+    if (c >= 48 && c <= 57) { return true; }
+    if (c == 45 || c == 46 || c == 95 || c == 126) { return true; }
+    if (c == 33 || c == 36 || (c >= 38 && c <= 44) || c == 59 || c == 61) { return true; }
+    return false;
+}
+
+# 1 when `c` is a hex digit.
+fn _sandhi_url_is_hex(c): bool {
+    if (c >= 48 && c <= 57) { return true; }
+    if (c >= 65 && c <= 70) { return true; }
+    if (c >= 97 && c <= 102) { return true; }
+    return false;
 }
 
 # 1 when `c` may appear between the brackets of an IPv6 literal (hex
@@ -121,9 +139,10 @@ enum SandhiUrlSpan {
 # redirect checks compare with it. 1.14.1
 #
 # The authority ends at '/', '?', '#' or the end (RFC 3986 §3.2). A bare
-# host holding '@', a backslash, '[', ']' or a control byte is refused, so is a
-# bracketed host that is not hex digits, ':' and '.' with at least one ':',
-# and so is anything after the host or port but '/', '?', '#' or the end.
+# host must be an RFC 3986 reg-name (unreserved bytes, sub-delims and %HH;
+# 1.14.2, `_sandhi_url_host_byte_ok`), a bracketed host hex digits, ':' and
+# '.' with at least one ':', and nothing may follow the host or port but '/',
+# '?', '#' or the end.
 # A '#fragment' is dropped. Through 1.14.0 the host ran to ':', '/' or '?'
 # only and any byte after the port was taken for the end of the URL:
 # `http://internal.corp:80@public.example/` connected to internal.corp:80
@@ -162,8 +181,14 @@ fn _sandhi_url_scan(url, sp): bool {
         loop {
             var c = load8(url + p);
             if (c == 0 || c == 58 || c == 47 || c == 63 || c == 35) { break; }
-            if (_sandhi_url_host_byte_ok(c) == 0) { return false; }
-            p = p + 1;
+            if (c == 37) {
+                if (_sandhi_url_is_hex(load8(url + p + 1)) == 0) { return false; }
+                if (_sandhi_url_is_hex(load8(url + p + 2)) == 0) { return false; }
+                p = p + 3;
+            } else {
+                if (_sandhi_url_host_byte_ok(c) == 0) { return false; }
+                p = p + 1;
+            }
         }
         he = p;
     }
@@ -280,6 +305,17 @@ fn sandhi_url_parse_a(a, url): i64 {
     var sp[64];
     if (_sandhi_url_scan(url, &sp) == 0) { return 0; }
     return _sandhi_url_build_a(a, url, &sp);
+}
+
+# The SANDHI_ERR_* kind of `sandhi_url_parse_a(a, url)` answering 0: PARSE
+# when `url` is not one it accepts, INTERNAL when it is and `a` ran out.
+# Allocates nothing. 1.14.2 — the buffered, `_auto`, manual h2, stream and
+# download requests answered PARSE for both, so a valid URL in a request whose
+# arena was nearly full read as a malformed one.
+fn _sandhi_url_parse_err(url): i64 {
+    var sp[64];
+    if (_sandhi_url_scan(url, &sp) == 1) { return SANDHI_ERR_INTERNAL; }
+    return SANDHI_ERR_PARSE;
 }
 
 # Back-compat: parse using the process-wide default Allocator.

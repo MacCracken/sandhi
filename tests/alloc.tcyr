@@ -4002,6 +4002,62 @@ fn test_h2_frame_one_write() {
     return 0;
 }
 
+# 1.14.2: the frame-level h2 verbs and the exchange's frame reader answer a
+# buffer their allocator cannot give `_SANDHI_H2_ERR_OOM`, INTERNAL to an
+# exchange; each answered `_SANDHI_H2_ERR_TRUNCATED`, which `_h2_err_kind`
+# reads as PROTOCOL (and the header struct `_SANDHI_H2_ERR_MALFORMED`).
+# Mutation: putting back any of the old sentinels fails its row.
+fn test_h2_frame_oom() {
+    var fds[16];
+    if (sys_socketpair(1, 1, 0, &fds) != 0) { assert_eq(1, 1, "h2 frame oom: socketpair unavailable — skipped"); return 0; }
+    var cfd = load32(&fds);
+    var sfd = load32(&fds + 4);
+    _sandhi_conn_set_timeout_ms(cfd, 1000, _SANDHI_SO_RCVTIMEO);
+    var h2c = sandhi_h2_conn_new(_t_h2s_conn(cfd));
+    assert_eq(sandhi_h2_conn_send_frame_a(fail_after_n_allocs(0), h2c, SANDHI_H2_FRAME_PING, 0, 0, "12345678", 8),
+      _SANDHI_H2_ERR_OOM, "h2 frame oom: a send whose frame buffer does not fit");
+    var res[16];
+    assert_eq(sandhi_h2_conn_recv_frame_a(fail_after_n_allocs(0), h2c, &res), _SANDHI_H2_ERR_OOM,
+      "h2 frame oom: a read whose header buffer does not fit");
+    var ack[16];
+    memset(&ack, 0, 9);
+    store8(&ack + 3, SANDHI_H2_FRAME_SETTINGS);
+    store8(&ack + 4, SANDHI_H2_FLAG_ACK);
+    sock_send_all(sfd, &ack, 9);
+    assert_eq(sandhi_h2_conn_recv_frame_a(fail_after_n_allocs(1), h2c, &res), _SANDHI_H2_ERR_OOM,
+      "h2 frame oom: a read whose header struct does not fit");
+    var ping[24];
+    memset(&ping, 0, 17);
+    store8(&ping + 2, 8);
+    store8(&ping + 3, SANDHI_H2_FRAME_PING);
+    sock_send_all(sfd, &ping, 17);
+    assert_eq(sandhi_h2_conn_recv_frame_a(fail_after_n_allocs(2), h2c, &res), _SANDHI_H2_ERR_OOM,
+      "h2 frame oom: a read whose payload does not fit");
+    sock_close(cfd);
+    sock_close(sfd);
+    if (sys_socketpair(1, 1, 0, &fds) != 0) { return 0; }
+    cfd = load32(&fds);
+    sfd = load32(&fds + 4);
+    _sandhi_conn_set_timeout_ms(cfd, 1000, _SANDHI_SO_RCVTIMEO);
+    h2c = sandhi_h2_conn_new(_t_h2s_conn(cfd));
+    var a = arena_allocator(1200);
+    var sc[16];
+    assert_eq(_h2_rx_scratch_a(a, &sc), 0, "h2 frame oom: the reader's first scratch fits (the setup holds)");
+    var big[16];
+    memset(&big, 0, 9);
+    store8(&big + 1, 7);   # 2,000 octets (0x0007D0): past the first scratch
+    store8(&big + 2, 208);
+    store8(&big + 3, SANDHI_H2_FRAME_DATA);
+    store8(&big + 8, 1);
+    sock_send_all(sfd, &big, 9);
+    assert_eq(_h2_recv_frame_sc(a, h2c, &sc, &res), _SANDHI_H2_ERR_OOM,
+      "h2 frame oom: the exchange's reader, when its scratch cannot grow to the frame");
+    assert_eq(_h2_err_kind(_SANDHI_H2_ERR_OOM), SANDHI_ERR_INTERNAL, "h2 frame oom: which an exchange reports as INTERNAL");
+    sock_close(cfd);
+    sock_close(sfd);
+    return 0;
+}
+
 # Twenty exchanges on a pair with no TCP_NODELAY from the test: the h2 conn sets
 # its own. Through 1.13.5 each took about 80 ms over loopback (measured at 1.13.3).
 fn test_h2_exchange_latency() {
@@ -5620,6 +5676,9 @@ fn main() {
     test_h2_failed_exchange_retired();
     test_h2_exchange_latency();
     test_h2_exchange_heap_flat();
+
+    test_group("alloc/1142/h2_frame_oom");
+    test_h2_frame_oom();
 
     test_group("alloc/132/conn_0rtt_status_accessor");
     test_alloc_132_conn_0rtt_status_accessor();

@@ -187,19 +187,19 @@ fn _hsv_has_header(buf, blen, name): bool {
     return true;
 }
 
-# Case-insensitive header lookup. Returns the value cstr (trimmed of leading
-# SP and trailing CR), copied into `a`, or 0 if the header is absent. An HTAB
-# before the value, and SP / HTAB after it, stay in the copy, as
-# fuzz/server_request.fcyr pins; the request reads take the RFC 9110 §5.5
-# field value instead (`_hsv_header_span`).
+# Case-insensitive header lookup. Returns the field value (RFC 9110 §5.5: the
+# line's CR and the SP / HTAB before and after it left out, as the server's
+# own reads take it, `_hsv_header_span`), copied into `a`, or 0 if the header
+# is absent or the copy does not fit.
+#
+# 1.14.2 — it trimmed only leading SP and the trailing CR, so a value written
+# after an HTAB (`Host:\texample.com`), or with SP / HTAB after it, reached the
+# handler with them, unlike the same field the server framed the request by.
 fn sandhi_server_find_header_a(a, buf, blen, name): i64 {
-    var le[8];
-    var vs = _hsv_header_line(buf, blen, name, &le);
+    var vl[8];
+    var vs = _hsv_header_span(buf, blen, name, &vl);
     if (vs < 0) { return 0; }
-    var ve = load64(&le);
-    while (vs < ve && load8(buf + vs) == 32) { vs = vs + 1; }
-    if (ve > vs && load8(buf + ve - 1) == 13) { ve = ve - 1; }
-    var vlen = ve - vs;
+    var vlen = load64(&vl);
     var out = alloc_via(a, vlen + 1);
     if (out == 0) { return 0; }
     memcpy(out, buf + vs, vlen);

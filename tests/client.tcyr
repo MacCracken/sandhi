@@ -54,6 +54,45 @@ include "src/discovery/mod.cyr"
 include "src/server/mod.cyr"
 include "src/main.cyr"
 
+# Wait for the child `pid` (with `nohang` 1 only if it has exited: 0 while it
+# lives), storing its wait status at `st` (when not 0) in the Linux layout:
+# the exit code in bits 8-15, a killing signal in bits 0-6. The pid, 0, or a
+# negative error. agnos's waitpid takes the pid alone, polls, and answers an
+# agnos status (lib/syscalls_x86_64_agnos.cyr), so the suite builds for every
+# target the library does.
+fn _t_waitpid(pid, st, nohang) {
+    #ifdef CYRIUS_TARGET_AGNOS
+    var r = sys_waitpid(pid);
+    while (r == 0 - 2 && nohang == 0) {
+        sleep_ms(1);
+        r = sys_waitpid(pid);
+    }
+    if (r == 0 - 2) { return 0; }
+    if (r < 0) { return r; }
+    if (st != 0) {
+        if (WIFSIGNALED(r) == 1) {
+            store64(st, WTERMSIG(r) & 127);
+        } else {
+            store64(st, (WEXITSTATUS(r) & 255) << 8);
+        }
+    }
+    return pid;
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    return sys_waitpid(pid, st, nohang);
+    #endif
+}
+
+# Remove the file at `path`; agnos's unlink also takes the path's length.
+fn _t_rm(path) {
+    #ifdef CYRIUS_TARGET_AGNOS
+    return sys_unlink(path, strlen(path));
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    return sys_unlink(path);
+    #endif
+}
+
 # ================================================================
 # Helpers
 # ================================================================
@@ -70,7 +109,7 @@ fn _tc_child(fp, arg) {
     }
     var st[8];
     store64(&st, 0);
-    sys_waitpid(pid, &st, 0);
+    _t_waitpid(pid, &st, 0);
     var status = load64(&st) & 0xFFFFFFFF;
     if ((status & 127) != 0) { return 1000 + (status & 127); }
     return (status >> 8) & 255;
@@ -411,7 +450,9 @@ fn test_location_oom_no_crash() {
 # V-client-01: a request whose path or Host did not fit handed the builder a 0
 # (strlen(0), SIGSEGV) when its 88-byte header still fit. Child exit: the
 # err kind. Mutation: dropping the null checks in `_sandhi_http_do_impl_a` and
-# the builder fails the first row.
+# the builder fails the first row. 1.14.2: a URL that does not fit is
+# INTERNAL, not PARSE (`_sandhi_url_parse_err`); answering PARSE again fails
+# the second row.
 var _tc_longurl = 0;
 
 fn _tc_get_long(n) {
@@ -436,11 +477,11 @@ fn test_request_oom_no_crash() {
         var e = _tc_child(&_tc_get_long, n);
         if (e < 0) { e = _tc_get_long(n); }
         if (e >= 1000) { crashes = crashes + 1; }
-        elif (e != SANDHI_ERR_INTERNAL && e != SANDHI_ERR_PARSE && e != SANDHI_ERR_CONNECT) { odd = odd + 1; }
+        elif (e != SANDHI_ERR_INTERNAL && e != SANDHI_ERR_CONNECT) { odd = odd + 1; }
         n = n + step;
     }
     assert_eq(crashes, 0, "request OOM: no arena size crashes the request");
-    assert_eq(odd, 0, "request OOM: each answers INTERNAL (no room), PARSE or CONNECT (the closed port)");
+    assert_eq(odd, 0, "request OOM: each answers INTERNAL (no room) or CONNECT (the closed port), never PARSE");
     assert_eq(_tc_get_long(64), SANDHI_ERR_INTERNAL, "request OOM: a 64-byte arena is INTERNAL");
     return 0;
 }
@@ -741,6 +782,39 @@ fn test_url_authority() {
     return 0;
 }
 
+# 1.14.2: a bare host must be an RFC 3986 reg-name (unreserved bytes,
+# sub-delims and %HH). The client took any byte but '@', backslash, '[', ']'
+# and controls, so these URLs went out in a Host value a conforming server
+# (sandhi's own since 1.14.1) answers 400. Mutation: the old
+# `_sandhi_url_host_byte_ok` fails every "is refused" row but the last two;
+# dropping the %HH check fails those two.
+fn test_url_host_reg_name() {
+    assert_eq(sandhi_url_parse("http://a\"b/"), 0, "url host: '\"' is refused");
+    assert_eq(sandhi_url_parse("http://a<b/"), 0, "url host: '<' is refused");
+    assert_eq(sandhi_url_parse("http://a>b/"), 0, "url host: '>' is refused");
+    assert_eq(sandhi_url_parse("http://a^b/"), 0, "url host: '^' is refused");
+    assert_eq(sandhi_url_parse("http://a`b/"), 0, "url host: '`' is refused");
+    assert_eq(sandhi_url_parse("http://a{b/"), 0, "url host: '{' is refused");
+    assert_eq(sandhi_url_parse("http://a|b/"), 0, "url host: '|' is refused");
+    assert_eq(sandhi_url_parse("http://a}b/"), 0, "url host: '}' is refused");
+    assert_eq(sandhi_url_parse("http://caf\xc3\xa9.example/"), 0, "url host: a byte past ASCII is refused");
+    assert_eq(sandhi_url_parse("http://a%zzb/"), 0, "url host: '%' not followed by two hex digits is refused");
+    assert_eq(sandhi_url_parse("http://a%4/"), 0, "url host: nor by one");
+    var u = sandhi_url_parse("http://a%41b:8080/p");
+    assert_neq(u, 0, "url host: a %HH triplet is taken");
+    if (u != 0) {
+        assert_streq(sandhi_url_host(u), "a%41b", "url host: as it is");
+        assert_eq(sandhi_url_port(u), 8080, "url host: and the port after it");
+    }
+    u = sandhi_url_parse("http://my_svc-1.local~x/");
+    assert_neq(u, 0, "url host: unreserved bytes are taken");
+    if (u != 0) { assert_streq(sandhi_url_host(u), "my_svc-1.local~x", "url host: unreserved, as they are"); }
+    u = sandhi_url_parse("http://a!$&'()*+,;=b/");
+    assert_neq(u, 0, "url host: sub-delims are taken");
+    assert_neq(sandhi_url_parse("https://xn--caf-dma.example/"), 0, "url host: an IDN in its xn-- form is taken");
+    return 0;
+}
+
 fn _tc_loc(base, loc, want) {
     var r = _sandhi_resolve_location(base, loc);
     if (want == 0) { return r == 0; }
@@ -888,7 +962,7 @@ fn test_resolv_conf_scan() {
     var c3 = "search example\n";
     _tc_write_file(path, c3, strlen(c3));
     assert_eq(_sandhi_resolve_nameserver_in(path), 0 - 1, "resolv.conf: none");
-    sys_unlink(path);
+    _t_rm(path);
     return 0;
 }
 
@@ -907,7 +981,7 @@ fn test_resolver_local_names() {
         assert_eq(_sandhi_resolve_local_ipv4("svc.internal", path), 0x0302010A, "local: a hosts entry");
         assert_eq(_sandhi_resolve_local_ipv4("alias", path), 0x0302010A, "local: its alias");
         assert_eq(_sandhi_resolve_local_ipv4("other.internal", path), 0 - 1, "local: a name it does not hold");
-        sys_unlink(path);
+        _t_rm(path);
     }
     var t0 = clock_now_ms();
     assert_eq(sandhi_resolve_ipv4("localhost"), INADDR_LOOPBACK(), "resolve: localhost without a query");
@@ -1230,6 +1304,119 @@ fn test_redirect_heap_flat() {
     return 0;
 }
 
+# 1.14.2: a 3xx whose Location resolves but does not fit in the request's
+# arena ends the request INTERNAL. Through 1.14.1 it came back as it was: the
+# 302 with SANDHI_OK (a download REMOTE with the 302), the same as a 3xx whose
+# Location cannot be used. Swept over fixed arenas from just below where the
+# 302 alone fits: no size answers the 302 but as INTERNAL, and some size lands
+# in the window (the 302 fits, its Location does not). Mutation: dropping the
+# `_sandhi_resolve_location_oom` check from `_sandhi_http_follow_a`, from
+# `_sandhi_http_auto_follow_a`, or (answering 0) from
+# `_sandhi_dl_redirect_target_a` fails that verb's first row.
+var _tc_ro_kind = 0;
+
+fn _tc_ro_sink(ctx, p, n) {
+    return 1;
+}
+
+# One GET of `url` in `a` by `_tc_ro_kind` (0 buffered, 1 `_auto`, 2
+# download), following one redirect when `follow` is 1: its err kind and its
+# status at `out` and `out + 8`.
+fn _tc_ro_one(a, url, follow, out) {
+    var o = sandhi_http_options_new();
+    sandhi_http_options_follow_redirects(o, follow);
+    sandhi_http_options_max_hops(o, 1);
+    if (_tc_ro_kind == 2) {
+        var d = sandhi_http_download_sink_a(a, url, &_tc_ro_sink, 0, o);
+        store64(out, sandhi_download_err(d));
+        store64(out + 8, sandhi_download_status(d));
+        return 0;
+    }
+    var r = 0;
+    if (_tc_ro_kind == 1) {
+        r = sandhi_http_request_auto_a(a, "GET", url, 0, 0, 0, o);
+    } else {
+        r = sandhi_http_get_opts_a(a, url, 0, o);
+    }
+    store64(out, sandhi_http_err_kind(r));
+    store64(out + 8, sandhi_http_status(r));
+    return 0;
+}
+
+# Sweep fixed arenas from 1,024 bytes below to 1,024 above what the 302 alone
+# takes, following it. Cells: +0 the sizes that answered the 302 other than as
+# INTERNAL, +8 those that answered it INTERNAL, +16 whether a roomy arena
+# follows it to the 200, +24 the sizes that answered PARSE (a URL that did
+# not fit, read as malformed through 1.14.1).
+fn _tc_ro_sweep(kind, url, cells) {
+    _tc_ro_kind = kind;
+    var res[16];
+    var big = arena_allocator(4194304);
+    _tc_ro_one(big, url, 0, &res);
+    var base = arena_used(allocator_state(big));
+    _tc_ro_one(arena_allocator(4194304), url, 1, &res);
+    store64(cells + 16, 0);
+    if (load64(&res) == SANDHI_OK && load64(&res + 8) == 200) { store64(cells + 16, 1); }
+    store64(cells, 0);
+    store64(cells + 8, 0);
+    store64(cells + 24, 0);
+    var n = base - 1024;
+    if (n < 64) { n = 64; }
+    while (n <= base + 1024) {
+        _tc_ro_one(arena_allocator(n), url, 1, &res);
+        if (load64(&res) == SANDHI_ERR_PARSE) { store64(cells + 24, load64(cells + 24) + 1); }
+        if (load64(&res + 8) == 302) {
+            if (load64(&res) == SANDHI_ERR_INTERNAL) {
+                store64(cells + 8, load64(cells + 8) + 1);
+            } else {
+                store64(cells, load64(cells) + 1);
+            }
+        }
+        n = n + 8;
+    }
+    return 0;
+}
+
+fn test_redirect_location_oom() {
+    var th = _tc_start(24513);
+    if (th == 0) { assert_eq(1, 1, "redirect OOM: loopback or threads unavailable — skipped"); return 0; }
+    var url = _tc_url(24513, "/302");
+    var c[32];
+    _tc_ro_sweep(0, url, &c);
+    assert_eq(load64(&c), 0, "redirect OOM: buffered, no arena answers the 302 but as INTERNAL");
+    assert(load64(&c + 8) > 0, "redirect OOM: buffered, some arena holds the 302 but not its Location");
+    assert_eq(load64(&c + 16), 1, "redirect OOM: buffered, a roomy arena follows it");
+    assert_eq(load64(&c + 24), 0, "redirect OOM: buffered, no arena reads its URL as malformed");
+    _tc_ro_sweep(1, url, &c);
+    assert_eq(load64(&c), 0, "redirect OOM: _auto, no arena answers the 302 but as INTERNAL");
+    assert(load64(&c + 8) > 0, "redirect OOM: _auto, some arena holds the 302 but not its Location");
+    assert_eq(load64(&c + 16), 1, "redirect OOM: _auto, a roomy arena follows it");
+    assert_eq(load64(&c + 24), 0, "redirect OOM: _auto, no arena reads its URL as malformed");
+    _tc_ro_sweep(2, url, &c);
+    assert_eq(load64(&c), 0, "redirect OOM: download, no arena answers the 302 but as INTERNAL");
+    assert(load64(&c + 8) > 0, "redirect OOM: download, some arena holds the 302 but not its Location");
+    assert_eq(load64(&c + 16), 1, "redirect OOM: download, a roomy arena follows it");
+    assert_eq(load64(&c + 24), 0, "redirect OOM: download, no arena reads its URL as malformed");
+    _tc_end(th);
+    return 0;
+}
+
+# 1.14.2: what tells a Location that does not fit from one there is no URL
+# for, and a URL that does not fit from one that is malformed. Neither
+# allocates.
+fn test_resolve_location_oom_pred() {
+    assert_eq(_sandhi_resolve_location_oom("http://h/a", "/b"), 1, "loc oom: a path resolves, so a 0 is OOM");
+    assert_eq(_sandhi_resolve_location_oom("http://h/a", "next?x"), 1, "loc oom: so does a relative path");
+    assert_eq(_sandhi_resolve_location_oom("http://h/a", "HTTPS://x/"), 1, "loc oom: and an absolute http(s) URL");
+    assert_eq(_sandhi_resolve_location_oom("http://h/a", "ftp://x/"), 0, "loc oom: another scheme is no URL");
+    assert_eq(_sandhi_resolve_location_oom("not a url", "/b"), 0, "loc oom: nor a path against a base that does not parse");
+    assert_eq(_sandhi_resolve_location_oom("http://h/a", 0), 0, "loc oom: nor no Location");
+    assert_eq(_sandhi_url_parse_err("http://h:8080/a?b"), SANDHI_ERR_INTERNAL, "url parse err: a URL it takes did not fit");
+    assert_eq(_sandhi_url_parse_err("http://a b/"), SANDHI_ERR_PARSE, "url parse err: one it refuses is PARSE");
+    assert_eq(_sandhi_url_parse_err(0), SANDHI_ERR_PARSE, "url parse err: so is no URL");
+    return 0;
+}
+
 # ================================================================
 # Live: IPv6 literal, DNS responder, 0-RTT status
 # ================================================================
@@ -1424,7 +1611,7 @@ fn test_resolv_conf_ipv6_nameserver() {
     var c6 = "search example\n";
     _tc_write_file(path, c6, strlen(c6));
     assert_eq(_sandhi_resolve_ns_in(path, &ns6), INADDR_LOOPBACK(), "resolv.conf v6: none listed, 127.0.0.1");
-    sys_unlink(path);
+    _t_rm(path);
     assert_eq(_sandhi_resolve_ns_in(path, &ns6), INADDR_LOOPBACK(), "resolv.conf v6: no file, 127.0.0.1");
     return 0;
 }
@@ -1478,13 +1665,13 @@ fn test_dns_ipv6_nameserver_live() {
     }
     var v = _tc_dns6_run(path, 0);
     if (v == 0 - 2) {
-        sys_unlink(path);
+        _t_rm(path);
         assert_eq(1, 1, "dns v6 live: no IPv6 loopback — skipped");
         return 0;
     }
     assert_eq(v, 0x0708090A, "dns v6 live: the A lookup asks the IPv6 nameserver");
     assert_eq(_tc_dns6_run(path, 1), 7, "dns v6 live: and so does the AAAA lookup");
-    sys_unlink(path);
+    _t_rm(path);
     return 0;
 }
 
@@ -1783,6 +1970,7 @@ fn _tc_sockbuf(fd, snd, n) {
     #ifdef CYRIUS_TARGET_AGNOS
     return 0 - 38;
     #endif
+    #ifndef CYRIUS_TARGET_AGNOS
     var opt = 8;
     if (snd == 1) { opt = 7; }
     #ifdef CYRIUS_TARGET_MACOS
@@ -1794,6 +1982,7 @@ fn _tc_sockbuf(fd, snd, n) {
     if (snd == 1) { opt = 0x1001; }
     #endif
     return _net_setopt_int(fd, SOL_SOCKET, opt, n);
+    #endif
 }
 
 # Read the request head on `t`, then `want` body bytes, sleeping `gap` ms
@@ -2865,7 +3054,7 @@ fn _tc_stopper_start(stops) {
 fn _tc_stopper_end(pid) {
     if (pid > 0) {
         var st[8];
-        sys_waitpid(pid, &st, 0);
+        _t_waitpid(pid, &st, 0);
     }
     sys_close(_tc_sig_rd);
     sys_close(_tc_sig_wr);
@@ -3750,7 +3939,7 @@ var _tc_al_first = 0;
 var _tc_al_ans1 = 0;
 var _tc_al_ansn = 0;
 var _tc_al_idle = 0;
-var _tc_al_408 = 0;
+var _tc_al_late = 0;
 var _tc_al_closed = 0;
 
 # The peer's TLS setup in modes 0 and 1: a client certificate required
@@ -3792,9 +3981,15 @@ fn _tc_al_drain(c) {
 #         layer answers with a sealed fatal alert
 #   5     conn `_tc_al_first`: answer one request 200 "ok" kept alive, wait
 #         (3 s at most) for the client to set `_tc_al_idle`, send an unasked
-#         408 with Connection: close when `_tc_al_408` is 1, close_notify,
-#         set `_tc_al_closed` and close; any other conn: answer 200 "ok2"
-#         with Connection: close
+#         408 with Connection: close when `_tc_al_late` is 1, close_notify,
+#         set `_tc_al_closed` and close. With `_tc_al_late` 2 the request is
+#         a HEAD: answer its head alone (Content-Length: 5), and once idle
+#         send the 5 body bytes as a record of their own, set
+#         `_tc_al_closed`, and read on until the client goes, without
+#         closing. With `_tc_al_late` 3 the answer is a 20,000-byte body and,
+#         in the same write (so in its last TLS record), a second response
+#         nobody asked for; once idle it goes on as for 2 but sends nothing
+#         more. Any other conn: answer 200 "ok2" with Connection: close
 fn _tc_al_one(c, idx) {
     _sandhi_conn_set_timeout_ms(c, 5000, _SANDHI_SO_RCVTIMEO);
     _sandhi_conn_set_timeout_ms(c, 5000, _SANDHI_SO_SNDTIMEO);
@@ -3843,10 +4038,24 @@ fn _tc_al_one(c, idx) {
             return 0;
         }
         var ok1 = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        if (_tc_al_late == 2) { ok1 = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"; }
+        if (_tc_al_late == 3) {
+            ok1 = alloc(20200);
+            var w = _tc_cat(ok1, 0, "HTTP/1.1 200 OK\r\nContent-Length: 20000\r\n\r\n");
+            memset(ok1 + w, 120, 20000);
+            _tc_cat(ok1, w + 20000, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nstale");
+        }
         tls_write(t, ok1, strlen(ok1));
         var iend = clock_now_ms() + 3000;
         while (atomic_load(&_tc_al_idle) == 0 && clock_now_ms() < iend) { sleep_ms(5); }
-        if (_tc_al_408 == 1) {
+        if (_tc_al_late >= 2) {
+            if (_tc_al_late == 2) { tls_write(t, "hello", 5); }
+            atomic_store(&_tc_al_closed, 1);
+            _tc_al_drain(c);
+            tls_close(t);
+            return 0;
+        }
+        if (_tc_al_late == 1) {
             var late = "HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
             tls_write(t, late, strlen(late));
         }
@@ -4188,24 +4397,33 @@ fn test_tls_refusal_on_reused_conn() {
 # idle is not handed out again; the request is answered on a new conn, as
 # over plaintext. k 0: an unasked 408 with Connection: close, close_notify
 # and FIN, then a GET; k 1: close_notify and FIN, then a POST. k 2: a quiet
-# idle conn is still reused. The conns trust the fixture through the
-# policy's hook, armed in the request context by hand so they stay
-# poolable. Before the fix k 0's GET read the 408 (OK, status 408) and k 1's
-# POST failed CONNECT. Mutation: exempting TLS conns in
-# `_sandhi_pool_conn_dead` again fails k 0's and k 1's answer and conn
-# rows; judging every TLS conn dead fails k 2's conn row.
+# idle conn is still reused. k 3 (1.14.2): a HEAD answered by its head, then
+# the body a HEAD must not get, sent once the conn is idle and left open,
+# then a GET. k 4 (1.14.2, RV-1): a 20,000-byte answer whose last TLS record
+# also carries a response nobody asked for, then a GET. The conns trust the
+# fixture through the policy's hook, armed in the request context by hand so
+# they stay poolable. Before the fixes k 0's GET read the 408 (OK, status
+# 408), k 1's POST failed CONNECT, k 3's GET read the leftover body as its
+# answer (PROTOCOL) and k 4's read the stray response (OK, "stale"): the TLS
+# layer held it, so the idle socket was not readable. Mutation: exempting TLS
+# conns in `_sandhi_pool_conn_dead` again fails k 0's, k 1's and k 3's
+# answer and conn rows; judging every TLS conn dead fails k 2's conn row;
+# growing the receive buffer to the declared length alone again
+# (`_sandhi_recv_grow_to` answering `need`) fails k 4's.
 fn test_tls_pooled_conn_closed_while_idle() {
     if (_tc_tls_ready() == 0) {
         assert_eq(1, 1, "tls idle close: TLS, threads or the fixtures unavailable — skipped");
         return 0;
     }
     var k = 0;
-    while (k < 3) {
+    while (k < 5) {
         _tc_al_first = 0;
         _tc_al_ans1 = 99;
         _tc_al_ansn = 99;
-        _tc_al_408 = 0;
-        if (k == 0) { _tc_al_408 = 1; }
+        _tc_al_late = 0;
+        if (k == 0) { _tc_al_late = 1; }
+        if (k == 3) { _tc_al_late = 2; }
+        if (k == 4) { _tc_al_late = 3; }
         atomic_store(&_tc_al_idle, 0);
         atomic_store(&_tc_al_closed, 0);
         var mode = 5;
@@ -4218,11 +4436,13 @@ fn test_tls_pooled_conn_closed_while_idle() {
         _sandhi_policy_pre_open_a(a, sandhi_tls_policy_new_trust_store("programs/_tls_fixtures/cert.pem"), ctx);
         var pool = sandhi_http_pool_new(2, 60000);
         var url = _tc_https(24549);
-        var r1 = _sandhi_http_do_impl_a(a, "GET", url, 0, 0, 0, 0, 0, 3000, 3000, 0, pool, ctx);
+        var m1 = "GET";
+        if (k == 3) { m1 = "HEAD"; }
+        var r1 = _sandhi_http_do_impl_a(a, m1, url, 0, 0, 0, 0, 0, 3000, 3000, 0, pool, ctx);
         var idle1 = sandhi_http_pool_idle_count(pool);
         atomic_store(&_tc_al_idle, 1);
         var cend = clock_now_ms() + 3000;
-        if (k < 2) {
+        if (k != 2) {
             while (atomic_load(&_tc_al_closed) == 0 && clock_now_ms() < cend) { sleep_ms(5); }
         }
         sleep_ms(50);
@@ -4251,11 +4471,24 @@ fn test_tls_pooled_conn_closed_while_idle() {
             assert_eq(sandhi_http_err_kind(r2), SANDHI_OK, "tls idle close: a POST does not fail CONNECT");
             assert_eq(_tc_body_is(r2, "ok2"), 1, "tls idle close: the server answers the POST");
             assert_eq(n, 2, "tls idle close: on a new conn too");
-        } else {
+        } elif (k == 2) {
             assert_eq(_tc_body_is(r1, "ok"), 1, "tls idle close: a quiet server answers");
             assert_eq(idle1, 1, "tls idle close: and its conn is pooled");
             assert_eq(_tc_body_is(r2, "ok"), 1, "tls idle close: the next request is answered too");
             assert_eq(n, 1, "tls idle close: on the same conn: a quiet idle conn is reused");
+        } elif (k == 4) {
+            assert_eq(sandhi_http_err_kind(r1), SANDHI_OK, "tls idle close: a 20,000-byte answer is read");
+            assert_eq(sandhi_http_body_len(r1), 20000, "tls idle close: all of it");
+            assert_eq(idle1, 0, "tls idle close: its conn, whose last record held more, is not pooled");
+            assert_eq(_tc_body_is(r2, "ok2"), 1, "tls idle close: the next GET is not answered by the stray response");
+            assert_eq(n, 2, "tls idle close: but on a new conn");
+        } else {
+            assert_eq(sandhi_http_status(r1), 200, "tls idle close: a HEAD is answered by its head");
+            assert_eq(idle1, 1, "tls idle close: its conn is pooled (the setup holds)");
+            assert_eq(atomic_load(&_tc_al_closed), 1, "tls idle close: the server sent the body a HEAD does not get (the setup holds)");
+            assert_eq(sandhi_http_err_kind(r2), SANDHI_OK, "tls idle close: the next GET does not read that body as its answer");
+            assert_eq(_tc_body_is(r2, "ok2"), 1, "tls idle close: the server answers the GET");
+            assert_eq(n, 2, "tls idle close: on a new conn as well");
         }
         k = k + 1;
     }
@@ -4318,6 +4551,8 @@ fn main() {
 
     test_group("client/1141/url_authority");
     test_url_authority();
+    test_group("client/1142/url_host_reg_name");
+    test_url_host_reg_name();
 
     test_group("client/1141/location_rfc3986");
     test_location_rfc3986();
@@ -4360,6 +4595,10 @@ fn main() {
 
     test_group("client/1141/redirect_heap_flat");
     test_redirect_heap_flat();
+    test_group("client/1142/redirect_location_oom");
+    test_redirect_location_oom();
+    test_group("client/1142/resolve_location_oom_pred");
+    test_resolve_location_oom_pred();
 
     test_group("client/1141/ipv6_literal_live");
     test_ipv6_literal_live();

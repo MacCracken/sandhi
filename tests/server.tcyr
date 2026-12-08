@@ -45,6 +45,35 @@ include "src/tls_policy/alpn.cyr"
 include "src/server/mod.cyr"
 include "src/main.cyr"
 
+# Wait for the child `pid` (with `nohang` 1 only if it has exited: 0 while it
+# lives), storing its wait status at `st` (when not 0) in the Linux layout:
+# the exit code in bits 8-15, a killing signal in bits 0-6. The pid, 0, or a
+# negative error. agnos's waitpid takes the pid alone, polls, and answers an
+# agnos status (lib/syscalls_x86_64_agnos.cyr), so the suite builds for every
+# target the library does.
+fn _t_waitpid(pid, st, nohang) {
+    #ifdef CYRIUS_TARGET_AGNOS
+    var r = sys_waitpid(pid);
+    while (r == 0 - 2 && nohang == 0) {
+        sleep_ms(1);
+        r = sys_waitpid(pid);
+    }
+    if (r == 0 - 2) { return 0; }
+    if (r < 0) { return r; }
+    if (st != 0) {
+        if (WIFSIGNALED(r) == 1) {
+            store64(st, WTERMSIG(r) & 127);
+        } else {
+            store64(st, (WEXITSTATUS(r) & 255) << 8);
+        }
+    }
+    return pid;
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    return sys_waitpid(pid, st, nohang);
+    #endif
+}
+
 # ================================================================
 # Helpers
 # ================================================================
@@ -321,7 +350,7 @@ fn _sv_tls_opts(): i64 {
 fn _sv_alive(pid): i64 {
     var st[8];
     store64(&st, 0);
-    if (sys_waitpid(pid, &st, 1) == 0) { return 1; }
+    if (_t_waitpid(pid, &st, 1) == 0) { return 1; }
     return 0;
 }
 
@@ -330,7 +359,7 @@ fn _sv_reap(pid): i64 {
     var st[8];
     store64(&st, 0);
     sys_kill(pid, 9);
-    sys_waitpid(pid, &st, 0);
+    _t_waitpid(pid, &st, 0);
     return 0;
 }
 
@@ -1738,6 +1767,25 @@ fn test_r2s3_htab_before_value() {
     return 0;
 }
 
+# 1.14.2 (the remainder of SERVER-3): `sandhi_server_find_header` returns the
+# RFC 9110 §5.5 field value, as the server's own reads take it. It trimmed only
+# leading SP and the trailing CR, so a value after an HTAB, or SP / HTAB after
+# the value, reached the handler with them. Mutation: the 1.14.1 trim fails
+# the first three rows.
+fn test_find_header_field_value() {
+    var a = arena_allocator(4096);
+    var req = "GET / HTTP/1.1\r\nHost:\texample.com\r\nX-A: \t v \t\r\nX-B:w  \r\nX-E: \t\r\n\r\n";
+    var n = strlen(req);
+    assert_streq(sandhi_server_find_header_a(a, req, n, "Host"), "example.com", "find_header: a value after an HTAB comes without it");
+    assert_streq(sandhi_server_find_header_a(a, req, n, "x-a"), "v", "find_header: SP / HTAB on both sides are trimmed");
+    assert_streq(sandhi_server_find_header_a(a, req, n, "X-B"), "w", "find_header: as is trailing SP");
+    var e = sandhi_server_find_header_a(a, req, n, "X-E");
+    assert_neq(e, 0, "find_header: a value of whitespace alone is present");
+    if (e != 0) { assert_eq(strlen(e), 0, "find_header: and empty"); }
+    assert_eq(sandhi_server_find_header_a(a, req, n, "X-Nope"), 0, "find_header: an absent field is 0");
+    return 0;
+}
+
 # ================================================================
 # Review round (R3): server-1, and the exact cap and chunked-not-last
 # ================================================================
@@ -2736,6 +2784,8 @@ fn main() {
     test_s113_cl_request_is_exact();
     test_s114_recv_writes_max_plus_one();
     test_r2s3_htab_before_value();
+    test_group("server/1142/find_header_field_value");
+    test_find_header_field_value();
 
     test_group("server/1141/accessors");
     test_s110_request_line_accessors();

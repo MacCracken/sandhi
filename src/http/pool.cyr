@@ -16,9 +16,9 @@
 # Lifecycle: take / put / close.
 #   - take(host, port, tls) returns the freshest idle conn for the
 #     route, or 0 if none. Stale conns (now - last_used >
-#     idle_timeout_ms) are closed and discarded, and so is a plaintext
-#     conn its peer has closed or written to while it sat idle (1.14.0);
-#     take tries the next.
+#     idle_timeout_ms) are closed and discarded, and so is a conn its
+#     peer has closed or written to while it sat idle (plaintext since
+#     1.14.0, TLS since 1.14.1); take tries the next.
 #   - put(host, port, tls, conn) stores the conn for reuse. If the
 #     vec is at max_per_host, the OLDEST entry is evicted (FIFO
 #     across the cap; LIFO take order keeps the freshest hot).
@@ -944,6 +944,35 @@ fn _sandhi_conn_recv_err_kind(n): i64 {
 #     That sentinel replaced the byte count, so both callers re-measured the
 #     buffer with strlen() and cut every Connection: close body at its first
 #     NUL byte.
+# The capacity a framed read grows to so that `need` bytes fit: `need`, or on a
+# TLS conn `need` + 16,384 (one whole record past it); at most `max`.
+#
+# 1.14.2 (the 1.14.1 re-review's RV-1) — over TLS every read has room for a
+# whole record while the buffer can still grow, so the read that ends the
+# response also takes whatever the server put after it in the same record,
+# and the conn is not pooled (`must_close`). A response of more than 16 KiB
+# grew the buffer to exactly its declared length, so its last read asked
+# only for the bytes still owed and the TLS layer kept the rest of the
+# record: the conn went back to the pool with nothing readable on its
+# socket, and the next request read those bytes as its answer. A response
+# that ends at `max_response_bytes` still cannot see them (stdlib ask 6).
+fn _sandhi_recv_grow_to(conn, need, max): i64 {
+    var n = need;
+    if (sandhi_conn_kind(conn) == SANDHI_CONN_TLS) { n = need + 16384; }
+    if (n > max) { n = max; }
+    return n;
+}
+
+# 1 when the framed read's buffer must grow before its next read: it is full,
+# or, on a TLS conn that can still grow (`cap` < `max`), it has room for less
+# than a whole record. 1.14.2 (RV-1, above)
+fn _sandhi_recv_must_grow(conn, cap, have, max): bool {
+    if (have >= cap) { return true; }
+    if (cap >= max) { return false; }
+    if (sandhi_conn_kind(conn) == SANDHI_CONN_TLS && cap - have < 16384) { return true; }
+    return false;
+}
+
 fn _sandhi_http_recv_framed_a(a, conn, x, max, read_ms, deadline_ms, no_body): i64 {
     var close_cell = x + _SANDHI_XCHG_OFF_CLOSE;
     store64(close_cell, 0);
@@ -987,10 +1016,15 @@ fn _sandhi_http_recv_framed_a(a, conn, x, max, read_ms, deadline_ms, no_body): i
         # (stiva's registry client hit exactly this on a >256 KiB manifest).
         # The buffer is NOT truncated and the read is NOT resumable; the caller
         # must raise the cap and retry.
-        if (have >= cap) {
+        if (_sandhi_recv_must_grow(conn, cap, have, max) == 1) {
             if (cap >= max) { return 0 - _SANDHI_RECV_CAP_EXCEEDED; }
             var ncap = cap * 2;
-            if (want > ncap) { ncap = want; }
+            var tcap = _sandhi_recv_grow_to(conn, have, max);
+            if (tcap > ncap) { ncap = tcap; }
+            if (want > 0) {
+                tcap = _sandhi_recv_grow_to(conn, want, max);
+                if (tcap > ncap) { ncap = tcap; }
+            }
             if (ncap > max) { ncap = max; }
             var nb = realloc_via(a, buf, cap + 1, ncap + 1);
             if (nb == 0) { return 0 - _SANDHI_RECV_OOM; }
@@ -1112,12 +1146,13 @@ fn _sandhi_http_recv_framed_a(a, conn, x, max, read_ms, deadline_ms, no_body): i
             }
         }
         # A declared total the buffer cannot hold yet: grow to it now rather
-        # than doubling toward it.
-        if (want > cap && have < want) {
-            var gb = realloc_via(a, buf, cap + 1, want + 1);
+        # than doubling toward it (over TLS, a record past it).
+        var wcap = _sandhi_recv_grow_to(conn, want, max);
+        if (have < want && wcap > cap) {
+            var gb = realloc_via(a, buf, cap + 1, wcap + 1);
             if (gb == 0) { return 0 - _SANDHI_RECV_OOM; }
             buf = gb;
-            cap = want;
+            cap = wcap;
             store64(x + _SANDHI_XCHG_OFF_BUF, buf);
             store64(x + _SANDHI_XCHG_OFF_CAP, cap);
         }

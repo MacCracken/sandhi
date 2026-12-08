@@ -338,15 +338,35 @@ var _t_stub_silent = 0;
 var _t_stub_resp = 0;
 var _t_stub_accepts = 0;
 
+# Read one request on `fd`: its head and the body its Content-Length declares
+# (4,000 bytes at most), so the close after the answer is a FIN. Windows resets
+# a socket closed over unread bytes, and the reset can reach the client before
+# the answer does (1.14.2: the register body, written after the head, was left
+# unread, and `register/remote` read CONNECT about one run in two under wine).
 fn _t_stub_drain(fd): i64 {
     var buf[4096];
     var n = 0;
+    var want = 0 - 1;
     while (n < 4000) {
+        if (want >= 0 && n >= want) { return n; }
         var rt, got = sock_recv(fd, &buf + n, 4000 - n);
         if (is_err_result(rt) == 1 || got <= 0) { return n; }
         n = n + got;
         store8(&buf + n, 0);
-        if (strstr(&buf, "\r\n\r\n") >= 0) { return n; }
+        var he = strstr(&buf, "\r\n\r\n");
+        if (want < 0 && he >= 0) {
+            want = he + 4;
+            var cl = strstr(&buf, "Content-Length: ");
+            if (cl >= 0 && cl < he) {
+                var k = cl + 16;
+                var v = 0;
+                while (load8(&buf + k) >= 48 && load8(&buf + k) <= 57) {
+                    v = v * 10 + (load8(&buf + k) - 48);
+                    k = k + 1;
+                }
+                want = want + v;
+            }
+        }
     }
     return n;
 }
@@ -531,6 +551,34 @@ fn test_register_remote() {
     var rc = sandhi_discovery_register(_t_base(26343), "svc", "10.0.0.1", 8080);
     _t_stub_end(t);
     assert_eq(rc, SANDHI_ERR_REMOTE, "register/remote: a non-2xx register is REMOTE, as daimon.cyr documents");
+    return 0;
+}
+
+# ---- 1.14.2: register / deregister are bounded --------------------------
+
+# A daimon that accepts and never answers: register and deregister each give
+# up at the daimon's bound with TIMEOUT. Through 1.14.1 neither had a bound
+# and each waited for the stub to give up (4 s), then read its close as
+# CONNECT. Mutation: dropping the options from `_sandhi_daimon_call` fails
+# every row.
+fn test_register_bounded() {
+    var t = _t_stub_start(26346);
+    if (t == 0) { assert_eq(1, 1, "register/bounded: loopback unavailable — skipped"); return 0; }
+    _t_stub_silent = 1;
+    var keep = _sandhi_daimon_timeout_ms;
+    _sandhi_daimon_timeout_ms = 300;
+    var t0 = clock_now_ms();
+    var rc = sandhi_discovery_register(_t_base(26346), "svc", "10.0.0.1", 8080);
+    var ms1 = clock_now_ms() - t0;
+    t0 = clock_now_ms();
+    var rd = sandhi_discovery_deregister(_t_base(26346), "svc");
+    var ms2 = clock_now_ms() - t0;
+    _sandhi_daimon_timeout_ms = keep;
+    _t_stub_end(t);
+    assert_eq(rc, SANDHI_ERR_TIMEOUT, "register/bounded: a silent daimon's register is TIMEOUT");
+    assert_lt(ms1, 2000, "register/bounded: at the daimon's bound");
+    assert_eq(rd, SANDHI_ERR_TIMEOUT, "register/bounded: and its deregister");
+    assert_lt(ms2, 2000, "register/bounded: at the same bound");
     return 0;
 }
 
@@ -1004,6 +1052,8 @@ fn main() {
     test_discovery_copies();
     test_group("discovery/register/remote");
     test_register_remote();
+    test_group("discovery/register/bounded");
+    test_register_bounded();
     test_group("discovery/mdns/rooted_qname");
     test_mdns_rooted_qname();
     test_group("discovery/dns/eintr");

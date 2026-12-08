@@ -3,7 +3,11 @@
 # `_request_has_cl_te_conflict` and `_request_has_unsupported_te` read header
 # values in place instead of copying them, so each must answer exactly what the
 # 1.13.1 copy-based form (kept below as `_ref_*`) answered, and
-# `sandhi_server_find_header_a` must copy the same value. Inputs mix framing
+# `sandhi_server_find_header_a` must copy the same value. Since 1.14.2 that
+# value is the RFC 9110 §5.5 field value (SP / HTAB trimmed on both sides, the
+# CR dropped), and `_ref_find_header_a` copies the same; the `_ref_*` readers
+# over it answer as they did over the 1.13.1 copy, since each skips that
+# whitespace itself. Inputs mix framing
 # header names and values (digits, SP, HTAB, CR, NUL, commas, "chunked"
 # letters, random bytes), lines with and without CRLF, and every request is
 # also read truncated at a random `blen`.
@@ -26,9 +30,10 @@ fn _ref_find_header_a(a, buf, blen, name) {
           && _hsv_iceq(buf + line_start, name, nlen) == 1
           && load8(buf + line_start + nlen) == 58) {
             var vs = line_start + nlen + 1;
-            while (vs < line_end && load8(buf + vs) == 32) { vs = vs + 1; }
             var ve = line_end;
             if (ve > vs && load8(buf + ve - 1) == 13) { ve = ve - 1; }
+            while (vs < ve && (load8(buf + vs) == 32 || load8(buf + vs) == 9)) { vs = vs + 1; }
+            while (ve > vs && (load8(buf + ve - 1) == 32 || load8(buf + ve - 1) == 9)) { ve = ve - 1; }
             var vlen = ve - vs;
             var out = alloc_via(a, vlen + 1);
             if (out == 0) { return 0; }

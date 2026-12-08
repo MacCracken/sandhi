@@ -164,7 +164,7 @@ fn _sandhi_dl_open_drain_a(a, url, headers, opts): i64 {
     store64(hop + SANDHI_DL_HOP_CLEN, 0 - 1);
 
     var u = sandhi_url_parse_a(a, url);
-    if (u == 0) { store64(hop + SANDHI_DL_HOP_ERR, SANDHI_ERR_PARSE); return hop; }
+    if (u == 0) { store64(hop + SANDHI_DL_HOP_ERR, _sandhi_url_parse_err(url)); return hop; }
 
     var deadline_ms = _sandhi_stream_deadline(opts);
     store64(hop + SANDHI_DL_HOP_DEADLINE, deadline_ms);
@@ -475,6 +475,9 @@ fn sandhi_http_download_sink_headers_a(a, url, cb, ctx, headers, opts): i64 {
             if (next == u) {
                 return _sandhi_dl_result_a(a, status, 0, SANDHI_ERR_TLS, 0);
             }
+            if (next == hop) {
+                return _sandhi_dl_result_a(a, status, 0, SANDHI_ERR_INTERNAL, 0);
+            }
             if (_sandhi_url_same_authority(u, next) == 0) {
                 var nh[8];
                 if (_sandhi_strip_sensitive_headers_ok_a(a, h, &nh) == 0) {
@@ -512,7 +515,10 @@ fn sandhi_http_download_sink(url, cb, ctx, opts): i64 {
 # (not a redirect / not following / out of hops / no usable Location).
 # Returns the special sentinel `cur_url` (the same pointer passed in) to
 # signal an https→http downgrade refusal, which the caller surfaces as
-# SANDHI_ERR_TLS. Split out to keep the driver under the local-count cap.
+# SANDHI_ERR_TLS, and the sentinel `hop` for a Location that resolves but
+# does not fit in `a`, surfaced as SANDHI_ERR_INTERNAL (1.14.2: it was
+# terminal, so the download answered REMOTE with the 3xx status). Split out
+# to keep the driver under the local-count cap.
 # `max_hops` <= 0 follows none (1.14.1; it meant 10, S6-19).
 fn _sandhi_dl_redirect_target_a(a, hop, cur_url, follow, hops, max_hops): i64 {
     if (follow != 1) { return 0; }
@@ -522,7 +528,10 @@ fn _sandhi_dl_redirect_target_a(a, hop, cur_url, follow, hops, max_hops): i64 {
     var loc = sandhi_headers_get(load64(hop + SANDHI_DL_HOP_HEADERS), "Location");
     if (loc == 0) { return 0; }
     var next = _sandhi_resolve_location_a(a, cur_url, loc);
-    if (next == 0) { return 0; }
+    if (next == 0) {
+        if (_sandhi_resolve_location_oom(cur_url, loc) == 1) { return hop; }
+        return 0;
+    }
     if (_sandhi_url_is_https_downgrade(cur_url, next) == 1) { return cur_url; }
     return next;
 }

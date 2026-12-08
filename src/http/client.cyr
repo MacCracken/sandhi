@@ -520,7 +520,7 @@ fn _sandhi_http_do_impl_a(a, method, url, user_headers, body, body_len, max_byte
     sandhi_prof_reset();
     var u = sandhi_url_parse_a(a, url);
     sandhi_prof_capture(SANDHI_PROF_PHASE_URL_PARSE_END);
-    if (u == 0) { return _sandhi_resp_err_a(a, SANDHI_ERR_PARSE); }
+    if (u == 0) { return _sandhi_resp_err_a(a, _sandhi_url_parse_err(url)); }
     if (_sandhi_hdr_is_token(method) == 0) { return _sandhi_resp_err_a(a, SANDHI_ERR_PARSE); }
 
     # A fresh deadline applies per _sandhi_http_do call; the redirect follower
@@ -1372,7 +1372,8 @@ fn _sandhi_loc_join_a(a, u, path, plen, q, qlen, has_q): i64 {
 }
 
 # Resolve a Location header value against a base URL. Returns an alloc'd
-# cstr with a fully-qualified URL, or 0 if resolution fails.
+# cstr with a fully-qualified URL, or 0 if resolution fails: there is no URL
+# to follow, or `a` ran out (`_sandhi_resolve_location_oom` tells which).
 #
 # 1.14.1 — RFC 3986 §5.2 reference resolution, every allocation checked:
 #   - an `http(s)://` reference is taken as it is; any other scheme is not
@@ -1447,6 +1448,24 @@ fn _sandhi_resolve_location_a(a, base_url, location): i64 {
 
 fn _sandhi_resolve_location(base_url, location): i64 {
     return _sandhi_resolve_location_a(default_alloc(), base_url, location);
+}
+
+# 1 when `_sandhi_resolve_location_a(a, base_url, location)` answering 0 means
+# `a` ran out of memory: the reference resolves to a URL (it is `http(s)://`,
+# or has no scheme and `base_url` parses), so only an allocation can have
+# failed. 0 when there is no URL to follow. Allocates nothing. 1.14.2 — the
+# redirect followers answer such a 3xx `SANDHI_ERR_INTERNAL`; through 1.14.1
+# they returned it as it came, `SANDHI_OK` (a download `SANDHI_ERR_REMOTE`),
+# the same as a 3xx whose Location could not be used.
+fn _sandhi_resolve_location_oom(base_url, location): bool {
+    if (location == 0) { return false; }
+    if (_sandhi_url_sceq(location, "http://", 7) == 1
+      || _sandhi_url_sceq(location, "https://", 8) == 1) {
+        return true;
+    }
+    if (_sandhi_loc_has_scheme(location, _sandhi_loc_ref_len(location)) == 1) { return false; }
+    var sp[64];
+    return _sandhi_url_scan(base_url, &sp);
 }
 
 # 0.9.0 P0 #4 — case-insensitive cstr compare. Used by the redirect
@@ -1610,7 +1629,14 @@ fn _sandhi_http_follow_a(a, method, url, headers, body, body_len, max_hops,
         var loc = sandhi_headers_get(sandhi_http_headers(r), "Location");
         if (loc == 0) { return r; }
         var next = _sandhi_resolve_location_a(a, u, loc);
-        if (next == 0) { return r; }
+        if (next == 0) {
+            # A Location that resolves but does not fit in `a` ends the
+            # chain as INTERNAL (1.14.2).
+            if (_sandhi_resolve_location_oom(u, loc) == 1) {
+                store64(r + SANDHI_RESP_OFF_ERR_KIND, SANDHI_ERR_INTERNAL);
+            }
+            return r;
+        }
 
         # Refuse https→http downgrade — surface the redirect response
         # with err_kind=TLS so the caller sees the refusal rather

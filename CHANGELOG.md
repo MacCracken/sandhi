@@ -4,6 +4,132 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.14.2] — 2026-12-07
+
+**The roadmap's quick items, in one patch (the maintainer's call):** the three things the
+1.14.1 wrap-up left undone, with what the re-review found, and five of the narrowed 1.14.1
+remainders that each took a few lines. No pin change (6.7.18), no new public verb. JSON-RPC
+batch, which the roadmap listed here, moves to 1.14.3; the other 1.14.5 remainders stay there.
+
+Post-fold, none of this reaches a consumer until a cyrius release re-vendors
+`lib/sandhi.cyr` from this `dist/sandhi.cyr`.
+
+**Visible to a consumer:**
+- **`sandhi_discovery_register` / `_deregister` give up after 5 s** with `SANDHI_ERR_TIMEOUT`,
+  as the daimon lookup has since 1.14.1. A daimon that accepted and never answered held the
+  caller until it went away.
+- **A URL host must be an RFC 3986 reg-name.** `sandhi_url_parse` and every request refuse a
+  bare host holding `"` `<` `>` `^` `` ` `` `{` `|` `}`, a `%` not followed by two hex digits, or
+  a byte past ASCII, with `SANDHI_ERR_PARSE`. Such a host went out in a `Host` value a
+  conforming server answers 400 (sandhi's own since 1.14.1). Give an internationalized name in
+  its `xn--` form.
+- **`sandhi_server_find_header(_a)` returns the RFC 9110 §5.5 field value:** the spaces and
+  tabs before and after it are trimmed, as the server's own reads take the field. It trimmed
+  leading spaces and the line's CR only, so `Host:\texample.com` reached a handler with its tab.
+- **Running out of memory reads `SANDHI_ERR_INTERNAL` in three more places:** a request whose
+  URL does not fit in its allocator (it read `SANDHI_ERR_PARSE`, as if the URL were malformed);
+  a redirect whose `Location` resolves but does not fit (the 3xx came back as it was, `SANDHI_OK`,
+  or `SANDHI_ERR_REMOTE` from a download); and an h2 frame buffer that cannot grow (it read
+  `SANDHI_ERR_PROTOCOL`). `sandhi_h2_conn_send_frame_a` and `_recv_frame_a` return
+  `_SANDHI_H2_ERR_OOM` (-10) for a buffer they cannot allocate, where they returned -1
+  (`_SANDHI_H2_ERR_TRUNCATED`), or -5 for the receive side's header struct.
+- **Over TLS, a buffered response's receive buffer keeps room for one TLS record past the
+  response** (up to 16 KiB more, within `max_response_bytes`), so a server that writes more than
+  it framed in the response's last record no longer answers the next pooled request.
+
+### Fixed
+
+**What the 1.14.1 wrap-up left undone** (roadmap 1.14.2):
+- **The last 1.14.1 fix round, reviewed.** An independent reviewer checked R13-TLSREAD-1
+  (`_sandhi_pool_conn_dead`) against every reader of idle conns, a TLS 1.3 KeyUpdate on an idle
+  conn (live: one new handshake, no error, no retry spent, the conn closed once), the libssl
+  promotion's donated conn, and R13-CROSS-1's early return against the `_retry` verbs and
+  `total_ms`; and the release text written after the last review against the code and the
+  counts (every assertion count, struct size and the two new verbs matched). One defect, fixed
+  below (RV-1), and five text errors, corrected under *Changed*.
+- **pool: bytes past a response in its last TLS record no longer answer the next request**
+  (RV-1, P3). A Content-Length response over 16 KiB grew the receive buffer to exactly its
+  length, so its last read asked only for the bytes still owed and the TLS layer kept the rest
+  of that record. The conn went back to the pool with nothing readable on its socket, which the
+  1.14.1 take checks, and the next request read the stray bytes as its answer (`SANDHI_OK` with
+  another response's body, or `SANDHI_ERR_PROTOCOL`). Every buffered TLS read now has room for a
+  whole record while the buffer can still grow (`_sandhi_recv_grow_to`, `_sandhi_recv_must_grow`),
+  so those bytes land in the buffer and the conn is closed. Over plaintext they stayed in the
+  socket and the take already caught them. A response that ends at `max_response_bytes` still
+  cannot see them (stdlib ask 6, updated).
+- **tests: a row for a body sent after a HEAD's head on a pooled TLS conn** (R13-TLSREAD-1's
+  third case), and one for RV-1, in `client/1141/tls_pooled_conn_closed_while_idle`.
+- **tests: the forking suites build for agnos.** `cyrius build --agnos` refused sandhi, h2, rpc,
+  server, client, h2_live and stream: their fork helpers called `sys_waitpid` with three
+  arguments (agnos takes the pid alone and answers the status) and `sys_unlink` with one (agnos
+  also takes the length), and client and h2_live reached `_net_setopt_int`, which agnos does not
+  have. Each suite now waits and unlinks through a target-guarded helper (`_t_waitpid`,
+  `_t_rm`), and all nine suites cross-build for agnos. CI does not build them for agnos.
+
+**From the narrowed 1.14.1 remainders** (roadmap 1.14.5):
+- **discovery: register and deregister are bounded** (with S7-11). Both now go through one
+  exchange helper with the lookup's connect and total bound. A body object or body that could not
+  be allocated is `SANDHI_ERR_INTERNAL`; the first registered `{}`, the second crashed
+  (`strlen(0)`).
+- **url: a bare host is checked as an RFC 3986 reg-name** (unreserved bytes, sub-delims, `%HH`).
+  It refused only `@`, a backslash, `[`, `]` and control bytes.
+- **server: `sandhi_server_find_header(_a)` returns the field value** (the rest of SERVER-3),
+  through `_hsv_header_span`, which the request reads have used since 1.14.1.
+  `fuzz/server_request.fcyr`'s reference copies the same value; the readers compared against
+  it answer as before, since each skips that whitespace itself.
+- **client, h2, download: a redirect whose `Location` does not fit ends the request
+  `SANDHI_ERR_INTERNAL`** (the outcome S4-03 accepted). `_sandhi_resolve_location_oom` tells an
+  allocation failure from a reference with no URL to follow, without allocating; the buffered,
+  `_auto` and download followers use it.
+- **h2: running out of memory reading or sending a frame is `_SANDHI_H2_ERR_OOM`**, which an
+  exchange reports as `SANDHI_ERR_INTERNAL`: the exchange reader's scratch growing
+  (`_h2_recv_frame_sc`), and `sandhi_h2_conn_send_frame_a` / `_recv_frame_a`.
+
+**Found while doing them:**
+- **client, h2, stream, download: a valid URL that does not fit in the request's allocator is
+  `SANDHI_ERR_INTERNAL`, not `SANDHI_ERR_PARSE`.** `_sandhi_url_parse_err` scans the URL without
+  allocating to tell which. The request-OOM row in `tests/client.tcyr` accepted PARSE; it no
+  longer does.
+- **tests: the discovery suite's daimon stub reads the request's body before it answers.** It
+  read up to the blank line only, so the register body stayed unread, and Windows resets a
+  socket closed over unread bytes. With register's new bound the body went out a little later,
+  and under wine `discovery/register/remote` read CONNECT in about one run of two (1.14.1:
+  none in eight; now none in ten).
+
+### Changed
+
+- **docs, corrected from 1.14.1** (the re-review): the [1.14.1] entry said R13-CROSS-1's early
+  return matched "1.14.0", where the promotion reported no error at all; the pool's lifecycle
+  comment said only a plaintext idle conn was checked; the h2 promotion's comment promised the
+  donated conn "no wasted handshake", which a write on it between the put and the take now
+  costs; the README's fuzz line named `fuzz/*.fcyr` only (the fourteenth harness is
+  `tests/sandhi.fcyr`); and the README said the assertion total was green on macOS and Windows,
+  where Windows runs fewer and no macOS count is recorded.
+- **docs/guides/timeouts.md:** the `_retry` verbs retry `SANDHI_ERR_DISCOVERY`, so a DNS black
+  hole costs its ~10 s on each attempt (about 30 s at the default three); `total_ms` bounds an
+  attempt, not the sequence.
+- **docs/guides/server.md:** `sandhi_server_find_header`'s trim.
+
+### Not fixed here
+
+- **The CHANGELOG [1.14.1] and `state.md` finding count**, "149 findings (27 P1, 53 P2, 68 P3)":
+  the three add up to 148. The audit's own record decides which number is right; it is left as
+  it was.
+- **The rest of the narrowed 1.14.1 findings** stay on roadmap 1.14.5, unchanged.
+
+### Verification
+
+- **5,305 assertions** on Linux, all passing: sandhi 1,122, h2 1,794, alloc 629, rpc 329,
+  server 270, client 601, h2_live 227, stream 265, discovery 67, raw include 1. Each new row was
+  checked against its mutation (named in the row's comment). Under wine (Windows PE builds)
+  5,209 (1,106 / 1,792 / 622 / 315 / 264 / 574 / 227 / 256 / 53: rows that need fork, signals
+  or AF_UNIX skip there), and as aarch64 under qemu 5,304, all passing.
+- `cyrius fuzz` 14/14, plain and `--poison=ab`; `programs-compile-check` (36 programs),
+  `surface-link-check` (1,253 fns), lint, fmt and vet clean; the smoke builds (DCE, libssl,
+  aarch64, agnos) and the eight live gates pass; every suite builds with `--agnos`.
+- All five dist bundles regenerated with `cyrius distlib --all` (a second run changes nothing).
+  `.deps` leaf sets unchanged; `-tls` takes the version stamp only.
+
 ## [1.14.1] — 2026-12-07
 
 **A P(-1) audit and repair sweep of the whole library, plus the four items 1.13.6 found.**
@@ -668,7 +794,8 @@ found beside them:
   through to the HTTP/1.1 path, which asked the same nameserver again: a nameserver that never
   answers took about 20 s, not the ~10 s the timeouts guide states, and the `_retry` verbs paid
   that on every attempt. The promotion's `SANDHI_ERR_DISCOVERY` is now returned at once, as its
-  `SANDHI_ERR_TIMEOUT` already was (1.14.0 did the same).
+  `SANDHI_ERR_TIMEOUT` already was (that early return is itself new in 1.14.1: through 1.14.0
+  the promotion reported no error and every failure fell through to HTTP/1.1).
 - **docs:** the TLS policy and HTTP/2 guides say a TLS refusal on a read is `SANDHI_ERR_TLS` on
   the native backend only; the deprecated libssl backend still reports `SANDHI_ERR_CONNECT`
   (R13-CROSS-2).

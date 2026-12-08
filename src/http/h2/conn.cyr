@@ -377,7 +377,9 @@ fn _h2_send_ctl(c, type, flags, stream_id, payload, payload_len): i64 {
 # Send a single h2 frame, building it in one buffer from `a`. Per-frame
 # allocation; an arena reset between requests reclaims every frame
 # accumulated within the request. sandhi's own exchange sends from a
-# buffer it allocates once (1.14.1).
+# buffer it allocates once (1.14.1). A buffer `a` cannot give is
+# `_SANDHI_H2_ERR_OOM` (1.14.2; it was `_SANDHI_H2_ERR_TRUNCATED`, which
+# `_h2_err_kind` reads as PROTOCOL).
 fn sandhi_h2_conn_send_frame_a(a, c, type, flags, stream_id, payload, payload_len): i64 {
     if (payload_len < 0) { return _SANDHI_H2_ERR_BAD_LENGTH; }
     if (payload_len > sandhi_h2_conn_peer_max_frame(c)) {
@@ -387,7 +389,7 @@ fn sandhi_h2_conn_send_frame_a(a, c, type, flags, stream_id, payload, payload_le
     var plen = payload_len;
     if (payload == 0) { plen = 0; }
     var fbuf = alloc_via(a, SANDHI_H2_FRAME_HEADER_SIZE + plen);
-    if (fbuf == 0) { return _SANDHI_H2_ERR_TRUNCATED; }
+    if (fbuf == 0) { return _SANDHI_H2_ERR_OOM; }
     return _h2_send_frame_buf(c, fbuf, type, flags, stream_id, payload, payload_len);
 }
 
@@ -449,23 +451,27 @@ fn _h2_take_pending(c, result_out): i64 {
 #     payload is allocated.
 #   - A read timeout answers `_SANDHI_H2_ERR_TIMEOUT`, and this exchange's
 #     read timeout and deadline (set under the conn's lock) bound each read.
+#
+# 1.14.2 — a buffer or header struct `a` cannot give is `_SANDHI_H2_ERR_OOM`,
+# INTERNAL to an exchange; it was `_SANDHI_H2_ERR_TRUNCATED`, PROTOCOL.
 fn sandhi_h2_conn_recv_frame_a(a, c, result_out): i64 {
     var pl = _h2_take_pending(c, result_out);
     if (pl > 0) { return pl; }
     var conn = sandhi_h2_conn_underlying(c);
     if (conn == 0) { return _SANDHI_H2_ERR_TRUNCATED; }
     var hbuf = alloc_via(a, SANDHI_H2_FRAME_HEADER_SIZE + 1);
-    if (hbuf == 0) { return _SANDHI_H2_ERR_TRUNCATED; }
+    if (hbuf == 0) { return _SANDHI_H2_ERR_OOM; }
     var nread = _h2_conn_read_exact(c, conn, hbuf, SANDHI_H2_FRAME_HEADER_SIZE);
     if (nread < 0) { return nread; }
+    # Nine bytes always decode: a 0 is the struct not allocated.
     var hdr = sandhi_h2_hdr_decode_a(a, hbuf, SANDHI_H2_FRAME_HEADER_SIZE, 0);
-    if (hdr == 0) { return _SANDHI_H2_ERR_MALFORMED; }
+    if (hdr == 0) { return _SANDHI_H2_ERR_OOM; }
     var plen = sandhi_h2_hdr_length(hdr);
     if (plen > _SANDHI_H2_DEFAULT_PEER_FRAME) { return _SANDHI_H2_ERR_BAD_LENGTH; }
     var payload = 0;
     if (plen > 0) {
         payload = alloc_via(a, plen + 1);
-        if (payload == 0) { return _SANDHI_H2_ERR_TRUNCATED; }
+        if (payload == 0) { return _SANDHI_H2_ERR_OOM; }
         var pread = _h2_conn_read_exact(c, conn, payload, plen);
         if (pread < 0) { return pread; }
     }
@@ -492,6 +498,8 @@ fn _h2_rx_scratch_a(a, sc): i64 {
 # were allocated from the request's allocator, so a peer could grow one
 # exchange's memory without bound with frames that carry nothing; the
 # scratch grows only to the largest frame, 16,384 octets at most.
+# 1.14.2 — a scratch that cannot grow is `_SANDHI_H2_ERR_OOM`, INTERNAL to the
+# exchange; it was `_SANDHI_H2_ERR_TRUNCATED`, PROTOCOL.
 fn _h2_recv_frame_sc(a, c, sc, result_out): i64 {
     var pl = _h2_take_pending(c, result_out);
     if (pl > 0) { return pl; }
@@ -502,7 +510,7 @@ fn _h2_recv_frame_sc(a, c, sc, result_out): i64 {
     if (nread < 0) { return nread; }
     var plen = sandhi_h2_hdr_length(_h2_hdr_decode_into(blk, blk + 32));
     if (plen > _SANDHI_H2_DEFAULT_PEER_FRAME) { return _SANDHI_H2_ERR_BAD_LENGTH; }
-    if (_h2_buf_reserve_a(a, sc, plen, _SANDHI_H2_DEFAULT_PEER_FRAME, 49) < 0) { return _SANDHI_H2_ERR_TRUNCATED; }
+    if (_h2_buf_reserve_a(a, sc, plen, _SANDHI_H2_DEFAULT_PEER_FRAME, 49) < 0) { return _SANDHI_H2_ERR_OOM; }
     blk = load64(sc);
     var payload = 0;
     if (plen > 0) {

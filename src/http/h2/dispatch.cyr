@@ -213,7 +213,7 @@ fn _h2_exchange_deadline(tm): i64 {
 fn _sandhi_h2_exchange_ex_a(a, h2c, method, url, user_headers, body, body_len, tm, info_cell): i64 {
     store64(info_cell, 0);
     var u = sandhi_url_parse_a(a, url);
-    if (u == 0) { return _sandhi_resp_err_a(a, SANDHI_ERR_PARSE); }
+    if (u == 0) { return _sandhi_resp_err_a(a, _sandhi_url_parse_err(url)); }
     if (_sandhi_hdr_is_token(method) == 0) { return _sandhi_resp_err_a(a, SANDHI_ERR_PARSE); }
     var scheme = "http";
     if (sandhi_url_scheme(u) == SANDHI_URL_HTTPS) { scheme = "https"; }
@@ -386,7 +386,9 @@ fn sandhi_h2_request(h2c, method, url, user_headers, body, body_len): i64 {
 #   - http/1.1 (or no ALPN) selected → put the bare TLS conn into
 #     the pool's 1.1 slot via `_sandhi_pool_put` and return 0. The
 #     1.1 path immediately below picks it up via `_sandhi_pool_take`
-#     — no wasted handshake.
+#     — no wasted handshake, unless the server writes on the conn in
+#     between (a libssl NewSessionTicket, say): the take then closes it
+#     (1.14.1) and the 1.1 path opens another.
 #   - Open failed (connect / TLS) → return 0; the 1.1 path
 #     opens its own conn and reports the same error from
 #     `_sandhi_http_do`'s usual classification. On a failed lookup or
@@ -635,6 +637,8 @@ fn _sandhi_http_auto_once(method, url, user_headers, body, body_len, opts): i64 
 # per-hop locals reassigned in place to keep the frame small. 1.14.1 — a
 # hop's headers that do not fit in `a` end the chain as INTERNAL; through
 # 1.14.0 a cross-authority hop then went out with no headers (S4-07).
+# 1.14.2 — so does a Location that resolves but does not fit
+# (`_sandhi_resolve_location_oom`).
 fn _sandhi_http_auto_follow_a(a, method, url, user_headers, body, body_len, opts, max_hops, seed): i64 {
     var m = method;
     var u = url;
@@ -648,7 +652,12 @@ fn _sandhi_http_auto_follow_a(a, method, url, user_headers, body, body_len, opts
         var loc = sandhi_headers_get(sandhi_http_headers(r), "Location");
         if (loc == 0) { return r; }
         var next = _sandhi_resolve_location_a(a, u, loc);
-        if (next == 0) { return r; }
+        if (next == 0) {
+            if (_sandhi_resolve_location_oom(u, loc) == 1) {
+                store64(r + SANDHI_RESP_OFF_ERR_KIND, SANDHI_ERR_INTERNAL);
+            }
+            return r;
+        }
 
         if (_sandhi_url_is_https_downgrade(u, next) == 1) {
             store64(r + SANDHI_RESP_OFF_ERR_KIND, SANDHI_ERR_TLS);

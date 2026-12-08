@@ -34,6 +34,45 @@ include "src/tls_policy/alpn.cyr"
 include "src/server/mod.cyr"
 include "src/main.cyr"  # sandhi_version() used by the http client's default User-Agent (0.7.1)
 
+# Wait for the child `pid` (with `nohang` 1 only if it has exited: 0 while it
+# lives), storing its wait status at `st` (when not 0) in the Linux layout:
+# the exit code in bits 8-15, a killing signal in bits 0-6. The pid, 0, or a
+# negative error. agnos's waitpid takes the pid alone, polls, and answers an
+# agnos status (lib/syscalls_x86_64_agnos.cyr), so the suite builds for every
+# target the library does.
+fn _t_waitpid(pid, st, nohang) {
+    #ifdef CYRIUS_TARGET_AGNOS
+    var r = sys_waitpid(pid);
+    while (r == 0 - 2 && nohang == 0) {
+        sleep_ms(1);
+        r = sys_waitpid(pid);
+    }
+    if (r == 0 - 2) { return 0; }
+    if (r < 0) { return r; }
+    if (st != 0) {
+        if (WIFSIGNALED(r) == 1) {
+            store64(st, WTERMSIG(r) & 127);
+        } else {
+            store64(st, (WEXITSTATUS(r) & 255) << 8);
+        }
+    }
+    return pid;
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    return sys_waitpid(pid, st, nohang);
+    #endif
+}
+
+# Remove the file at `path`; agnos's unlink also takes the path's length.
+fn _t_rm(path) {
+    #ifdef CYRIUS_TARGET_AGNOS
+    return sys_unlink(path, strlen(path));
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    return sys_unlink(path);
+    #endif
+}
+
 fn test_url_decode() {
     var a = sandhi_server_url_decode("hello%20world");
     assert_streq(a, "hello world", "url_decode: %20 → space");
@@ -280,7 +319,7 @@ fn _t_child_exit(fp, arg) {
     }
     var st[8];
     store64(&st, 0);
-    sys_waitpid(pid, &st, 0);
+    _t_waitpid(pid, &st, 0);
     var status = load64(&st) & 0xFFFFFFFF;
     if ((status & 127) != 0) { return 1000 + (status & 127); }
     return (status >> 8) & 255;
@@ -3231,7 +3270,7 @@ fn test_server_sigpipe_guard_survives_closed_peer() {
     sys_close(srv);
     var st[8];
     store64(&st, 0);
-    sys_waitpid(pid, &st, 0);
+    _t_waitpid(pid, &st, 0);
     var status = load64(&st) & 0xFFFFFFFF;
     assert_eq(status & 127, 0, "sigpipe guard: a write to a closed peer does not kill the process");
     assert_eq((status >> 8) & 255, 0, "sigpipe guard: the write reports an error instead");
@@ -5906,7 +5945,7 @@ fn test_download_fd_sink() {
     assert_eq(n, 10, "dl: 10 bytes landed on disk");
     store8(buf + 10, 0);
     assert_streq(buf, "abcdefghij", "dl: fd-sink wrote exact bytes");
-    sys_unlink(path);
+    _t_rm(path);
 
     # A write to a bad fd surfaces as the (0 - 1) abort signal.
     var bad = _sandhi_dl_fd_sink(0 - 1, payload, 10);

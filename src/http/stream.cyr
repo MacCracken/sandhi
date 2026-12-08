@@ -673,7 +673,7 @@ fn sandhi_http_stream_opts_a(a, url, method, user_headers, body, body_len, cb, c
 # entry; the public verbs stay SSE. 1.14.1
 fn _sandhi_stream_opts_mode_a(a, url, method, user_headers, body, body_len, cb, ctx, opts, mode): i64 {
     var u = sandhi_url_parse_a(a, url);
-    if (u == 0) { return _sandhi_stream_result_a(a, 0, 0, SANDHI_ERR_PARSE, 0); }
+    if (u == 0) { return _sandhi_stream_result_a(a, 0, 0, _sandhi_url_parse_err(url), 0); }
     if (_sandhi_hdr_is_token(method) == 0) { return _sandhi_stream_result_a(a, 0, 0, SANDHI_ERR_PARSE, 0); }
     # Streams are typically long-lived, so a total_ms here means "the consumer
     # wants to bail out after this many ms of overall stream time", not

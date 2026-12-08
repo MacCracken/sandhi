@@ -87,7 +87,7 @@ const _SANDHI_H2_ERR_HDR_LIST   = 0 - 7;
 const _SANDHI_H2_ERR_FLOW       = 0 - 8;
 # The connection failed under the frame: EOF, a reset, or a failed write.
 const _SANDHI_H2_ERR_IO         = 0 - 9;
-# Memory ran out building the request.
+# Memory ran out.
 const _SANDHI_H2_ERR_OOM        = 0 - 10;
 
 # ================================================================
