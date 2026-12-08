@@ -6,9 +6,10 @@
 > [`proposals/`](proposals/README.md); bugs + consumer-coordination in
 > [`issues/`](issues/README.md). When an item ships it moves out of this file
 > (into the CHANGELOG), so everything here is still to-do. Last swept clean of
-> completed work on **2026-12-08** at 1.14.6: the default mDNS lookup is a one-shot query
-> from an ephemeral port (Windows keeps the QU query until lib/net has `sendto` there, under
-> *Blocked on another repo*). 1.14.5 shipped six of the 1.14.1 audit's remainders (the
+> completed work on **2026-12-08** at 1.14.7: a pooled start's records are freed by the last
+> of its threads to let go of them (its handoff channel waits on a stdlib `chan_free`, under
+> *Blocked on another repo*). 1.14.6 made the default mDNS lookup a one-shot query from an
+> ephemeral port (Windows keeps the QU query until lib/net has `sendto` there, likewise). 1.14.5 shipped six of the 1.14.1 audit's remainders (the
 > maintainer's call); of the larger ones, `run_async` cooperative I/O waits on a stdlib verb,
 > under *Blocked on another repo*, and took no number. 1.14.4 shipped a caller's
 > own TLS ALPN list on a raw connection (`sandhi_conn_open_alpn`), the line's last proposal
@@ -47,20 +48,19 @@ is currently **cyrius 6.7.18** (since 1.14.0; the full trail is in `state.md`).
 
 ## 1.14.x — Proposals: RPC and TLS surface
 
-1.14.5 shipped six of the 1.14.1 audit's narrowed remainders and 1.14.6 the mDNS one; the
-last larger one follows (provisional, may slip). `run_async` cooperative I/O (S2-06) needs a
-stdlib verb and is under *Blocked on another repo*: a blocked item takes no number here and
-lands on whatever line is open once its verb ships. The finding ids are the CHANGELOG
-[1.14.1] ones.
+1.14.5 shipped six of the 1.14.1 audit's narrowed remainders, 1.14.6 the mDNS one and 1.14.7
+the pooled servers' per-start records. `run_async` cooperative I/O (S2-06) and the pooled
+servers' handoff channel need stdlib verbs and are under *Blocked on another repo*: a blocked
+item takes no number here and lands on whatever line is open once its verb ships. The finding
+ids are the CHANGELOG [1.14.1] ones.
 
-- **1.14.7 — Pooled servers keep their per-start records** (`src/server/mod.cyr`; the remainder of
-  the 1.14.1 review's SERVER-1, P3). Since 1.14.1 every serve loop gives its request buffer
-  and arenas back, but `run_pooled` and `run_pooled_tls` still take, on each start, their
-  start slots (8 B a worker), worker args (72 or 104 B each), the handoff channel, the peer
-  table (with `max_conns_per_peer`) and the 16-byte accept state from the global heap,
-  plus lib/thread's per-thread control blocks: about 4.6 KB per start of a 4-worker pool.
-  Freeing them needs the accept loop to wait for its workers to exit, which is S2-10's
-  wait (below); `run_async`'s peer table (only with `max_conns_per_peer`) goes with it.
+- **1.14.8 — The shared bind row runs on macOS** (`tests/discovery.tcyr`,
+  `test_mdns_bind_shared`; provisional, may slip). The row (the QM receive socket binds
+  beside a responder holding the port with SO_REUSEADDR only) is skipped on macOS because
+  the 1.14.5 wildcard bind failed there beside such a holder. Since 1.14.6 the socket binds
+  the group, which XNU allows beside a wildcard holder: the macOS CI job saw it bind beside
+  one that shares nothing. So the row should pass there. Drop the skip once CI's arm64 job
+  runs it green; a test change only (no macOS host to run it on before CI).
 - **What else the 1.14.1 audit left open** (no patch yet: optional, or waiting on a stdlib
   verb, or held for a consumer ask).
   - **`programs/_policy_runtime_probe.cyr` has no libssl trust-store row** (S6-03; optional,
@@ -191,7 +191,7 @@ move a sandhi pin.
 ## Blocked on another repo (no line until it moves)
 
 - **Stdlib asks from the 1.14.1 audit** ([`issues/2026-12-07-stdlib-asks-from-the-1-14-1-audit.md`](issues/2026-12-07-stdlib-asks-from-the-1-14-1-audit.md)).
-  Fourteen stdlib verbs sandhi must not reimplement: a DNS lookup with a deadline on Windows
+  Sixteen stdlib verbs sandhi must not reimplement: a DNS lookup with a deadline on Windows
   (`total_ms` does not bound DNS there, S4-25); `net_conf_scan` / `net_is_localhost` public,
   with an IPv6 nameserver mode, and an IPv6 text parser (sandhi calls the private scanners
   and carries its own IPv6 scan and parser meanwhile); a timed lock or trylock (the h2
@@ -210,8 +210,10 @@ move a sandhi pin.
   that returns the stored key (the h2 pool calls the private `_map_lookup` meanwhile); and a
   TLS write that fails without losing the alert the peer sent before resetting (a TLS 1.3
   client-certificate refusal then reads TLS, not CONNECT); a park with a deadline in
-  `lib/async.cyr` (ask 13, below); and a public `sendto` on every target (ask 14, below).
-  Each takes a patch on the open line once its cyrius release ships.
+  `lib/async.cyr` (ask 13, below); a public `sendto` on every target (ask 14, below); a
+  channel that can be freed (ask 15, below); and a detached thread on macOS that keeps nothing
+  once it exits (ask 16, below). Each takes a patch on the open line once its cyrius release
+  ships.
 - **`run_async` cooperative per-connection I/O** (`src/server/mod.cyr`; audit S2-06, P2;
   stdlib ask 13). Each connection's budget starts at accept (1.14.1), so a batch of slow
   clients costs about one `request_ms`, not one each; but reads and writes still block inside
@@ -231,6 +233,14 @@ move a sandhi pin.
   once share the port and one can miss the other's answer. Takes a patch on the open line once
   a cyrius release has `sock_sendto` on Windows (and sandhi then drops `sys_sendto` and the
   private `_net_sa4_fill` it uses on Linux and macOS).
+- **A pooled start's handoff channel, and macOS's per-worker thread leftovers**
+  (`src/server/mod.cyr`; stdlib asks 15 and 16). Since 1.14.7 a pooled start frees its own
+  records when the last of its threads lets go of them, but it keeps lib/thread's channel
+  (no `chan_free`: 1,120 B at the default backlog of 128) and, with every start, lib/net's
+  16-byte sockaddr (ask 7). On macOS each worker it starts also keeps lib/thread's control
+  block after it exits, and on arm64 its pthread stack. Takes a patch on the open line once a
+  cyrius release has `chan_free` (sandhi frees the channel in `_sandhi_pool_rec_release`); the
+  macOS part needs no sandhi change.
 - **Daimon resolver context: auth token + timeouts** (`src/discovery/daimon.cyr`).
   The resolver ctx reserves a +8 slot (held 0) for an auth token / per-request
   timeouts, but daimon's registry contract defines no auth surface, and its

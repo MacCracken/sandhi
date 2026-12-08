@@ -4,6 +4,90 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.14.7] — 2026-12-08
+
+**A pooled server's start no longer keeps its records.** No pin change (6.7.18), no new public
+verb. The remainder of the 1.14.1 review's SERVER-1, roadmap 1.14.7.
+
+Post-fold, none of this reaches a consumer until a cyrius release re-vendors
+`lib/sandhi.cyr` from this `dist/sandhi.cyr`.
+
+**Visible to a consumer:**
+- **A stop and restart of `run_pooled` / `run_pooled_tls` keeps only the handoff channel**
+  (and the 16-byte sockaddr lib/net keeps per bind, stdlib ask 7). Through 1.14.6 each start took
+  its workers' start-up slots and arguments, its peer table (with `max_conns_per_peer`, and a
+  mutex of its own) and its accept state from the global heap, which has no free: 336 B a start
+  of a 4-worker pool, and 14,408 B at the defaults (128 workers, backlog 128) with a per-peer
+  cap. Measured on Linux, a 16-worker pool with backlog 128 and a per-peer cap kept 4,792 B a
+  start and now keeps 1,136 B: the channel's 1,120 and the sockaddr.
+- **A stop still waits for no worker.** The start's records are one block that the accept thread
+  and each worker hold, and whichever lets go last frees it. A worker still serving when its
+  server stops keeps them until its connection ends.
+- **`run_async` frees its peer table** (with `max_conns_per_peer`) when it returns.
+- **Every peer table locks one mutex**, made once per process, where each had its own. A table's
+  admit and release hold it for one scan of that table.
+
+### Fixed
+
+- **server: a pooled start's records are freed by the last of its threads**
+  (`_sandhi_pool_rec_new` / `_hold` / `_release`, `_sandhi_server_pool_close`,
+  `_sandhi_server_worker_quit_oom`; the 1.14.1 review's SERVER-1, P3). One lib/freelist block per
+  start holds a reference count, the peer table, the start-up slots and the worker arguments.
+  The accept thread holds one reference and takes another for each worker before spawning it,
+  giving it back at once when the spawn fails; a worker gives its own back as it exits, whether
+  at start-up on an allocation failure or when the channel closes. Every way out of the accept
+  loop (a stop, a stop while saturated, a fatal accept error, no ready worker) closes the
+  channel, then the listening socket, then lets go. The accept state is on the stack, as the
+  inline pool's already was. The roadmap expected this to need S2-10's wait for the workers;
+  a last-one-out count does not, so a stop is no slower.
+- **server: a peer table is a lib/freelist block, freed with its loop**
+  (`_sandhi_peer_table_new`, `_sandhi_peer_table_free`, `_sandhi_peer_mutex`): by a pooled start's
+  last thread, and by `run_async` on each of its returns.
+
+### Changed
+
+- **Struct sizes:** `SANDHI_POOL_WORKER_ARG_SIZE` 72 → 80 (`+72 REC`),
+  `SANDHI_POOL_TLS_WORKER_ARG_SIZE` 104 → 112 (`+104 REC`).
+- **Roadmap:** 1.14.7 is this; 1.14.8 is the shared bind row on macOS (provisional). The handoff
+  channel and macOS's detached-thread leftovers are under *Blocked on another repo*, with stdlib
+  asks 15 (`chan_free`) and 16 (a detached thread on macOS that keeps nothing once it exits)
+  filed in
+  [`issues/2026-12-07-stdlib-asks-from-the-1-14-1-audit.md`](docs/development/issues/2026-12-07-stdlib-asks-from-the-1-14-1-audit.md).
+- **README:** the snapshot names 1.14.7 (it still named 1.14.5).
+
+### Not fixed here
+
+- **Blocked on another repo:** the channel each pooled start keeps (ask 15), and on macOS each
+  detached worker's control block and, on arm64, its pthread stack (ask 16); `run_async`
+  cooperative I/O (S2-06, ask 13); the Windows mDNS lookup without 5353 (ask 14). **Roadmap
+  1.14.8:** the shared bind row on macOS. Optional, and waiting on stdlib verbs, as before: the
+  libssl trust-store probe row, a 408 over TLS, a TLS handshake reset after its timeout (ask 9), a
+  TLS refusal behind a reset (ask 12) and a manual h2 verb's timeout on a caller's TLS conn
+  (ask 9).
+
+### Verification
+
+- **5,436 assertions** on Linux, all passing: sandhi 1,122, h2 1,794, alloc 631, rpc 397,
+  server 284, client 642, h2_live 227, stream 265, discovery 73, raw include 1. The 14 new
+  assertions (server, `server/1147/pool_records`): ten start/stop cycles each of `run_async`,
+  `run_pooled` and `run_pooled_tls` (4 workers, backlog 4, a per-peer cap) keep no freelist
+  block (`_fl_arena_pos` unmoved) and at most 256 B of the global heap a start (144 B measured;
+  was 664 B); and a `run_pooled` stopped with its only worker in a handler returns 0 within
+  1 s, the worker still answers 200, and a freelist block of the records' size taken right after
+  the stop is untouched by that worker's exit. Six mutations each fail a row: a release that
+  does not free; a plaintext, or a TLS, worker that does not release; a release that keeps the
+  peer table; `run_async` keeping its table at a stop; and no reference taken for a worker (the
+  stop frees the records under it).
+- Under wine 5,335 (1,106 / 1,792 / 623 / 383 / 278 / 615 / 227 / 256 / 55), and as aarch64
+  under qemu 5,435, all passing.
+- `cyrius fuzz` 15/15, plain and `--poison=ab`; `programs-compile-check` (36 programs),
+  `surface-link-check` (1,317 fns), lint (CI's allowlist), fmt and vet clean; the smoke builds
+  (DCE, libssl, aarch64, agnos) pass, as do the loopback gates that drive the pooled servers:
+  the server-side TLS gate (`_server_tls_probe`, all eight checks, among them 16 concurrent
+  handshakes against a pooled TLS server) and the accept-error gate.
+- All five dist bundles regenerated with `cyrius distlib --all` (a second run changes nothing);
+  `.deps` leaf sets unchanged; the tls, rpc and discovery bundles differ by the version only.
+
 ## [1.14.6] — 2026-12-08
 
 **mDNS lookups no longer bind 5353 beside the host's responder.** No pin change (6.7.18), no

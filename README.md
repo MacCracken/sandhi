@@ -21,9 +21,9 @@ at 1.0.0 / Cyrius v5.7.0 ([ADR 0002](docs/adr/0002-clean-break-fold-at-cyrius-v5
 Patches land here first; `dist/sandhi.cyr` is regenerated each release and a
 small cyrius slot re-folds it.
 
-Current: **1.14.5**, pinned to **Cyrius 6.7.18**. **5,416 test assertions green** across ten
+Current: **1.14.7**, pinned to **Cyrius 6.7.18**. **5,436 test assertions green** across ten
 suites (sandhi, h2, alloc, rpc, server, client, h2_live, stream, discovery, raw-include) on
-Linux. CI also runs the suites on macOS and on Windows (5,319 under wine, where rows that
+Linux. CI also runs the suites on macOS and on Windows (5,335 under wine, where rows that
 need fork, signals or AF_UNIX skip), plus a `cyrius fuzz` harness suite (15
 parser-robustness harnesses). Builds clean for x86_64,
 aarch64, and the **AGNOS** target.

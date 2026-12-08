@@ -1,17 +1,19 @@
-# Fourteen stdlib gaps the 1.14.1 audit could not close from sandhi's side — routed upstream (1.14.1)
+# Sixteen stdlib gaps the 1.14.1 audit could not close from sandhi's side — routed upstream (1.14.1)
 
 **Status:** 🟡 **OPEN, routed upstream** (none is a sandhi defect to patch here: each needs a
 stdlib primitive sandhi must not reimplement). Found 2026-12-07 by the 1.14.1 P(-1) audit, against
 cyrius **6.7.18** (`lib/` resolved by `cyrius deps` from the pin).
 **Affects:** sandhi as vendored into stdlib (`lib/sandhi.cyr`), and so every consumer of it.
-**Severity:** Low to medium. Each has a sandhi-side mitigation in 1.14.1; what is left is named
-under each item.
+**Severity:** Low to medium. Asks 1–14 each have a sandhi-side mitigation in 1.14.1, and ask 15
+one in 1.14.7 (a pooled start frees all it takes but the channel); ask 16 needs no sandhi change.
+What is left is named under each item.
 
 sandhi composes the stdlib's primitives and does not fork them (CLAUDE.md, *Compose, don't
 reimplement*). These came up where the right fix is a stdlib verb. They are filed together
 because one cyrius slot can take them; each is independent. (Five came from the audit, seven from
 the review of its repairs, and two more, added 2026-12-08 during 1.14.6: the thirteenth from the
-work on audit finding S2-06, the fourteenth from the mDNS one-shot query.)
+work on audit finding S2-06, the fourteenth from the mDNS one-shot query. The fifteenth and
+sixteenth came from freeing a pooled server's per-start records in 1.14.7.)
 
 ## 1. A DNS lookup that takes a deadline on Windows (`lib/net.cyr`)
 
@@ -264,6 +266,38 @@ port and one can miss the other's answer.
 the bytes sent or a negative errno, on every target, Windows through ws2_32's `sendto`. sandhi
 then sends the one-shot query through it everywhere, drops the private call, and retires the
 Windows QU path.
+
+## 15. A channel that can be freed (`lib/thread.cyr`)
+
+`chan_new` takes a channel's header (56 B), its ring and wait block (`cap * 8 + 32` B) and, on
+Linux and macOS, its mutex (8 B) from the global heap, and nothing gives them back: lib/thread has
+no `chan_free`, and a closed channel cannot be opened again. sandhi's pooled servers
+(`run_pooled`, `run_pooled_tls`) hand accepted connections to their workers over one channel sized
+by `backlog`, and close it at stop so the workers exit, so each start keeps it: 1,120 B at the
+default backlog of 128 (Linux). Since 1.14.7 everything else a pooled start takes is freed when its
+last thread lets go of it; the channel, and lib/net's 16-byte sockaddr (ask 7), are what a start
+keeps.
+
+**Ask:** `chan_free(ch)`, for a closed channel no thread will touch again, giving back its header,
+ring, wait block and mutex (which would then come from memory with a free, such as
+lib/freelist). sandhi then frees the channel in `_sandhi_pool_rec_release`
+(src/server/mod.cyr), which runs when the start's last thread has let go of it.
+
+## 16. A detached thread that keeps nothing on macOS (`lib/thread_macos.cyr`)
+
+On Linux `thread_create_detached` (6.5.8) keeps nothing once its thread exits: the TLS block is
+carved from the thread's stack mapping, which the thread unmaps. On macOS it is `thread_create`
+with the handle dropped, so each detached thread keeps its control block on the global heap
+(48 B on x86_64; on arm64 40 B and a 1 KiB thread-local slot block), and on arm64 the pthread is
+created joinable and never joined, so libpthread keeps its stack until the process exits
+(lib/thread_macos.cyr says so: binding `_pthread_detach` is not done yet). sandhi's pooled
+servers start their workers detached (since 1.14.1), so on macOS arm64 each start of a pool
+keeps, for every worker, about 1 KiB of heap and that worker's pthread stack after it exits.
+
+**Ask:** a `thread_create_detached` on macOS that leaves nothing once its thread exits, as on
+Linux: on arm64 the pthread detached (`pthread_detach`, or a detached attribute), and on both
+arches the control block and slot block released with the thread. sandhi needs no change: its
+workers already start detached.
 
 ## Optional, likely moot: replacing libssl's trust store
 

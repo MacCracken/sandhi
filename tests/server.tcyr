@@ -1621,8 +1621,9 @@ fn test_r2s1_restart_keeps_nothing() {
 }
 
 # SERVER-1: a pooled worker kept its request buffer and arenas when its pool
-# stopped. It gives them back as it exits now; what is left a cycle is the
-# pool's threads, start-up records and channel (about 4.6 KB here). Mutation:
+# stopped. It gives them back as it exits now; what is left a cycle is this
+# row's server thread and the pool's channel (about 4.3 KB here; the start's
+# records are freed since 1.14.7, test_1147_pool_records_freed). Mutation:
 # a worker that exits without giving them back keeps its reject arena (4 KiB;
 # a TLS worker's arena, 128 KiB) on the heap and its 1 MiB request buffer
 # mapped (Linux), each cycle.
@@ -1661,6 +1662,128 @@ fn test_r2s1_pool_restart_gives_back() {
         }
         kind = kind + 2;
     }
+    return 0;
+}
+
+# ---- 1.14.7: a pooled start's records are freed ---------------------------
+
+# `n` start/stop cycles of a loop of `kind` (1 run_async, 2 run_pooled,
+# 4 run_pooled_tls) on this thread, each seeing its stop flag before its first
+# accept, 100 ms apart so each start's workers have exited. 1 when each
+# returned 0.
+fn _sv147_cycles(kind, o, n): i64 {
+    var ok = 1;
+    var i = 0;
+    while (i < n) {
+        var r = 0;
+        if (kind == 1) { r = sandhi_server_run_async(INADDR_LOOPBACK(), 0, &_sv_ok_handler, 0, o); }
+        if (kind == 2) { r = sandhi_server_run_pooled(INADDR_LOOPBACK(), 0, &_sv_ok_handler, 0, o); }
+        if (kind == 4) { r = sandhi_server_run_pooled_tls(INADDR_LOOPBACK(), 0, &_sv_ok_handler_c, 0, o); }
+        if (r != 0) { ok = 0; }
+        sleep_ms(100);
+        i = i + 1;
+    }
+    return ok;
+}
+
+# 1.14.7: each pooled start took its start-up slots, worker arguments, peer
+# table (with its own mutex) and accept state from the global heap and kept
+# them: 664 B a start here (4 workers, backlog 4, a per-peer cap), and
+# run_async kept its peer table. They are one freelist block now, freed by the
+# last thread to let go of it, and the peer table goes with it. What a start
+# keeps is lib/thread's channel (stdlib ask 15) and lib/net's sockaddr: 144 B
+# here on Linux. Mutations: a release that does not free, a worker that does
+# not release as it exits, or a release that keeps the peer table each grow
+# the freelist every cycle; run_async without its table's free does too.
+fn test_1147_pool_records_freed() {
+    if (_sv_threads() == 0) { assert_eq(1, 1, "1.14.7: no concurrent threads — skipped"); return 0; }
+    var flag = alloc(8);
+    var kind = 1;
+    while (kind <= 4) {
+        if (kind != 3) {
+            var o = _sv_stopped_opts(kind, flag);
+            if (kind == 4) { sandhi_server_options_tls(o, "c", 1, "k", 1); }
+            sandhi_server_options_max_conns(o, 4);
+            sandhi_server_options_backlog(o, 4);
+            sandhi_server_options_max_conns_per_peer(o, 2);
+            var ok = _sv147_cycles(kind, o, 2);        # the first starts make the arenas
+            var g0 = alloc_used();
+            var f0 = _fl_arena_pos;
+            if (_sv147_cycles(kind, o, 10) == 0) { ok = 0; }
+            var per = (alloc_used() - g0) / 10;
+            var fgrew = _fl_arena_pos - f0;
+            assert_eq(ok, 1, "1.14.7: each start listens, sees its stop flag and returns 0");
+            assert_eq(fgrew, 0, "1.14.7: ten starts (run_async, run_pooled, run_pooled_tls) take no freelist block they keep");
+            assert_lte(per, 256, "1.14.7: and keep at most the channel and the sockaddr of the global heap (was 664 B)");
+        }
+        kind = kind + 1;
+    }
+    return 0;
+}
+
+# The held handler's state: entered once a request reached it, and the row's
+# signal to answer.
+var _sv147_entered = 0;
+var _sv147_go = 0;
+
+# 200, once the row says so (5 s at most).
+fn _sv147_held_handler(ctx, cfd, buf, blen): i64 {
+    atomic_store(&_sv147_entered, 1);
+    var end = clock_now_ms() + 5000;
+    while (atomic_load(&_sv147_go) == 0 && clock_now_ms() < end) { sleep_ms(1); }
+    sandhi_server_send_response(cfd, 200, "OK", "text/plain", "ok", 2, 0);
+    return 0;
+}
+
+# 1.14.7: a stop does not wait for a worker in its handler, and the start's
+# records outlive the stop until that worker lets go of them. Right after the
+# stop the row takes a freelist block of the records' size and fills it: the
+# freelist is LIFO, so had the stop freed the records, the row would hold
+# them, and the worker's exit would write into its block. Mutations: no
+# reference taken for a worker (the stop frees the records) changes the block;
+# an accept thread that waits for its workers takes the handler's 5 s.
+fn test_1147_records_outlive_stop() {
+    if (_sv_threads() == 0) { assert_eq(1, 1, "1.14.7: no concurrent threads — skipped"); return 0; }
+    atomic_store(&_sv147_entered, 0);
+    atomic_store(&_sv147_go, 0);
+    var o = sandhi_server_options_new();
+    sandhi_server_options_max_conns(o, 1);
+    sandhi_server_options_backlog(o, 1);
+    var s = _sv_start(2, 20250, &_sv147_held_handler, 0, o);
+    if (s == 0) { assert_eq(1, 1, "1.14.7: no server thread — skipped"); return 0; }
+    var c = _sv_connect(20250);
+    if (c >= 0) { _sv_send_s(c, "GET / HTTP/1.1\r\nHost: x\r\n\r\n"); }
+    var wait_end = clock_now_ms() + 3000;
+    while (atomic_load(&_sv147_entered) == 0 && clock_now_ms() < wait_end) { sleep_ms(1); }
+    var entered = atomic_load(&_sv147_entered);
+    var t0 = clock_now_ms();
+    var r = _sv_stop(s);
+    var took = clock_now_ms() - t0;
+    var size = SANDHI_POOL_REC_SLOTS + 8 + SANDHI_POOL_WORKER_ARG_SIZE;
+    var blk = fl_alloc(size);
+    if (blk != 0) { memset(blk, 165, size); }
+    atomic_store(&_sv147_go, 1);
+    var buf[512];
+    store8(&buf, 0);
+    if (c >= 0) {
+        _sandhi_conn_set_timeout_ms(c, 3000, _SANDHI_SO_RCVTIMEO);
+        _sv_read_all(c, &buf, 512);
+        sock_close(c);
+    }
+    sleep_ms(200);
+    var intact = 1;
+    if (blk == 0) { intact = 0; }
+    var i = 0;
+    while (blk != 0 && i < size) {
+        if (load8(blk + i) != 165) { intact = 0; }
+        i = i + 1;
+    }
+    fl_free(blk);
+    assert_eq(entered, 1, "1.14.7: the request reached the held handler");
+    assert_eq(r, 0, "1.14.7: run_pooled stopped with a worker in its handler returns 0");
+    assert_lt(took, 1000, "1.14.7: and does not wait for that worker");
+    assert_eq(_sv_starts(&buf, "HTTP/1.1 200"), 1, "1.14.7: the worker still answers after the stop");
+    assert_eq(intact, 1, "1.14.7: and nothing freed the start's records under it");
     return 0;
 }
 
@@ -2859,6 +2982,10 @@ fn main() {
 
     test_group("server/1141/stop_while_saturated");
     test_s208_stop_while_saturated();
+
+    test_group("server/1147/pool_records");
+    test_1147_pool_records_freed();
+    test_1147_records_outlive_stop();
 
     return assert_summary();
 }

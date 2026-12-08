@@ -2237,17 +2237,43 @@ fn _sandhi_server_arm_idle(cfd, idle_ms): i64 {
 # ── Per-peer connection cap (1.14.0) ──
 # The connections a pooled or cooperative loop holds, by peer: { mutex @0,
 # n @8 } then `n` entries of { fd + 1, ip } (0 = free).
+#
+# 1.14.7 — a table is a lib/freelist block, freed when its loop is done with it
+# (`_sandhi_peer_table_free`), and every table locks the one mutex below. Through
+# 1.14.6 each table, and a mutex of its own, came from the global heap, which
+# has no free, so each start of a loop with `max_conns_per_peer` kept them: 16 B
+# a slot, a pooled loop's slots being max_conns + backlog + 2 (4,152 B with the
+# mutex at the default 128 workers and backlog 128).
+
+# The mutex every peer table locks.
+var _sandhi_peer_mtx = 0;
+
+# The peer tables' mutex, made on first use, or 0 on OOM.
+fn _sandhi_peer_mutex(): i64 {
+    var m = atomic_load(&_sandhi_peer_mtx);
+    if (m != 0) { return m; }
+    m = mutex_new();
+    if (m == 0) { return 0; }
+    if (atomic_cas(&_sandhi_peer_mtx, 0, m) == 1) { return m; }
+    return atomic_load(&_sandhi_peer_mtx);
+}
 
 # A table of `n` entries, or 0 on OOM.
 fn _sandhi_peer_table_new(n): i64 {
-    var t = alloc_via(default_alloc(), 16 + n * 16);
-    if (t == 0) { return 0; }
-    var m = mutex_new();
+    var m = _sandhi_peer_mutex();
     if (m == 0) { return 0; }
+    var t = fl_alloc(16 + n * 16);
+    if (t == 0) { return 0; }
     store64(t, m);
     store64(t + 8, n);
     memset(t + 16, 0, n * 16);
     return t;
+}
+
+# Free table `t` (0: none) once no thread can use it again.
+fn _sandhi_peer_table_free(t): i64 {
+    if (t != 0) { fl_free(t); }
+    return 0;
 }
 
 # Admit connection `cfd` from peer `ip` (sandhi_server_peer_ip; 0 = unknown)
@@ -3030,6 +3056,7 @@ fn sandhi_server_run_async(addr, port, handler_fp, ctx, opts): i64 {
     # Created last, so no failure above leaves its epoll fd open.
     var rt = async_new_in(arena);
     if (rt == 0) {
+        _sandhi_peer_table_free(peers);
         _sandhi_server_give_back(0, arena, rarena);
         sock_close(sfd);
         return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_ALLOC, 0);
@@ -3043,6 +3070,7 @@ fn sandhi_server_run_async(addr, port, handler_fp, ctx, opts): i64 {
         # running it only closes its epoll fd (1.14.1).
         if (_sandhi_server_stop_requested(stop_ptr) == 1) {
             async_run(rt);
+            _sandhi_peer_table_free(peers);
             _sandhi_server_give_back(0, arena, rarena);
             sock_close(sfd);
             return 0;
@@ -3067,6 +3095,7 @@ fn sandhi_server_run_async(addr, port, handler_fp, ctx, opts): i64 {
                         # (they were left open and unanswered) and close the
                         # runtime's epoll fd before giving up.
                         async_run(rt);
+                        _sandhi_peer_table_free(peers);
                         _sandhi_server_give_back(0, arena, rarena);
                         sock_close(sfd);
                         return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_ACCEPT, err);
@@ -3125,6 +3154,7 @@ fn sandhi_server_run_async(addr, port, handler_fp, ctx, opts): i64 {
             batch = 0;
             rt = async_new_in(arena);   # fresh arena-backed runtime for the next batch
             if (rt == 0) {
+                _sandhi_peer_table_free(peers);
                 _sandhi_server_give_back(0, arena, rarena);
                 sock_close(sfd);
                 return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_ALLOC, 0);
@@ -3515,8 +3545,8 @@ fn sandhi_server_router_handler_a(a, router, cfd, buf, blen): i64 {
 # (floored > 0, since a stalled peer would otherwise hold a worker forever and a
 # slowloris could pin the whole pool).
 
-# Per-worker arg (72 bytes): { chan, handler_fp, ctx, idle_ms, start slot, peer
-# table, max_req, request_ms, req_arena }.
+# Per-worker arg (80 bytes): { chan, handler_fp, ctx, idle_ms, start slot, peer
+# table, max_req, request_ms, req_arena, the start's records }.
 enum SandhiPoolWorkerOff {
     SANDHI_POOL_W_CHAN      = 0;
     SANDHI_POOL_W_FP        = 8;
@@ -3527,8 +3557,9 @@ enum SandhiPoolWorkerOff {
     SANDHI_POOL_W_MAX_REQ   = 48;
     SANDHI_POOL_W_REQ_MS    = 56;
     SANDHI_POOL_W_REQ_ARENA = 64;
+    SANDHI_POOL_W_REC       = 72;
 }
-var SANDHI_POOL_WORKER_ARG_SIZE = 72;
+var SANDHI_POOL_WORKER_ARG_SIZE = 80;
 
 # 1 when this target's `chan_*` cannot hand an accepted connection from the
 # accept thread to a worker thread, so the pooled loops must serve inline.
@@ -3597,6 +3628,79 @@ fn _sandhi_server_pool_run_inline(sfd, fp, ctx, idle_ms, stop_ptr, opts): i64 {
     return 0;
 }
 
+# ── A pooled start's records (1.14.7) ──
+
+# The header of a pooled start's records: { refs, peer table }.
+enum SandhiPoolRecOff {
+    SANDHI_POOL_REC_REFS  = 0;
+    SANDHI_POOL_REC_PEERS = 8;
+    SANDHI_POOL_REC_SLOTS = 16;
+}
+
+# A pooled start's records, or 0 on OOM: one lib/freelist block holding a
+# reference count (1: the accept thread's), the peer table (0 until the start
+# sets one), `workers` start-up slots (zeroed: PENDING) and `workers` worker
+# arguments of `arg_size` bytes. The accept thread and each worker it starts
+# hold a reference, and whichever lets go last frees the block and its peer
+# table (`_sandhi_pool_rec_release`), so a stop waits for no worker: a worker
+# still serving keeps them until its connection ends.
+#
+# Through 1.14.6 the slots and arguments, the peer table and the accept state
+# came from the global heap, which has no free, at every start: 336 B a start
+# of a 4-worker pool, and 14,408 B with the per-peer cap at the defaults (128
+# workers, backlog 128). The handoff channel still does (lib/thread's
+# `chan_new`; stdlib ask 15).
+fn _sandhi_pool_rec_new(workers, arg_size): i64 {
+    var size = SANDHI_POOL_REC_SLOTS + workers * (8 + arg_size);
+    var rec = fl_alloc(size);
+    if (rec == 0) { return 0; }
+    memset(rec, 0, size);
+    store64(rec + SANDHI_POOL_REC_REFS, 1);
+    return rec;
+}
+
+# Worker `w`'s start-up slot in the records `rec`.
+fn _sandhi_pool_rec_slot(rec, w): i64 {
+    return rec + SANDHI_POOL_REC_SLOTS + w * 8;
+}
+
+# Worker `w`'s argument (`arg_size` bytes) in the records `rec` of a pool of
+# `workers`.
+fn _sandhi_pool_rec_arg(rec, workers, w, arg_size): i64 {
+    return rec + SANDHI_POOL_REC_SLOTS + workers * 8 + w * arg_size;
+}
+
+# Take a reference to the records `rec` for a worker about to be started.
+# Taken before the spawn, so a worker that exits at once cannot free them
+# under the accept thread.
+fn _sandhi_pool_rec_hold(rec): i64 {
+    atomic_fetch_add(rec + SANDHI_POOL_REC_REFS, 1);
+    return 0;
+}
+
+# Let go of a reference to the records `rec` (0: none). The last one frees
+# them and their peer table. A worker lets go as it exits, after its last use
+# of its slot, its argument and the peer table; the accept thread once it has
+# closed the channel, and once for each worker whose spawn failed.
+fn _sandhi_pool_rec_release(rec): i64 {
+    if (rec == 0) { return 0; }
+    if (atomic_fetch_add(rec + SANDHI_POOL_REC_REFS, 0 - 1) != 1) { return 0; }
+    _sandhi_peer_table_free(load64(rec + SANDHI_POOL_REC_PEERS));
+    fl_free(rec);
+    return 0;
+}
+
+# The accept thread's way out of a pooled loop: the handoff channel closed
+# first, so every worker's `chan_recv` returns 0 and it exits instead of
+# parking on a channel nobody will feed, then the listening socket, then its
+# reference to the start's records `rec`. Returns 0.
+fn _sandhi_server_pool_close(ch, sfd, rec): i64 {
+    chan_close(ch);
+    sock_close(sfd);
+    _sandhi_pool_rec_release(rec);
+    return 0;
+}
+
 # ── Pooled worker start-up (1.11.0; the handshake 1.11.1) ──
 
 # Spawns `_sandhi_server_spawn_worker` allows before it fails; -1 is no limit.
@@ -3623,8 +3727,8 @@ enum SandhiPoolStart {
 # 250 stop-restart cycles of a 128-worker pool reached vm.max_map_count, after
 # which no worker could start. A detached thread unmaps them itself on exit.
 # Each worker gives back its request buffer and arenas as it exits (see "A
-# serve loop's own buffers"); its argument and the pool's start-up slots stay
-# on the global heap, once per start.
+# serve loop's own buffers"), and its reference to the start's records (see
+# `_sandhi_pool_rec_new`, 1.14.7).
 fn _sandhi_server_spawn_worker(fp, arg): i64 {
     if (_sandhi_server_spawn_limit == 0) { return 0; }
     if (_sandhi_server_spawn_limit > 0) {
@@ -3666,6 +3770,14 @@ fn _sandhi_server_worker_oom(slot): i64 {
     sakshi_warn(msg, strlen(msg));
     if (slot != 0) { store64(slot, SANDHI_POOL_START_FAILED); }
     return 0;
+}
+
+# The same, then the worker's reference to its start's records `rec` let go,
+# after the report (the slot is in them). Returns 0, the worker's exit value.
+# 1.14.7
+fn _sandhi_server_worker_quit_oom(slot, rec): i64 {
+    _sandhi_server_worker_oom(slot);
+    return _sandhi_pool_rec_release(rec);
 }
 
 # Wait until every one of the `n` start-up slots at `st` has a report, or
@@ -3743,10 +3855,11 @@ fn _sandhi_server_pool_worker(arg): i64 {
     var max_req   = load64(arg + SANDHI_POOL_W_MAX_REQ);
     var req_ms    = load64(arg + SANDHI_POOL_W_REQ_MS);
     var arena_cap = load64(arg + SANDHI_POOL_W_REQ_ARENA);
+    var rec       = load64(arg + SANDHI_POOL_W_REC);       # 1.14.7
     # 1.14.1 — the worker's buffer and arenas are given back when it exits (see
     # "A serve loop's own buffers").
     var reqbuf  = _sandhi_server_reqbuf_new(max_req);
-    if (reqbuf == 0) { return _sandhi_server_worker_oom(slot); }   # 1.11.0: logged
+    if (reqbuf == 0) { return _sandhi_server_worker_quit_oom(slot, rec); }   # 1.11.0: logged
     # 1.9.6 — per-worker reject arena. Every refusal this loop can emit happens
     # BEFORE the user handler runs, so a consumer's own arena discipline cannot
     # reach it: an attacker who only ever gets 400/413/501 back was still growing
@@ -3756,7 +3869,7 @@ fn _sandhi_server_pool_worker(arg): i64 {
     var rarena = _sandhi_server_arena_take(SANDHI_SERVER_REJECT_ARENA_CAP);
     if (rarena == 0) {
         _sandhi_server_give_back(reqbuf, 0, 0);
-        return _sandhi_server_worker_oom(slot);
+        return _sandhi_server_worker_quit_oom(slot, rec);
     }
     # 1.9.7 — per-worker request arena, published into this thread's slot so
     # `sandhi_server_request_arena` (and therefore the router handler) can find
@@ -3767,7 +3880,7 @@ fn _sandhi_server_pool_worker(arg): i64 {
         harena = _sandhi_server_arena_take(arena_cap);
         if (harena == 0) {
             _sandhi_server_give_back(reqbuf, rarena, 0);
-            return _sandhi_server_worker_oom(slot);
+            return _sandhi_server_worker_quit_oom(slot, rec);
         }
         thread_local_set(_sandhi_req_arena_slot, harena);
     }
@@ -3776,7 +3889,7 @@ fn _sandhi_server_pool_worker(arg): i64 {
         var v = chan_recv(ch);
         if (v == 0) {                        # channel closed
             _sandhi_server_worker_give_back(reqbuf, rarena, harena);
-            return 0;
+            return _sandhi_pool_rec_release(rec);
         }
         _sandhi_server_serve_plain(fp, ctx, idle_ms, v - 1, reqbuf, max_req, rarena, harena, peers,
           _sandhi_server_request_deadline_ms(req_ms));
@@ -3853,6 +3966,17 @@ fn sandhi_server_run_pooled(addr, port, handler_fp, ctx, opts): i64 {
         return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_ALLOC, 0);
     }
 
+    # 1.14.7 — the start-up slots, the worker arguments and the peer table live
+    # in one block, freed by whichever thread lets go of it last (see
+    # `_sandhi_pool_rec_new`). Every way out below goes through
+    # `_sandhi_server_pool_close`.
+    var rec = _sandhi_pool_rec_new(workers, SANDHI_POOL_WORKER_ARG_SIZE);
+    if (rec == 0) {
+        chan_close(ch);
+        sock_close(sfd);
+        return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_ALLOC, 0);
+    }
+
     # 1.14.0 — the per-peer cap: room for every connection a worker serves, the
     # channel queues and the accept thread holds.
     var peer_cap = sandhi_server_options_get_max_conns_per_peer(opts);
@@ -3860,46 +3984,34 @@ fn sandhi_server_run_pooled(addr, port, handler_fp, ctx, opts): i64 {
     if (peer_cap > 0) {
         peers = _sandhi_peer_table_new(workers + backlog + 2);
         if (peers == 0) {
-            chan_close(ch);
-            sock_close(sfd);
+            _sandhi_server_pool_close(ch, sfd, rec);
             return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_ALLOC, 0);
         }
+        store64(rec + SANDHI_POOL_REC_PEERS, peers);
     }
 
-    # 1.11.1 — one start-up slot per worker, zeroed (PENDING).
-    var st = alloc_via(default_alloc(), workers * 8);
-    if (st == 0) {
-        chan_close(ch);
-        sock_close(sfd);
-        return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_ALLOC, 0);
-    }
-    var si = 0;
-    while (si < workers) { store64(st + si * 8, SANDHI_POOL_START_PENDING); si = si + 1; }
-
+    # 1.11.1 — one start-up slot per worker, PENDING until it reports.
     var started = 0;
     var w = 0;
     while (w < workers) {
-        var warg = alloc_via(default_alloc(), SANDHI_POOL_WORKER_ARG_SIZE);
-        if (warg == 0) {
-            # 1.10.10 — close the channel too, so the workers already spawned
-            # read 0 and exit. They parked on it for good.
-            chan_close(ch);
-            sock_close(sfd);
-            return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_ALLOC, 0);
-        }
+        var slot = _sandhi_pool_rec_slot(rec, w);
+        var warg = _sandhi_pool_rec_arg(rec, workers, w, SANDHI_POOL_WORKER_ARG_SIZE);
         store64(warg + SANDHI_POOL_W_CHAN, ch);
         store64(warg + SANDHI_POOL_W_FP, handler_fp);
         store64(warg + SANDHI_POOL_W_CTX, ctx);
         store64(warg + SANDHI_POOL_W_IDLE_MS, idle_ms);
-        store64(warg + SANDHI_POOL_W_START, st + w * 8);
+        store64(warg + SANDHI_POOL_W_START, slot);
         store64(warg + SANDHI_POOL_W_PEERS, peers);
         store64(warg + SANDHI_POOL_W_MAX_REQ, max_req);
         store64(warg + SANDHI_POOL_W_REQ_MS, req_ms);
         store64(warg + SANDHI_POOL_W_REQ_ARENA, arena_cap);
+        store64(warg + SANDHI_POOL_W_REC, rec);
+        _sandhi_pool_rec_hold(rec);
         if (_sandhi_server_spawn_worker(&_sandhi_server_pool_worker, warg) != 0) {
             started = started + 1;
         } else {
-            store64(st + w * 8, SANDHI_POOL_START_FAILED);
+            store64(slot, SANDHI_POOL_START_FAILED);
+            _sandhi_pool_rec_release(rec);      # no worker to let go of it
         }
         w = w + 1;
     }
@@ -3910,10 +4022,9 @@ fn sandhi_server_run_pooled(addr, port, handler_fp, ctx, opts): i64 {
     # threads started but none could allocate its buffers (1.11.1, which waits for
     # the workers' start-up reports instead of counting spawns). A short pool
     # serves on the workers that are ready, and says so in the log (sakshi WARN).
-    var ready = _sandhi_server_pool_await_start(st, workers);
+    var ready = _sandhi_server_pool_await_start(_sandhi_pool_rec_slot(rec, 0), workers);
     if (ready == 0) {
-        chan_close(ch);
-        sock_close(sfd);
+        _sandhi_server_pool_close(ch, sfd, rec);
         if (started == 0) {
             return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_THREAD, 0);
         }
@@ -3922,33 +4033,23 @@ fn sandhi_server_run_pooled(addr, port, handler_fp, ctx, opts): i64 {
     if (ready < workers) { _sandhi_server_pool_degraded(ready, workers); }
 
     # 1.9.8 — accept-failure state; see the accept-error policy block above.
-    var ast = _sandhi_accept_state_new();
-    if (ast == 0) {
-        chan_close(ch);
-        sock_close(sfd);
-        return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_ALLOC, 0);
-    }
+    # On the stack since 1.14.7.
+    var ast_rec[16];
+    var ast = &ast_rec;
+    _sandhi_accept_state_reset(ast);
 
     loop {
-        # 1.9.9 — cooperative stop. Same teardown ORDER as the fatal path
-        # below, and for the same reason: closing the handoff channel first
-        # makes every worker's `chan_recv` return 0, so they exit instead of
-        # parking on a channel nobody will ever feed again.
+        # 1.9.9 — cooperative stop, by the same way out as a fatal accept
+        # failure below.
         if (_sandhi_server_stop_requested(stop_ptr) == 1) {
-            chan_close(ch);
-            sock_close(sfd);
-            return 0;
+            return _sandhi_server_pool_close(ch, sfd, rec);
         }
         var cr_tag, cr = _sandhi_server_accept(sfd, stop_ptr);
         if (is_err_result(cr_tag) == 1) {
-            # 1.9.8: was no else branch (see sandhi_server_run_opts). On the
-            # way out, close the handoff channel BEFORE the listen fd so the
-            # workers' `chan_recv` returns 0 and they exit instead of parking
-            # on a channel nobody will ever feed again.
+            # 1.9.8: was no else branch (see sandhi_server_run_opts).
             var act = _sandhi_accept_step(ast, cr);
             if (act == SANDHI_ACCEPT_FATAL) {
-                chan_close(ch);
-                sock_close(sfd);
+                _sandhi_server_pool_close(ch, sfd, rec);
                 return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_ACCEPT, cr);
             }
             if (act == SANDHI_ACCEPT_BACKOFF) { sleep_ms(_sandhi_accept_state_delay(ast)); }
@@ -3957,9 +4058,7 @@ fn sandhi_server_run_pooled(addr, port, handler_fp, ctx, opts): i64 {
             if (_sandhi_peer_admit_fd(peers, cr, peer_cap) == 0) {
                 _sandhi_peer_refuse(cr, 1);
             } elif (_sandhi_server_handoff(ch, cr, stop_ptr, peers) == 0) {
-                chan_close(ch);         # 1.14.1: stopped while saturated
-                sock_close(sfd);
-                return 0;
+                return _sandhi_server_pool_close(ch, sfd, rec);   # 1.14.1: stopped while saturated
             }
         }
     }
@@ -4721,8 +4820,9 @@ fn sandhi_server_run_tls(addr, port, handler_fp, ctx, opts): i64 {
 # plaintext pool `sandhi_server_run_pooled` never touched sigil scratch and was
 # always safe at any `max_conns`.
 
-# Per-TLS-worker arg (104 bytes): { chan, fp, ctx, idle_ms, cert, cert_len, key,
-# key_len, start slot, peer table, max_req, request_ms, req_arena }.
+# Per-TLS-worker arg (112 bytes): { chan, fp, ctx, idle_ms, cert, cert_len, key,
+# key_len, start slot, peer table, max_req, request_ms, req_arena, the start's
+# records }.
 enum SandhiPoolTlsWorkerOff {
     SANDHI_POOL_TW_CHAN      = 0;
     SANDHI_POOL_TW_FP        = 8;
@@ -4737,8 +4837,9 @@ enum SandhiPoolTlsWorkerOff {
     SANDHI_POOL_TW_MAX_REQ   = 80;
     SANDHI_POOL_TW_REQ_MS    = 88;
     SANDHI_POOL_TW_REQ_ARENA = 96;
+    SANDHI_POOL_TW_REC       = 104;
 }
-var SANDHI_POOL_TLS_WORKER_ARG_SIZE = 104;
+var SANDHI_POOL_TLS_WORKER_ARG_SIZE = 112;
 
 # The TLS pool where it must run inline (see `_sandhi_server_pool_inline`). A
 # failure is recorded in the caller's `opts`. The cap, budget and request arena
@@ -4815,17 +4916,18 @@ fn _sandhi_server_pool_tls_worker(arg): i64 {
     var max_req   = load64(arg + SANDHI_POOL_TW_MAX_REQ);
     var req_ms    = load64(arg + SANDHI_POOL_TW_REQ_MS);
     var arena_cap = load64(arg + SANDHI_POOL_TW_REQ_ARENA);
+    var rec       = load64(arg + SANDHI_POOL_TW_REC);      # 1.14.7
     # 1.14.1 — the worker's buffer and arenas are given back when it exits (see
     # "A serve loop's own buffers").
     var reqbuf   = _sandhi_server_reqbuf_new(max_req);
-    if (reqbuf == 0) { return _sandhi_server_worker_oom(slot); }   # 1.11.0: logged
+    if (reqbuf == 0) { return _sandhi_server_worker_quit_oom(slot, rec); }   # 1.11.0: logged
     # 1.6.10 — per-worker arena, reset_via per connection. Worker ctxs are fully
     # independent, so each owns its own arena → no cross-worker reset race; RSS
     # stays flat per worker.
     var tarena = _sandhi_server_arena_take(SANDHI_SERVER_TLS_ARENA_CAP);
     if (tarena == 0) {
         _sandhi_server_give_back(reqbuf, 0, 0);
-        return _sandhi_server_worker_oom(slot);
+        return _sandhi_server_worker_quit_oom(slot, rec);
     }
     # 1.10.7 — the per-request arena `run_pooled_tls` has resolved since 1.9.7
     # but no TLS worker ever created: `sandhi_server_options_req_arena` was
@@ -4836,7 +4938,7 @@ fn _sandhi_server_pool_tls_worker(arg): i64 {
         harena = _sandhi_server_arena_take(arena_cap);
         if (harena == 0) {
             _sandhi_server_give_back(reqbuf, tarena, 0);
-            return _sandhi_server_worker_oom(slot);
+            return _sandhi_server_worker_quit_oom(slot, rec);
         }
         thread_local_set(_sandhi_req_arena_slot, harena);
     }
@@ -4845,7 +4947,7 @@ fn _sandhi_server_pool_tls_worker(arg): i64 {
         var v = chan_recv(ch);
         if (v == 0) {                        # channel closed
             _sandhi_server_worker_give_back(reqbuf, tarena, harena);
-            return 0;
+            return _sandhi_pool_rec_release(rec);
         }
         _sandhi_server_serve_tls(fp, ctx, idle_ms, v - 1, &creds, reqbuf, max_req,
           tarena, harena, peers, _sandhi_server_request_deadline_ms(req_ms));
@@ -4914,39 +5016,32 @@ fn sandhi_server_run_pooled_tls(addr, port, handler_fp, ctx, opts): i64 {
         return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_ALLOC, 0);
     }
 
+    # 1.14.7 — the start's records (see sandhi_server_run_pooled).
+    var rec = _sandhi_pool_rec_new(workers, SANDHI_POOL_TLS_WORKER_ARG_SIZE);
+    if (rec == 0) {
+        chan_close(ch);
+        sock_close(sfd);
+        return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_ALLOC, 0);
+    }
+
     # 1.14.0 — the per-peer cap (see sandhi_server_run_pooled).
     var peer_cap = sandhi_server_options_get_max_conns_per_peer(opts);
     var peers = 0;
     if (peer_cap > 0) {
         peers = _sandhi_peer_table_new(workers + backlog + 2);
         if (peers == 0) {
-            chan_close(ch);
-            sock_close(sfd);
+            _sandhi_server_pool_close(ch, sfd, rec);
             return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_ALLOC, 0);
         }
+        store64(rec + SANDHI_POOL_REC_PEERS, peers);
     }
 
-    # 1.11.1 — one start-up slot per worker, zeroed (PENDING).
-    var st = alloc_via(default_alloc(), workers * 8);
-    if (st == 0) {
-        chan_close(ch);
-        sock_close(sfd);
-        return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_ALLOC, 0);
-    }
-    var si = 0;
-    while (si < workers) { store64(st + si * 8, SANDHI_POOL_START_PENDING); si = si + 1; }
-
+    # 1.11.1 — one start-up slot per worker, PENDING until it reports.
     var started = 0;
     var w = 0;
     while (w < workers) {
-        var warg = alloc_via(default_alloc(), SANDHI_POOL_TLS_WORKER_ARG_SIZE);
-        if (warg == 0) {
-            # 1.10.10 — close the channel too, so the spawned workers exit (see
-            # sandhi_server_run_pooled).
-            chan_close(ch);
-            sock_close(sfd);
-            return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_ALLOC, 0);
-        }
+        var slot = _sandhi_pool_rec_slot(rec, w);
+        var warg = _sandhi_pool_rec_arg(rec, workers, w, SANDHI_POOL_TLS_WORKER_ARG_SIZE);
         store64(warg + SANDHI_POOL_TW_CHAN, ch);
         store64(warg + SANDHI_POOL_TW_FP, handler_fp);
         store64(warg + SANDHI_POOL_TW_CTX, ctx);
@@ -4955,29 +5050,28 @@ fn sandhi_server_run_pooled_tls(addr, port, handler_fp, ctx, opts): i64 {
         store64(warg + SANDHI_POOL_TW_CERT_LEN, cert_len);
         store64(warg + SANDHI_POOL_TW_KEY, key);
         store64(warg + SANDHI_POOL_TW_KEY_LEN, key_len);
-        store64(warg + SANDHI_POOL_TW_START, st + w * 8);
+        store64(warg + SANDHI_POOL_TW_START, slot);
         store64(warg + SANDHI_POOL_TW_PEERS, peers);
         store64(warg + SANDHI_POOL_TW_MAX_REQ, max_req);
         store64(warg + SANDHI_POOL_TW_REQ_MS, req_ms);
         store64(warg + SANDHI_POOL_TW_REQ_ARENA, arena_cap);
+        store64(warg + SANDHI_POOL_TW_REC, rec);
+        _sandhi_pool_rec_hold(rec);
         if (_sandhi_server_spawn_worker(&_sandhi_server_pool_tls_worker, warg) != 0) {
             started = started + 1;
         } else {
-            store64(st + w * 8, SANDHI_POOL_START_FAILED);
+            store64(slot, SANDHI_POOL_START_FAILED);
+            _sandhi_pool_rec_release(rec);      # no worker to let go of it
         }
         w = w + 1;
     }
 
-    # With no ready worker, the accept loop would fill a channel nothing reads and
-    # then park in chan_send with `backlog` connections accepted and unserved, so
-    # the start fails: THREAD when no thread could be created (1.11.0), ALLOC when
-    # threads started but none could allocate its buffers (1.11.1, which waits for
-    # the workers' start-up reports instead of counting spawns). A short pool
-    # serves on the workers that are ready, and says so in the log (sakshi WARN).
-    var ready = _sandhi_server_pool_await_start(st, workers);
+    # With no ready worker the start fails, as in sandhi_server_run_pooled:
+    # THREAD when no thread could be created, ALLOC when none could allocate its
+    # buffers. A short pool serves on the workers that are ready (sakshi WARN).
+    var ready = _sandhi_server_pool_await_start(_sandhi_pool_rec_slot(rec, 0), workers);
     if (ready == 0) {
-        chan_close(ch);
-        sock_close(sfd);
+        _sandhi_server_pool_close(ch, sfd, rec);
         if (started == 0) {
             return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_THREAD, 0);
         }
@@ -4986,31 +5080,23 @@ fn sandhi_server_run_pooled_tls(addr, port, handler_fp, ctx, opts): i64 {
     if (ready < workers) { _sandhi_server_pool_degraded(ready, workers); }
 
     # 1.9.8 — accept-failure state; see the accept-error policy block above.
-    var ast = _sandhi_accept_state_new();
-    if (ast == 0) {
-        chan_close(ch);
-        sock_close(sfd);
-        return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_ALLOC, 0);
-    }
+    # On the stack since 1.14.7.
+    var ast_rec[16];
+    var ast = &ast_rec;
+    _sandhi_accept_state_reset(ast);
 
     loop {
-        # 1.9.9 — cooperative stop. Same teardown ORDER as the fatal path
-        # below, and for the same reason: closing the handoff channel first
-        # makes every worker's `chan_recv` return 0, so they exit instead of
-        # parking on a channel nobody will ever feed again.
+        # 1.9.9 — cooperative stop, by the same way out as a fatal accept
+        # failure below.
         if (_sandhi_server_stop_requested(stop_ptr) == 1) {
-            chan_close(ch);
-            sock_close(sfd);
-            return 0;
+            return _sandhi_server_pool_close(ch, sfd, rec);
         }
         var cr_tag, cr = _sandhi_server_accept(sfd, stop_ptr);
         if (is_err_result(cr_tag) == 1) {
-            # 1.9.8: was no else branch (see sandhi_server_run_pooled) — same
-            # channel-then-socket close order so workers unpark and exit.
+            # 1.9.8: was no else branch (see sandhi_server_run_pooled).
             var act = _sandhi_accept_step(ast, cr);
             if (act == SANDHI_ACCEPT_FATAL) {
-                chan_close(ch);
-                sock_close(sfd);
+                _sandhi_server_pool_close(ch, sfd, rec);
                 return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_ACCEPT, cr);
             }
             if (act == SANDHI_ACCEPT_BACKOFF) { sleep_ms(_sandhi_accept_state_delay(ast)); }
@@ -5019,9 +5105,7 @@ fn sandhi_server_run_pooled_tls(addr, port, handler_fp, ctx, opts): i64 {
             if (_sandhi_peer_admit_fd(peers, cr, peer_cap) == 0) {
                 _sandhi_peer_refuse(cr, 0);
             } elif (_sandhi_server_handoff(ch, cr, stop_ptr, peers) == 0) {
-                chan_close(ch);         # 1.14.1: stopped while saturated
-                sock_close(sfd);
-                return 0;
+                return _sandhi_server_pool_close(ch, sfd, rec);   # 1.14.1: stopped while saturated
             }
         }
     }

@@ -278,10 +278,11 @@ fn test_mdns_matcher_live() {
 # option still fails, and is logged once. The shared row is Linux's case:
 # Windows' sock_reuse is SO_EXCLUSIVEADDRUSE, and the macOS skip dates from
 # the wildcard RX of 1.14.5, which XNU refused beside a holder without
-# SO_REUSEPORT (mDNSResponder sets it). The exclusive row runs everywhere,
-# its holder on the address the RX binds (the group; INADDR_ANY on Windows):
-# XNU lets a SO_REUSEADDR socket bind a specific address beside a wildcard
-# holder, so a wildcard holder refuses the group-bound RX only on Linux.
+# SO_REUSEPORT (mDNSResponder sets it); roadmap 1.14.8 runs it on macOS.
+# The exclusive row runs everywhere, its holder on the address the RX binds
+# (the group; INADDR_ANY on Windows): XNU lets a SO_REUSEADDR socket bind a
+# specific address beside a wildcard holder, so a wildcard holder refuses the
+# group-bound RX only on Linux.
 fn test_mdns_bind_shared() {
     #ifdef CYRIUS_TARGET_WIN
     assert_eq(1, 1, "mdns/bind: no SO_REUSEADDR-only holder on Windows — skipped");
