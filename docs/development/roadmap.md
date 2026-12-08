@@ -45,6 +45,31 @@ is currently **cyrius 6.7.18** (since 1.14.0; the full trail is in `state.md`).
   tool discovery (many small calls) is the motivating use. Settle partial failure,
   notification-vs-request mixing and ordering in the proposal before coding.
   [Proposal](proposals/2026-06-23-json-merge-patch-and-rpc-batch.md).
+- **1.14.2 — what the 1.14.1 wrap-up left undone** (the 1.14.1 release was closed before
+  these; do them before the batch work lands on top):
+  - **Re-review the last 1.14.1 fix round** (`src/http/pool.cyr` `_sandhi_pool_conn_dead`;
+    `src/http/h2/dispatch.cyr` `_sandhi_http_auto_once_a`). Every earlier fix round of the
+    audit was reviewed again by a finder with an independent reproducer and a skeptic; the
+    last one (R13-TLSREAD-1: an idle pooled TLS conn whose socket is readable is closed at
+    take; R13-CROSS-1: a promotion that fails `SANDHI_ERR_DISCOVERY` returns at once) was
+    not. Check the take against every reader of idle conns (`_sandhi_pool_has_idle` stays
+    time-only by decision), a late TLS 1.3 ticket or key update on an idle conn (one extra
+    handshake; on libssl the promotion's donated conn can meet one), and the early return
+    against the `_retry` verbs and `total_ms`. Review in the same pass the text written
+    after the last review: the R13-CROSS-2 libssl qualifiers in `docs/guides/tls-policy.md`
+    and `docs/guides/http2-manual.md`, stdlib asks 6 and 12, and the CHANGELOG [1.14.1],
+    `state.md` and README entries against the code and the counts.
+  - **A row for a body sent after a HEAD's head on a pooled TLS conn**
+    (`tests/client.tcyr`). R13-TLSREAD-1's third case (the leftover body read as the next
+    GET's answer, PROTOCOL) is covered by the same readable-socket check, but no row pins
+    it; the round-14 fix added rows for the unsolicited 408 and the POST only.
+  - **The forking test suites do not build for agnos** (`tests/*.tcyr`; noticed in the
+    1.14.1 review, not a library defect). `cyrius build --agnos` refuses sandhi, h2, rpc,
+    server, client, h2_live and stream: their fork helpers call `sys_waitpid` with three
+    arguments (one on agnos), and client also calls `sys_unlink` with one (two on agnos).
+    alloc and discovery build. CI does not build the suites for agnos, so nothing gates
+    it; guard the helpers with `#ifdef CYRIUS_TARGET_AGNOS` (or skip the forking rows
+    there) if the suites should cross-build for every target the library does.
 - **JSON Merge Patch (RFC 7396)** (`src/rpc/json.cyr`): recursive object merge,
   `null` deletes a member. Same proposal; ships separately.
 - **TLS ALPN protocols beyond `http/1.1` + `h2`** (`src/http/conn.cyr` ALPN wire

@@ -1056,8 +1056,9 @@ list this replaced predated every adoption below.
 ## Next
 
 **1.14.x is open** at 1.14.1 (the P(-1) audit and repair sweep; 1.14.0 took the pin to
-6.7.18 and the eight consumer-filed defects of 2026-11-02 – 11-17). **Next: 1.14.2, JSON-RPC
-2.0 batch**, then the rest of 1.14.x (1.14.5 carries the audit's narrowed remainders). Twelve
+6.7.18 and the eight consumer-filed defects of 2026-11-02 – 11-17). **Next: 1.14.2**: first what the 1.14.1
+wrap-up left undone (a review of its last fix round and release text, one test row, the
+forking suites' agnos build; see the roadmap), then JSON-RPC 2.0 batch, then the rest of 1.14.x (1.14.5 carries the audit's narrowed remainders). Twelve
 stdlib asks from the audit are open upstream. No other sandhi defect is open; pramana's static-data advisory is open as an upstream item (the `.bss` is
 the stdlib's, `lib/tls.cyr` / sigil). sandhi's TLS server inherits 6.7.16's recorded
 CYRIUS-2026-0037 (P3, the TLS 1.3 server's key-share scan) until a cyrius release fixes it.

@@ -704,6 +704,9 @@ found beside them:
 
 ### Not fixed here
 
+- **Undone at the 1.14.1 wrap-up, roadmap 1.14.2:** a review of the last fix round
+  (R13-TLSREAD-1, R13-CROSS-1) and of the release text written after it; a row for a body
+  sent after a HEAD's head on a pooled TLS conn; the forking test suites' agnos build.
 - **Twelve stdlib verbs** sandhi must not reimplement, filed together as
   [`issues/2026-12-07-stdlib-asks-from-the-1-14-1-audit.md`](docs/development/issues/2026-12-07-stdlib-asks-from-the-1-14-1-audit.md):
   a Windows DNS lookup with a deadline (S4-25: `total_ms` does not bound DNS there);
