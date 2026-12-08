@@ -1,47 +1,52 @@
 # sandhi/discovery/local — mDNS / link-local resolver (RFC 6762).
 #
-# Resolves `<name>.local` over IPv4 mDNS (224.0.0.251:5353). Both resolver
-# flavours use the TWO-SOCKET receive split (1.5.5 for the opt-in QM, 1.6.12 for
-# the default QU): an UNCONNECTED, group-joined RX socket sees the answer from
-# ANY source, dodging the Linux connect()-source-filter that makes a single
-# connect()ed socket drop every reply (the answer arrives from the responder's
-# own unicast IP, not the group — the 1.5.4 bug).
+# Resolves `<name>.local` over IPv4 mDNS (224.0.0.251:5353).
 #
-#   - Default (QU — `sandhi_discovery_local_resolver`): sets the QU bit (RFC 6762
-#     §5.4 — request a unicast answer to our source port) and binds the TX to
-#     5353, so the unicast reply lands on the RX's port (the connect()-filter on
-#     the TX rejects it — source != group — so it falls to the unconnected RX);
-#     the group-join means it ALSO catches a multicast answer.
-#   - Opt-in (QM — `sandhi_discovery_local_mc_resolver`, 1.5.5): plain-IN query;
-#     the responder multicasts its answer to the group, caught on the RX. Its TX
-#     is bound to 5353 too (1.14.1): a query from any other port is a legacy
-#     one (§6.7), which a responder answers by unicast to that port — where the
-#     TX, closed right after sending, never read it.
+#   - Default (`sandhi_discovery_local_resolver`, one-shot since 1.14.6): an RFC
+#     6762 §5.1 one-shot query from an ephemeral port, on one unconnected socket
+#     that sends to the group and reads the reply. A query from a port other than
+#     5353 is a legacy one, which a responder answers by unicast to that port,
+#     repeating the query's ID and question (§6.7, §18.1); the ID is random and a
+#     reply must carry it. Nothing binds 5353, so a lookup never takes a datagram
+#     meant for the host's own responder (avahi-daemon, systemd-resolved), and two
+#     lookups at once each read their own reply. On Windows, whose lib/net has no
+#     sendto, it keeps the QU query of 1.6.12-1.14.5: the QU bit (§5.4) from a
+#     socket bound to 5353, read on a second, unconnected socket bound there too.
+#   - Opt-in (QM — `sandhi_discovery_local_mc_resolver`, 1.5.5): a plain-IN query
+#     from 5353, for responders that multicast their answer to the group instead.
+#     Its receive socket is bound to the group address (1.14.6; INADDR_ANY on
+#     Windows, which cannot bind one), so only datagrams sent to the group reach
+#     it: never a unicast one to this host's 5353, and every lookup bound there
+#     sees each multicast answer.
 #
-# Both bounded by a 500 ms deadline (each read's SO_RCVTIMEO armed with what is
-# left of it) so a missing responder doesn't hang the chain; a read or send a
-# signal interrupts is made again within it (1.14.1). Query ID = 0 (RFC 6762
-# §18.1 — responses carry ID 0; match by name).
-# QTYPE = A. IP_MULTICAST_TTL for the outgoing query is 255 (RFC 6762 §11;
-# link-scope is enforced by the group address, not the TTL).
+# A query that needs a socket bound to 5353 (QM, and QU on Windows) uses two
+# sockets: the answer comes from the responder's own address, not the group's,
+# and a socket connected to the group drops it (Linux source filter: the 1.5.4
+# bug). The receive socket is unconnected and joined to the group; the send
+# socket is connected to the group and closed once the query has gone.
+#
+# Each lookup is bounded by a 500 ms deadline (each read's SO_RCVTIMEO armed
+# with what is left of it) so a missing responder doesn't hang the chain; a
+# read or send a signal interrupts is made again within it (1.14.1). QTYPE =
+# A. IP_MULTICAST_TTL for the outgoing query is 255 (RFC 6762 §11; link-scope
+# is enforced by the group address, not the TTL).
 #
 # Matching (1.14.1): a datagram answers only when it is a response (QR=1,
 # opcode 0, rcode 0) carrying an A record whose owner is the name asked for,
-# or a CNAME target reached from it; its question section, which a response
-# should not have (§6), is skipped rather than required. Through 1.14.0 the
-# unicast DNS parser judged each datagram against the question in the
-# datagram itself, so another host's Known-Answer query (QR=0, a question and
-# its cached answer) for a different name came back as this name's address,
-# while a conformant answer (no question) was refused. The parse allocates
-# nothing (its scratch is on the stack): through 1.14.0 every datagram's
-# parse cost global heap, about 63 KB for a crafted one.
+# or a CNAME target reached from it; its question section is skipped rather
+# than required (a multicast answer has none, a legacy one repeats it).
+# Through 1.14.0 the unicast DNS parser judged each datagram against the
+# question in the datagram itself, so another host's Known-Answer query (QR=0,
+# a question and its cached answer) for a different name came back as this
+# name's address, while a conformant answer (no question) was refused. The
+# parse allocates nothing (its scratch is on the stack): through 1.14.0 every
+# datagram's parse cost global heap, about 63 KB for a crafted one.
 #
-# Sharing 5353 (1.14.1): both sockets set SO_REUSEADDR as well as
-# SO_REUSEPORT, so they bind beside a resident responder (avahi-daemon,
-# systemd-resolved) that set only SO_REUSEADDR; through 1.14.0 that bind
-# failed and every lookup missed in 0 ms. A bind that still fails logs one
-# sakshi WARN, the first time, so "cannot listen" is told apart from "no
-# answer".
+# Sharing 5353 (1.14.1): a socket bound there sets SO_REUSEADDR as well as
+# SO_REUSEPORT, so it binds beside a resident responder that set only
+# SO_REUSEADDR; through 1.14.0 that bind failed and every lookup missed in
+# 0 ms. A bind that still fails logs one sakshi WARN, the first time, so
+# "cannot listen" is told apart from "no answer".
 #
 # Reference: RFC 6762 (Multicast DNS). RFC 6763 (DNS-SD service-by-type
 # browsing) is a distinct feature class; this is a `<name>.local` name resolver
@@ -153,7 +158,7 @@ fn _sandhi_discovery_local_ctx_new_a(a): i64 {
 }
 
 # ================================================================
-# Two-socket mDNS receive (the 1.5.4 bug fix) — shared by QU + QM
+# Two-socket mDNS receive (the 1.5.4 bug fix) — QM, and QU on Windows
 # ================================================================
 # CRITICAL DESIGN NOTE (the 1.5.4 bug, fixed here): you CANNOT use one
 # `connect()`ed UDP socket for both send and receive. On Linux, connect()
@@ -163,15 +168,14 @@ fn _sandhi_discovery_local_ctx_new_a(a): i64 {
 #   - RX socket: UNCONNECTED, bound to 5353 + SO_REUSEADDR + SO_REUSEPORT +
 #     group-joined. `sock_recv` (sys_read) on an unconnected bound socket
 #     delivers the next datagram from ANY source — so it sees the answer.
+#     Bound to the group address, except on Windows (1.14.6).
 #   - TX socket: connected to the group, used only to send the query
 #     (sys_write needs a connected socket), bound to 5353 the same way.
-# 1.6.12 extends this to the default QU resolver: for a QU query the answer
-# is UNICAST to the query's source port, so the TX is bound to 5353 (the RX
-# port) — the reply lands on 5353 where the unconnected RX listens; the
-# connected TX's source-filter rejects it (source != group), so it falls to
-# RX. Loopback live tests (tests/sandhi.tcyr discovery/local/mc_qm +
-# qu_unicast) exercise both RX paths end-to-end so this can't silently
-# regress again.
+# The QU query on Windows (1.6.12) is answered by unicast to its source port,
+# 5353, where the RX (bound to INADDR_ANY there) listens; the connected TX's
+# source filter rejects the reply (source != group), so it falls to RX. The
+# loopback live rows (tests/sandhi.tcyr discovery/local/mc_qm + qu_unicast)
+# exercise both RX paths end-to-end so this can't silently regress again.
 
 # Let `fd` share its port with the host's mDNS responder: SO_REUSEADDR (what
 # avahi-daemon and systemd-resolved set; not on Windows, where the stdlib's
@@ -196,16 +200,27 @@ fn _sandhi_local_bind_failed(port): i64 {
 }
 
 # Open the RX (receive) socket: unconnected, SO_REUSEADDR + SO_REUSEPORT,
-# bound to `port`, joined to `group` on interface `iface` (0 = INADDR_ANY =
-# default iface). Parametrized so the loopback live test can drive the exact
-# same code on an isolated group/port over the loopback interface. Returns the
-# fd, or -1 on any failure (incl. AGNOS, where the net multicast helpers
-# return -1).
+# bound to `group`:`port`, joined to `group` on interface `iface` (0 =
+# INADDR_ANY = default iface). Parametrized so the loopback live test can drive
+# the exact same code on an isolated group/port over the loopback interface.
+# Returns the fd, or -1 on any failure (incl. AGNOS, where the net multicast
+# helpers return -1).
+#
+# 1.14.6 — bound to the group address, so the kernel hands it only datagrams
+# sent to the group. Bound to INADDR_ANY, it was one more socket on the host's
+# 5353 for a unicast datagram (a legacy query or a QU answer for the resident
+# responder) to be delivered to instead of the responder's, for as long as a
+# lookup waited. Windows cannot bind a multicast address, and its QU lookup
+# reads a unicast answer here, so it binds INADDR_ANY as before.
 fn _sandhi_local_mc_rx_open(group, port, iface): i64 {
     var fd_tag, fd = udp_socket();
     if (is_err_result(fd_tag) == 1) { return 0 - 1; }
     if (_sandhi_local_share_port(fd) < 0) { sock_close(fd); return 0 - 1; }
-    if (is_err_result(sock_bind(fd, 0, port)) == 1) {
+    var baddr = group;
+    #ifdef CYRIUS_TARGET_WIN
+    baddr = 0;
+    #endif
+    if (is_err_result(sock_bind(fd, baddr, port)) == 1) {
         sock_close(fd);
         _sandhi_local_bind_failed(port);
         return 0 - 1;
@@ -365,6 +380,13 @@ fn _sandhi_local_mc_recv_for(a, fd, qname): i64 {
 # so a datagram that was not the answer, late in the window, let the lookup
 # run up to 500 ms past it.
 fn _sandhi_local_mc_recv_for_tmo(a, fd, qname, tmo_ms): i64 {
+    return _sandhi_local_recv_for_id_tmo(fd, qname, 0 - 1, tmo_ms);
+}
+
+# `_sandhi_local_mc_recv_for_tmo`, and when `id` is not -1 a datagram whose
+# header ID is not `id` answers nothing (it is one of the 8): a legacy answer
+# repeats its query's ID (RFC 6762 §18.1). 1.14.6
+fn _sandhi_local_recv_for_id_tmo(fd, qname, id, tmo_ms): i64 {
     var want[256];
     var wp = 0;
     var wlen = 0;
@@ -385,7 +407,12 @@ fn _sandhi_local_mc_recv_for_tmo(a, fd, qname, tmo_ms): i64 {
             if (rlen != _SANDHI_RESOLVE_EINTR) { return 0; }
         } else {
             seen = seen + 1;
-            if (rlen > 0) {
+            var mine = 1;
+            if (id >= 0) {
+                if (rlen < 2) { mine = 0; }
+                elif (((load8(&rbuf) << 8) | load8(&rbuf + 1)) != id) { mine = 0; }
+            }
+            if (rlen > 0 && mine == 1) {
                 var got = _sandhi_local_mdns_answer(&rbuf, rlen, wp, wlen);
                 if (got != (0 - 1)) { return got; }
             }
@@ -402,20 +429,24 @@ fn _sandhi_local_mc_recv_match(a, fd, expected_id): i64 {
     return _sandhi_local_mc_recv_for(a, fd, 0);
 }
 
-# 1.6.12 — shared two-socket mDNS query. RX is UNCONNECTED (bound 5353 +
+# 224.0.0.251, the mDNS group, packed as sock_bind and sock_connect take it.
+fn _sandhi_local_group(): i64 {
+    return 224 | (251 << 24);
+}
+
+# 1.6.12 — shared two-socket mDNS query, for QM and for QU on Windows. RX is
+# UNCONNECTED (bound to the group's 5353, or INADDR_ANY's on Windows, +
 # SO_REUSEADDR + SO_REUSEPORT + group-joined) so it sees the answer from ANY
 # source; TX is connected to the group, send-only (sock_send/sys_write needs a
 # connected socket). `qclass_hi` picks QU (0x80 — request a unicast answer) or
 # QM (0x00 — responder multicasts). `tx_port` binds the TX source port: 5353
 # (alongside RX) so a QU reply lands on RX's port and a QM query is not a
-# legacy one (both resolvers pass 5353 since 1.14.1); 0 = ephemeral. id=0 per
+# legacy one (both callers pass 5353 since 1.14.1); 0 = ephemeral. id=0 per
 # RFC 6762 §18.1. Returns the IPv4 address, or 0 on miss / OOM / unsupported
 # (AGNOS → rx_open -1).
 fn _sandhi_local_query_2sock_a(a, name, qclass_hi, tx_port): i64 {
     if (name == 0) { return 0; }
-    if (_SANDHI_MDNS_GROUP == 0) {
-        _SANDHI_MDNS_GROUP = 224 | (0 << 8) | (0 << 16) | (251 << 24);
-    }
+    if (_SANDHI_MDNS_GROUP == 0) { _SANDHI_MDNS_GROUP = _sandhi_local_group(); }
     var qname = _sandhi_local_qname_a(a, name);
     if (qname == 0) { return 0; }
     var qbuf[512];
@@ -455,18 +486,75 @@ fn _sandhi_local_query_2sock_a(a, name, qclass_hi, tx_port): i64 {
 }
 
 # ================================================================
-# Default (QU) resolver
+# Default resolver — one-shot query (RFC 6762 §5.1), 1.14.6
 # ================================================================
 
-# Issue a QU mDNS query (request a unicast answer), allocating scratch into `a`.
-# 1.6.12: was a single connect()ed socket that source-filtered out the
-# responder's unicast reply (the 1.5.4 bug) AND used a random TXID that mDNS
-# responses (ID=0) never matched. Now routes through the two-socket helper with
-# the QU bit + TX bound to 5353, so the unicast reply lands on the unconnected
-# RX; the group-join also catches a multicast answer. Returns the IPv4 address
-# or 0 on any failure / OOM.
+# Open an unconnected UDP socket on an ephemeral port and send the query
+# `q` (`qlen` bytes) from it to `group`:`port`, out of interface `iface`
+# (0 = the kernel's default) with a multicast TTL of 255: the socket, or -1.
+# A send a signal interrupts is made again until `until_ms` (clock_now_ms
+# scale). The socket is left unconnected because the answer comes from the
+# responder's own address. The send is lib/syscalls' sendto, through the
+# stdlib's sockaddr layout (lib/net has no public sendto; on Windows and
+# agnos sys_sendto declines, and this returns -1).
+fn _sandhi_local_oneshot_open(group, port, iface, q, qlen, until_ms): i64 {
+    var fd_tag, fd = udp_socket();
+    if (is_err_result(fd_tag) == 1) { return 0 - 1; }
+    net_set_multicast_ttl(fd, _SANDHI_MDNS_MC_TTL);
+    if (iface != 0) { net_set_multicast_if(fd, iface); }
+    var sa[16];
+    _net_sa4_fill(&sa, group, port);
+    loop {
+        var n = sys_sendto(fd, q, qlen, 0, &sa, 16);
+        if (n == qlen) { return fd; }
+        if (n != 0 - _SANDHI_RESOLVE_EINTR || clock_now_ms() >= until_ms) {
+            sock_close(fd);
+            return 0 - 1;
+        }
+    }
+    return 0 - 1;
+}
+
+# Ask `group`:`port` for `name`'s A record with a one-shot query, out of
+# interface `iface` (0 = the default), and read the legacy unicast answer on the
+# query's own socket within the 500 ms deadline: the IPv4 address, or 0 on a
+# miss, OOM (the query name is built in `a`) or no entropy for the query's ID
+# (fail closed, as the DNS lookups are). The ID is random, plain-IN class.
+# Parametrized so the loopback live rows drive this exact code.
+fn _sandhi_local_oneshot_at_a(a, name, group, port, iface): i64 {
+    if (name == 0) { return 0; }
+    var qname = _sandhi_local_qname_a(a, name);
+    if (qname == 0) { return 0; }
+    var id = _sandhi_resolve_random_u16();
+    if (id < 0) { return 0; }
+    var qbuf[512];
+    var qlen = _sandhi_local_build_query_cls(id, qname, &qbuf, 0x00);
+    if (qlen < 0) { return 0; }
+    var until = clock_now_ms() + _SANDHI_MDNS_TIMEOUT_MS;
+    var fd = _sandhi_local_oneshot_open(group, port, iface, &qbuf, qlen, until);
+    if (fd < 0) { return 0; }
+    var ip = _sandhi_local_recv_for_id_tmo(fd, qname, id, until - clock_now_ms());
+    sock_close(fd);
+    return ip;
+}
+
+# The default resolver's query, allocating scratch into `a`: the IPv4 address
+# or 0 on any failure / OOM. A one-shot query (above) since 1.14.6; on Windows
+# the QU query (the QU bit from 5353, two sockets), which it was from 1.6.12.
+#
+# 1.14.6 — the QU query bound two sockets to 5353 beside the host's responder.
+# With SO_REUSEADDR the kernel could deliver a unicast datagram meant for
+# avahi-daemon or systemd-resolved to the lookup's socket during its 500 ms,
+# and two lookups at once (two threads of one process) shared a SO_REUSEPORT
+# group on 5353, so the unicast answer reached one of them and the other
+# missed. A one-shot query's answer comes to its own ephemeral port.
 fn _sandhi_local_query_a(a, name): i64 {
+    #ifdef CYRIUS_TARGET_WIN
     return _sandhi_local_query_2sock_a(a, name, 0x80, _SANDHI_MDNS_PORT);
+    #endif
+    #ifndef CYRIUS_TARGET_WIN
+    return _sandhi_local_oneshot_at_a(a, name, _sandhi_local_group(), _SANDHI_MDNS_PORT, 0);
+    #endif
 }
 
 fn _sandhi_local_query(name): i64 {
@@ -501,7 +589,9 @@ fn _sandhi_local_lookup(ctx, name): i64 {
     return _sandhi_local_service_a(a, name, ip);
 }
 
-# Build the mDNS resolver backed by `a`. Both the resolver wrapper and
+# Build the mDNS resolver backed by `a`: a one-shot query per lookup (QU on
+# Windows; see the module header), chained after which the QM resolver catches
+# a responder that answers only by multicast. Both the resolver wrapper and
 # its ctx are allocated from `a`, and the lookup callback routes every
 # lookup's allocations (the query name and the returned service) there
 # too: `a` must outlive the resolver and must not be reset while the
@@ -517,12 +607,11 @@ fn sandhi_discovery_local_resolver(): i64 {
     return sandhi_discovery_local_resolver_a(default_alloc());
 }
 
-# 1 where IPv4 multicast setsockopt is available (Linux/macOS), 0 on AGNOS.
-# 1.6.12: the default resolver now joins the multicast group (two-socket
-# receive — the 1.5.4 connect()-filter fix), so it shares the QM resolver's
-# AGNOS limitation; report unavailable there (it would always miss). Linux/macOS
-# unchanged (1, wired since 0.9.3). A port that cannot be bound at lookup
-# time is logged (see the module header), not reported here.
+# 1 where the default resolver can query (Linux, macOS, Windows), 0 on AGNOS,
+# where it would always miss: its one-shot send (sendto) and the QU path's
+# multicast join both decline there (1.6.12 reported 0 for the join; 1.14.6
+# for the send). A port that cannot be bound at lookup time (Windows' QU) is
+# logged (see the module header), not reported here.
 fn sandhi_discovery_local_available(): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
     return 0;

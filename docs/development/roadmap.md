@@ -6,8 +6,11 @@
 > [`proposals/`](proposals/README.md); bugs + consumer-coordination in
 > [`issues/`](issues/README.md). When an item ships it moves out of this file
 > (into the CHANGELOG), so everything here is still to-do. Last swept clean of
-> completed work on **2026-12-08** at 1.14.5, six of the 1.14.1 audit's remainders (the
-> maintainer's call: the three larger ones are 1.14.6-1.14.8). 1.14.4 shipped a caller's
+> completed work on **2026-12-08** at 1.14.6: the default mDNS lookup is a one-shot query
+> from an ephemeral port (Windows keeps the QU query until lib/net has `sendto` there, under
+> *Blocked on another repo*). 1.14.5 shipped six of the 1.14.1 audit's remainders (the
+> maintainer's call); of the larger ones, `run_async` cooperative I/O waits on a stdlib verb,
+> under *Blocked on another repo*, and took no number. 1.14.4 shipped a caller's
 > own TLS ALPN list on a raw connection (`sandhi_conn_open_alpn`), the line's last proposal
 > item. 1.14.3 shipped JSON
 > Merge Patch (RFC 7396) and held JSON-RPC batch for a consumer ask: MCP, its motivating use,
@@ -44,24 +47,13 @@ is currently **cyrius 6.7.18** (since 1.14.0; the full trail is in `state.md`).
 
 ## 1.14.x — Proposals: RPC and TLS surface
 
-1.14.5 shipped six of the 1.14.1 audit's narrowed remainders; the three larger ones follow,
-one per patch, in this order (provisional, may slip). The finding ids are the CHANGELOG
+1.14.5 shipped six of the 1.14.1 audit's narrowed remainders and 1.14.6 the mDNS one; the
+last larger one follows (provisional, may slip). `run_async` cooperative I/O (S2-06) needs a
+stdlib verb and is under *Blocked on another repo*: a blocked item takes no number here and
+lands on whatever line is open once its verb ships. The finding ids are the CHANGELOG
 [1.14.1] ones.
 
-- **1.14.6 — `run_async` cooperative per-connection I/O** (`src/server/mod.cyr`; S2-06, P2). Each
-  connection's budget now starts at accept, so a batch of slow clients costs about one
-  `request_ms`, not one each; but reads and writes still block inside the batch, so one
-  slow client holds the loop for up to `request_ms` (a refused one for the 1 s drain, a
-  non-reading one for `idle_ms`). Park non-blocking reads and writes on the runtime's
-  epoll fd with a per-task timer.
-- **1.14.7 — mDNS lookups bind 5353 beside the resident responder** (`src/discovery/local.cyr`;
-  found by the 1.14.1 review). With `SO_REUSEADDR` the kernel may hand a unicast datagram
-  meant for avahi / systemd-resolved to sandhi's socket during its 500 ms window, and two
-  QU lookups run at once from two threads of one process share a `SO_REUSEPORT` group on
-  5353, so a unicast reply reaches only one of them and the other misses (since 1.6.12).
-  Weigh one-shot queries from an ephemeral port (RFC 6762 §5.1, answered by unicast)
-  against the QU/QM behaviour the rows pin.
-- **1.14.8 — Pooled servers keep their per-start records** (`src/server/mod.cyr`; the remainder of
+- **1.14.7 — Pooled servers keep their per-start records** (`src/server/mod.cyr`; the remainder of
   the 1.14.1 review's SERVER-1, P3). Since 1.14.1 every serve loop gives its request buffer
   and arenas back, but `run_pooled` and `run_pooled_tls` still take, on each start, their
   start slots (8 B a worker), worker args (72 or 104 B each), the handoff channel, the peer
@@ -199,7 +191,7 @@ move a sandhi pin.
 ## Blocked on another repo (no line until it moves)
 
 - **Stdlib asks from the 1.14.1 audit** ([`issues/2026-12-07-stdlib-asks-from-the-1-14-1-audit.md`](issues/2026-12-07-stdlib-asks-from-the-1-14-1-audit.md)).
-  Twelve stdlib verbs sandhi must not reimplement: a DNS lookup with a deadline on Windows
+  Fourteen stdlib verbs sandhi must not reimplement: a DNS lookup with a deadline on Windows
   (`total_ms` does not bound DNS there, S4-25); `net_conf_scan` / `net_is_localhost` public,
   with an IPv6 nameserver mode, and an IPv6 text parser (sandhi calls the private scanners
   and carries its own IPv6 scan and parser meanwhile); a timed lock or trylock (the h2
@@ -217,8 +209,28 @@ move a sandhi pin.
   CONNECT); a hashmap lookup
   that returns the stored key (the h2 pool calls the private `_map_lookup` meanwhile); and a
   TLS write that fails without losing the alert the peer sent before resetting (a TLS 1.3
-  client-certificate refusal then reads TLS, not CONNECT). Each takes a patch on the open
-  line once its cyrius release ships.
+  client-certificate refusal then reads TLS, not CONNECT); a park with a deadline in
+  `lib/async.cyr` (ask 13, below); and a public `sendto` on every target (ask 14, below).
+  Each takes a patch on the open line once its cyrius release ships.
+- **`run_async` cooperative per-connection I/O** (`src/server/mod.cyr`; audit S2-06, P2;
+  stdlib ask 13). Each connection's budget starts at accept (1.14.1), so a batch of slow
+  clients costs about one `request_ms`, not one each; but reads and writes still block inside
+  the batch, so one slow client holds the loop for up to `request_ms` (a refused one for the
+  1 s drain, one that does not read its response for `idle_ms`). The fix parks each
+  connection's non-blocking request read, refusal writes and drain on the runtime with its own
+  `idle_ms` / `request_ms` timer. lib/async at 6.7.18 has no such timer: a parked task wakes
+  only when its fd fires, `async_with_timeout` retires its task and spawns a sentinel per call
+  (so an inactivity timer re-armed per read grows the batch), an `async_interval` tick delays
+  the batch's end by up to a period, and on Windows and agnos a task cannot park on a socket at
+  all. Takes a patch on the open line once a cyrius release has a park with a deadline;
+  Windows and agnos keep the blocking path until their peers can park.
+- **The Windows mDNS lookup without 5353** (`src/discovery/local.cyr`; stdlib ask 14). Since
+  1.14.6 the default mDNS resolver sends a one-shot query from an ephemeral port, except on
+  Windows, where lib/net has no `sendto`: there it keeps the QU query from 5353, so a unicast
+  datagram meant for the host's responder can reach the lookup's socket, and two lookups at
+  once share the port and one can miss the other's answer. Takes a patch on the open line once
+  a cyrius release has `sock_sendto` on Windows (and sandhi then drops `sys_sendto` and the
+  private `_net_sa4_fill` it uses on Linux and macOS).
 - **Daimon resolver context: auth token + timeouts** (`src/discovery/daimon.cyr`).
   The resolver ctx reserves a +8 slot (held 0) for an auth token / per-request
   timeouts, but daimon's registry contract defines no auth surface, and its

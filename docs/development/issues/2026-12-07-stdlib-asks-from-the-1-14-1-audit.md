@@ -1,4 +1,4 @@
-# Twelve stdlib gaps the 1.14.1 audit could not close from sandhi's side — routed upstream (1.14.1)
+# Fourteen stdlib gaps the 1.14.1 audit could not close from sandhi's side — routed upstream (1.14.1)
 
 **Status:** 🟡 **OPEN, routed upstream** (none is a sandhi defect to patch here: each needs a
 stdlib primitive sandhi must not reimplement). Found 2026-12-07 by the 1.14.1 P(-1) audit, against
@@ -9,8 +9,9 @@ under each item.
 
 sandhi composes the stdlib's primitives and does not fork them (CLAUDE.md, *Compose, don't
 reimplement*). These came up where the right fix is a stdlib verb. They are filed together
-because one cyrius slot can take them; each is independent. (Five came from the audit; the rest
-from the review of its repairs.)
+because one cyrius slot can take them; each is independent. (Five came from the audit, seven from
+the review of its repairs, and two more, added 2026-12-08 during 1.14.6: the thirteenth from the
+work on audit finding S2-06, the fourteenth from the mDNS one-shot query.)
 
 ## 1. A DNS lookup that takes a deadline on Windows (`lib/net.cyr`)
 
@@ -215,6 +216,54 @@ say `SANDHI_ERR_CONNECT` here, which the `_retry` verbs retry. Measured on loopb
 queued on the socket without waiting before failing the ctx; when one opens to an alert, fail the
 ctx with `TLS_ERR_ALERT` instead, so a later `tls_read` reports it, as a read that met the alert
 would. (A stack whose reset discards the receive queue loses the alert either way.)
+
+## 13. A park with a deadline (`lib/async.cyr`)
+
+`async_wait_fd(rt, fd)` and `async_wait_writable(rt, fd)` park the running task until `fd` is ready,
+with no deadline: when no task is ready the epoll reactor waits on its set without limit
+(`epoll_wait(..., -1)`), and the kqueue one with a null timeout. A task parked on a socket whose
+peer goes quiet is never woken. What the runtime offers around that does not give one task a
+timer that moves:
+- `async_with_timeout(rt, handle, ms)` bounds a task from outside, but retires it at the deadline,
+  and each call spawns a sentinel task and its context from the runtime's allocator. An inactivity
+  timer, re-armed whenever bytes arrive, costs a call per re-arm, so a peer that trickles bytes
+  adds tasks to a runtime that frees nothing before `async_run` returns.
+- `async_interval` can tick the reactor, but its task ends only on a tick after its token is set,
+  so a runtime holding one finishes up to a period late; retiring it instead leaves its timerfd
+  open (Linux).
+- On Windows (IOCP) and agnos `async_wait_fd` is a no-op, so a task cannot park on a socket there
+  at all.
+
+sandhi's `sandhi_server_run_async` (audit S2-06) therefore reads and writes with blocking calls
+inside a batch: since 1.14.1 each connection's budget starts at accept, so a batch of slow clients
+costs about one `request_ms`, not one each, but one slow client still holds the loop for up to
+`request_ms` (a refused one for the 1 s drain, one that does not read its response for `idle_ms`).
+
+**Ask:** a park that takes a deadline, `async_wait_fd_ms(rt, fd, ms)` and
+`async_wait_writable_ms(rt, fd, ms)` (or a deadline on the running task that the next park
+honours), on the epoll and kqueue reactors: the reactor waits no longer than the soonest parked
+deadline and wakes that task at it, deregistering its fd, and the woken task can tell which fired
+(a return code, or `async_timed_out(rt)`). On Windows, the same bound on an overlapped receive and
+send; agnos can keep blocking. sandhi then parks each connection's request read, its refusals and
+their drain, with the connection's own `idle_ms` and `request_ms`, so one slow client holds only
+its own connection.
+
+## 14. A public `sendto`, on Windows too (`lib/net.cyr`)
+
+lib/net.cyr sends only on a connected socket (`sock_send`), and a socket connected to the mDNS
+group drops the answer, which comes from the responder's own address. sandhi 1.14.6's default mDNS
+lookup is an RFC 6762 §5.1 one-shot query: one unconnected socket on an ephemeral port sends to
+224.0.0.251:5353 and reads the unicast answer. On Linux and macOS it sends with lib/syscalls'
+`sys_sendto` and fills the address with the private `_net_sa4_fill`. On Windows `sys_sendto`
+declines (-ENOSYS; ws2_32's `sendto` is not routed), so the Windows lookup keeps the QU query of
+1.6.12-1.14.5: two sockets bound to 5353 beside the host's responder, where a unicast datagram
+meant for the responder can be delivered to the lookup's socket, and two lookups at once share a
+port and one can miss the other's answer.
+
+**Ask:** `sock_sendto(fd, buf, len, addr, port)` (IPv4; an IPv6 twin if convenient), returning
+the bytes sent or a negative errno, on every target, Windows through ws2_32's `sendto`. sandhi
+then sends the one-shot query through it everywhere, drops the private call, and retires the
+Windows QU path.
 
 ## Optional, likely moot: replacing libssl's trust store
 

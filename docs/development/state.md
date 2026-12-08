@@ -4,6 +4,23 @@
 
 ## Version
 
+**1.14.6** — 2026-12-08. **mDNS lookups no longer bind 5353 beside the host's responder.** No
+pin change (6.7.18), no new public verb.
+- **What changed:** the default mDNS resolver sends an RFC 6762 §5.1 one-shot query from an
+  ephemeral port (random ID, matched) and reads the legacy unicast answer on its own socket,
+  instead of a QU query from two sockets bound to 5353 beside avahi / systemd-resolved; the
+  QM resolver's receive socket binds the group address. Windows keeps the QU query (no
+  `sendto` in its lib/net: stdlib ask 14). Measured against systemd-resolved 262 on the same
+  host: the 1.14.5 queries missed the host's own name; the one-shot one answers it.
+- **Roadmap:** `run_async` cooperative I/O (S2-06) took no number: it needs a park with a
+  deadline (stdlib ask 13) and is under *Blocked on another repo*. A blocked item never holds
+  a version (the maintainer's call).
+- **Next on the line:** 1.14.7 pooled servers' per-start records.
+- **Counts:** **5,422 assertions** on Linux (discovery 73); 5,321 under wine, 5,421 as
+  aarch64 under qemu; 15/15 fuzz plain and `--poison=ab`.
+- **dist:** all five bundles regenerated (idempotent); `.deps` leaf sets unchanged.
+- Not yet re-vendored into a cyrius release.
+
 **1.14.5** — 2026-12-08. **Six remainders of the 1.14.1 audit.** No pin change (6.7.18), no
 new public verb.
 - **What changed:** a failed TLS read or write under `total_ms` takes the TLS layer's verdict
@@ -1120,14 +1137,15 @@ list this replaced predated every adoption below.
 
 ## Next
 
-**1.14.x is open** at 1.14.5 (six of the 1.14.1 audit's remainders; 1.14.4 a caller's own
+**1.14.x is open** at 1.14.6 (mDNS one-shot queries; 1.14.5 six of the 1.14.1 audit's
+remainders; 1.14.4 a caller's own
 TLS ALPN list, the line's last proposal item;
 1.14.3 JSON Merge Patch, with JSON-RPC batch held for a consumer ask since MCP removed
 batching; 1.14.2 the roadmap's quick items; 1.14.1 the P(-1) audit and repair sweep; 1.14.0
 the pin to 6.7.18 and the eight consumer-filed defects of 2026-11-02 – 11-17). **Next:
-1.14.6** `run_async` cooperative I/O, then 1.14.7 mDNS one-shot queries and 1.14.8 pooled
-servers' per-start records (provisional, one per patch). Twelve stdlib asks from the audit are
-open upstream. No other sandhi defect is open; pramana's static-data advisory is open as an upstream item (the `.bss` is
+1.14.7** pooled servers' per-start records (provisional). Fourteen stdlib asks from the audit are open upstream; ask 13 (a park with a
+deadline in `lib/async.cyr`) blocks `run_async` cooperative I/O (S2-06), which takes no number
+until it ships. No other sandhi defect is open; pramana's static-data advisory is open as an upstream item (the `.bss` is
 the stdlib's, `lib/tls.cyr` / sigil). sandhi's TLS server inherits 6.7.16's recorded
 CYRIUS-2026-0037 (P3, the TLS 1.3 server's key-share scan) until a cyrius release fixes it.
 Since 1.10.11 the roadmap is organized by release line ([`roadmap.md`](roadmap.md)):

@@ -4,6 +4,101 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.14.6] — 2026-12-08
+
+**mDNS lookups no longer bind 5353 beside the host's responder.** No pin change (6.7.18), no
+new public verb. The 1.14.1 review's mDNS finding, roadmap 1.14.6. The item that held 1.14.6
+until now, `run_async` cooperative I/O (S2-06), took no number: lib/async has no park with a
+deadline, so it moved to *Blocked on another repo* with stdlib ask 13, and lands on whatever
+line is open once a cyrius release has one (the maintainer's call: a blocked item never holds a
+version).
+
+Post-fold, none of this reaches a consumer until a cyrius release re-vendors
+`lib/sandhi.cyr` from this `dist/sandhi.cyr`.
+
+**Visible to a consumer:**
+- **The default mDNS resolver sends a one-shot query from an ephemeral port** (RFC 6762
+  §5.1), on one unconnected socket that reads the answer: a responder answers a query from a
+  port other than 5353 by unicast to that port, repeating its ID and question (§6.7). Through
+  1.14.5 its QU query bound two sockets to 5353 beside the host's responder. With
+  SO_REUSEADDR the kernel could hand a unicast datagram meant for avahi-daemon or
+  systemd-resolved to the lookup's socket during its 500 ms, and two lookups at once (two
+  threads of one process) shared a SO_REUSEPORT group on 5353, so a unicast answer reached
+  one of them and the other missed (since 1.6.12). Measured on a host whose responder is
+  systemd-resolved 262: the 1.14.5 QU and QM queries both missed the host's own name, and the
+  one-shot query answers it in under 1 ms.
+- **Its query carries a random ID, and an answer must carry it.** A datagram under another ID
+  is passed over. No entropy for the ID refuses the lookup, as the DNS lookups do.
+- **A responder that answers only by multicast is heard by the QM resolver, not the default
+  one.** The QU query joined the group, so it also heard a multicast answer; a one-shot query
+  does not, and RFC 6762 §6.7 makes a unicast answer a MUST. Chain
+  `sandhi_discovery_local_mc_resolver` after the default resolver for such a responder, as
+  documented since 1.5.5.
+- **The QM resolver's receive socket is bound to the group address** (Linux, macOS): only
+  datagrams sent to the group reach it, never a unicast one to this host's 5353, and every
+  lookup bound there still hears each multicast answer.
+- **Windows is unchanged:** its lib/net has no `sendto`, so the default resolver keeps the QU
+  query there, and the QM socket binds INADDR_ANY (Windows cannot bind a multicast address).
+  Stdlib ask 14 asks for a public `sock_sendto` on every target.
+
+### Fixed
+
+- **discovery/local: the default lookup is a one-shot query** (`_sandhi_local_oneshot_at_a`,
+  `_sandhi_local_oneshot_open`; found by the 1.14.1 review). The send is lib/syscalls'
+  `sys_sendto`, the address filled by the stdlib's private `_net_sa4_fill` (lib/net has no
+  public sendto, ask 14); a send a signal interrupts is made again within the 500 ms. The
+  receive loop takes an ID (`_sandhi_local_recv_for_id_tmo`; -1 for any, as the QM path
+  passes): a datagram under another ID is one of the 8 it reads. On Windows
+  `_sandhi_local_query_a` keeps `_sandhi_local_query_2sock_a` with the QU bit.
+- **discovery/local: the QM receive socket binds the group** (`_sandhi_local_mc_rx_open`),
+  except on Windows.
+
+### Changed
+
+- **Roadmap:** mDNS one-shot queries are 1.14.6 (this), pooled servers' per-start records
+  1.14.7. `run_async` cooperative I/O moved to *Blocked on another repo*: lib/async at 6.7.18
+  wakes a parked task only when its fd fires, `async_with_timeout` retires its task and
+  spawns a sentinel per call (so an inactivity timer re-armed per read grows the batch), an
+  `async_interval` tick delays the batch's end by up to a period, and on Windows and agnos a
+  task cannot park on a socket at all. Stdlib asks 13 (a park with a deadline) and 14 (a public
+  `sendto`) are filed in
+  [`issues/2026-12-07-stdlib-asks-from-the-1-14-1-audit.md`](docs/development/issues/2026-12-07-stdlib-asks-from-the-1-14-1-audit.md).
+
+### Not fixed here
+
+- **Blocked on another repo:** `run_async` cooperative per-connection I/O (S2-06, ask 13) and
+  the Windows mDNS lookup without 5353 (ask 14), each a patch on the open line once its cyrius
+  release ships. **Roadmap 1.14.7:** pooled servers' per-start records. Optional, and waiting on
+  stdlib verbs, as before: the libssl trust-store probe row, a 408 over TLS, a TLS handshake
+  reset after its timeout (ask 9), a TLS refusal behind a reset (ask 12) and a manual h2 verb's
+  timeout on a caller's TLS conn (ask 9).
+
+### Verification
+
+- **5,422 assertions** on Linux, all passing: sandhi 1,122, h2 1,794, alloc 631, rpc 397,
+  server 270, client 642, h2_live 227, stream 265, discovery 73, raw include 1. The six new
+  rows (discovery): the QM receive socket, sent a unicast answer and then a multicast one,
+  reads the multicast one; a one-shot lookup against a fake responder on loopback reads the
+  answer to its own ID, not one under another ID sent first, from a query whose source port is
+  not 5353 and whose class carries no QU bit; two one-shot lookups at once each read their own
+  answer. Each was checked by a mutation that fails it (the bind to INADDR_ANY, no ID check,
+  the QU bit, a socket bound to 5353, which also fails both two-lookup rows). The matcher, heap
+  and EINTR rows now read on an unconnected socket bound to 127.0.0.1, the one-shot's shape:
+  a group-bound socket no longer hears the unicast they send, and the heap row would have
+  passed without reading a datagram. `qu_unicast` (tests/sandhi.tcyr) runs on Windows only,
+  where the QU query still is (checked under wine: it fails on a wrong expected address).
+  Under wine 5,321 (1,106 / 1,792 / 623 / 383 / 264 / 615 / 227 / 256 / 55; the group-bound
+  and one-shot rows skip there), and as aarch64 under qemu 5,421, all passing.
+- **Live, against systemd-resolved 262** (the host's own mDNS responder, on 5353):
+  `programs/_mdns_probe.cyr` resolves the host's own name in under 1 ms; the 1.14.5 build of
+  it missed (502 ms), as did the QM query on either build.
+- `cyrius fuzz` 15/15, plain and `--poison=ab`; `programs-compile-check` (36 programs),
+  `surface-link-check` (1,308 fns), lint (CI's allowlist), fmt and vet clean; the smoke builds
+  (DCE, libssl, aarch64, agnos), the eight live gates and `_alpn_runtime_probe` pass; every
+  suite builds for agnos.
+- All five dist bundles regenerated with `cyrius distlib --all` (a second run changes nothing);
+  `.deps` leaf sets unchanged.
+
 ## [1.14.5] — 2026-12-08
 
 **Six remainders of the 1.14.1 audit.** No pin change (6.7.18), no new public verb. The

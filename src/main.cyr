@@ -57,8 +57,9 @@
 #   sandhi::discovery       — service discovery: daimon-registered
 #                             lookup, chain-fallback composition,
 #                             mDNS resolvers (RFC 6762 link-local A
-#                             query against 224.0.0.251:5353, QU by
-#                             default, QM opt-in).
+#                             query against 224.0.0.251:5353: one-shot
+#                             from an ephemeral port by default, QU on
+#                             Windows, QM opt-in).
 #   sandhi::tls_policy      — cert pinning (SPKI, constant-time
 #                             compare), mTLS, custom trust store,
 #                             policy composition, ALPN advertise list.

@@ -216,14 +216,37 @@ fn _t_udp_to(port, buf, len): i64 {
     return 0;
 }
 
-# The live matcher on a resolver RX socket, fed by unicast on loopback (a QU
-# answer's path). Mutation: the 1.14.0 matcher (the unicast parser judging a
-# datagram by its own question) takes the Known-Answer query's address and
-# refuses the conformant response.
+# Send the `len` bytes at `buf` to the test group at `port`, out of loopback
+# with loopback delivery on, from a fresh socket.
+fn _t_mc_to(port, buf, len): i64 {
+    var tt, tx = udp_socket();
+    if (is_err_result(tt) == 1) { return 0 - 1; }
+    net_set_multicast_if(tx, _t_lo());
+    net_set_multicast_loop(tx, 1);
+    sock_connect(tx, _t_grp(), port);
+    sock_send(tx, buf, len);
+    sock_close(tx);
+    return 0;
+}
+
+# An unconnected UDP socket bound to 127.0.0.1:`port`: the shape of the
+# one-shot query's socket (1.14.6), at a port the rows can send to. -1 when
+# it cannot be made.
+fn _t_md_sock(port): i64 {
+    var ft, fd = udp_socket();
+    if (is_err_result(ft) == 1) { return 0 - 1; }
+    if (is_err_result(sock_bind(fd, _t_lo(), port)) == 1) { sock_close(fd); return 0 - 1; }
+    return fd;
+}
+
+# The live matcher on an unconnected socket, fed by unicast on loopback (a
+# one-shot answer's path). Mutation: the 1.14.0 matcher (the unicast parser
+# judging a datagram by its own question) takes the Known-Answer query's
+# address and refuses the conformant response.
 fn test_mdns_matcher_live() {
     if (_t_pk == 0) { _t_pk = alloc(2048); }
-    var rx = _sandhi_local_mc_rx_open(_t_grp(), 15361, _t_lo());
-    if (rx < 0) { assert_eq(1, 1, "mdns/live: multicast setsockopt unavailable — skipped"); return 0; }
+    var rx = _t_md_sock(15361);
+    if (rx < 0) { assert_eq(1, 1, "mdns/live: no UDP socket — skipped"); return 0; }
     var kaq = alloc(256);
     var kn = _t_pk_head(0, 0x00, 0x00, 1, 1, 0, 0);
     kn = _t_pk_q(kn, "printer.local");
@@ -241,7 +264,6 @@ fn test_mdns_matcher_live() {
     _t_udp_to(15361, kaq, kn);
     _t_udp_to(15361, rsp, rn);
     var g3 = _sandhi_local_mc_recv_for(default_alloc(), rx, "myservice.local");
-    net_drop_multicast(rx, _t_grp(), _t_lo());
     sock_close(rx);
     assert_eq(g1, 0, "mdns/live: another host's Known-Answer query is not our answer");
     assert_eq(g2, _t_ip(10, 1, 2, 3), "mdns/live: a conformant response (no question) is");
@@ -302,8 +324,8 @@ fn test_mdns_bind_shared() {
 # Mutation: the 1.14.0 parser (default-allocator name compares) grows it.
 fn test_mdns_heap() {
     if (_t_pk == 0) { _t_pk = alloc(2048); }
-    var rx = _sandhi_local_mc_rx_open(_t_grp(), 15363, _t_lo());
-    if (rx < 0) { assert_eq(1, 1, "mdns/heap: multicast setsockopt unavailable — skipped"); return 0; }
+    var rx = _t_md_sock(15363);
+    if (rx < 0) { assert_eq(1, 1, "mdns/heap: no UDP socket — skipped"); return 0; }
     var n = _t_pk_head(0, 0x84, 0x00, 1, 41, 0, 0);
     n = _t_pk_q(n, "x.local");
     n = _t_pk_cname(n, "x.local", "x.local");
@@ -320,13 +342,160 @@ fn test_mdns_heap() {
     var got = _sandhi_local_mc_recv_for(ar, rx, "x.local");
     var g1 = alloc_used();
     var a1 = arena_used(allocator_state(ar));
-    net_drop_multicast(rx, _t_grp(), _t_lo());
     sock_close(rx);
     assert_eq(got, 0, "mdns/heap: the crafted datagrams answer nothing");
     assert_eq(g1 - g0, 0, "mdns/heap: the global heap did not grow");
     assert_eq(a1 - a0, 0, "mdns/heap: nor the lookup's allocator");
     return 0;
 }
+
+# ---- 1.14.6: the QM socket binds the group; the default query is one-shot ----
+
+# The QM resolver's RX (bound to the group, 1.14.6) is sent a unicast answer
+# to 127.0.0.1 at its port, then a multicast one to the group: it reads the
+# multicast one. Bound to INADDR_ANY it read the unicast one first, one more
+# socket on the host's 5353 to take a datagram meant for the resident
+# responder. A miss means this host does not loop multicast back: skipped.
+# Windows binds INADDR_ANY (it cannot bind a multicast address). Mutation:
+# binding INADDR_ANY everywhere reads 10.6.6.6.
+fn test_mdns_rx_group_only() {
+    #ifdef CYRIUS_TARGET_WIN
+    assert_eq(1, 1, "mdns/rx: Windows binds INADDR_ANY — skipped");
+    #endif
+    #ifndef CYRIUS_TARGET_WIN
+    if (_t_pk == 0) { _t_pk = alloc(2048); }
+    var rx = _sandhi_local_mc_rx_open(_t_grp(), 15366, _t_lo());
+    if (rx < 0) { assert_eq(1, 1, "mdns/rx: multicast setsockopt unavailable — skipped"); return 0; }
+    var un = _t_pk_head(0, 0x84, 0x00, 0, 1, 0, 0);
+    un = _t_pk_a(un, "myservice.local", 0x8001, 10, 6, 6, 6);
+    _t_udp_to(15366, _t_pk, un);
+    var mn = _t_pk_head(0, 0x84, 0x00, 0, 1, 0, 0);
+    mn = _t_pk_a(mn, "myservice.local", 0x8001, 10, 1, 2, 3);
+    _t_mc_to(15366, _t_pk, mn);
+    var got = _sandhi_local_mc_recv_for(default_alloc(), rx, "myservice.local");
+    net_drop_multicast(rx, _t_grp(), _t_lo());
+    sock_close(rx);
+    if (got == 0) {
+        assert_eq(1, 1, "mdns/rx: no loopback multicast here — skipped");
+        return 0;
+    }
+    assert_eq(got, _t_ip(10, 1, 2, 3), "mdns/rx: bound to the group, it never takes a unicast datagram to its port");
+    #endif
+    return 0;
+}
+
+#ifndef CYRIUS_TARGET_WIN
+# The fake responder's socket, and what it saw of the last query it read: how
+# many it read, its source port, its ID and its QCLASS's high byte.
+var _t_os_resp = 0;
+var _t_os_seen = 0;
+var _t_os_sport = 0;
+var _t_os_id = 0;
+var _t_os_cls = 0;
+
+# Read one query on the fake responder's socket (waiting up to 2 s) and record
+# it; 1 when one was read.
+fn _t_os_read(): i64 {
+    var buf[512];
+    var sa[16];
+    var sl[8];
+    store64(&sl, 16);
+    sock_set_recv_timeout(_t_os_resp, 2, 0);
+    var n = sys_recvfrom(_t_os_resp, &buf, 512, 0, &sa, &sl);
+    if (n < 16) { return 0; }
+    _t_os_seen = _t_os_seen + 1;
+    _t_os_sport = (load8(&sa + 2) << 8) | load8(&sa + 3);
+    _t_os_id = (load8(&buf) << 8) | load8(&buf + 1);
+    _t_os_cls = load8(&buf + n - 2);
+    return 1;
+}
+
+# Answer `name` with 10.1.2.`d` under ID `id`, by unicast to 127.0.0.1:`port`,
+# the way a legacy answer goes: the question repeated (RFC 6762 §6.7).
+fn _t_os_answer(id, port, name, d): i64 {
+    var n = _t_pk_head(id, 0x84, 0x00, 1, 1, 0, 0);
+    n = _t_pk_q(n, name);
+    n = _t_pk_a(n, name, 1, 10, 1, 2, d);
+    return _t_udp_to(port, _t_pk, n);
+}
+
+# The fake responder (its thread): read the lookup's query, answer it first
+# under another ID (10.1.2.6), then under its own (10.1.2.3).
+fn _t_os_responder(arg): i64 {
+    if (_t_os_read() == 0) { return 0; }
+    _t_os_answer((_t_os_id + 1) & 0xFFFF, _t_os_sport, "myservice.local", 6);
+    _t_os_answer(_t_os_id, _t_os_sport, "myservice.local", 3);
+    return 0;
+}
+
+# A one-shot lookup against a fake responder joined to the test group on
+# loopback: its query is a legacy one (a source port other than 5353, plain IN
+# class), and it reads the answer to its own ID on its own socket, passing over
+# one under another ID that came first. Then two lookups at once, each reading
+# its own answer: the QU query bound both to one SO_REUSEPORT group on 5353,
+# where a unicast answer reached one of them. A responder that read no query
+# means this host does not loop multicast back: skipped. Mutations: dropping
+# the ID check reads 10.1.2.6; the QU class bit fails the class row; binding
+# the socket to 5353 fails the port row.
+fn test_mdns_oneshot() {
+    if (THREADS_CONCURRENT != 1) { assert_eq(1, 1, "mdns/oneshot: threads unavailable — skipped"); return 0; }
+    if (_t_pk == 0) { _t_pk = alloc(2048); }
+    _t_os_resp = _sandhi_local_mc_rx_open(_t_grp(), 15367, _t_lo());
+    if (_t_os_resp < 0) { assert_eq(1, 1, "mdns/oneshot: multicast setsockopt unavailable — skipped"); return 0; }
+    _t_os_seen = 0;
+    var th = thread_create(&_t_os_responder, 0);
+    if (th == 0) {
+        net_drop_multicast(_t_os_resp, _t_grp(), _t_lo());
+        sock_close(_t_os_resp);
+        assert_eq(1, 1, "mdns/oneshot: threads unavailable — skipped");
+        return 0;
+    }
+    var ip = _sandhi_local_oneshot_at_a(default_alloc(), "myservice", _t_grp(), 15367, _t_lo());
+    thread_join(th);
+    if (_t_os_seen == 0) {
+        net_drop_multicast(_t_os_resp, _t_grp(), _t_lo());
+        sock_close(_t_os_resp);
+        assert_eq(1, 1, "mdns/oneshot: no loopback multicast here — skipped");
+        return 0;
+    }
+    assert_eq(ip, _t_ip(10, 1, 2, 3), "mdns/oneshot: the answer to its own ID, not the one before it under another");
+    assert(_t_os_sport != 5353 && _t_os_sport != 0, "mdns/oneshot: the query is a legacy one, from a port other than 5353");
+    assert_eq(_t_os_cls, 0, "mdns/oneshot: plain IN class, no QU bit");
+
+    # Two at once: both queries are out before either answer comes.
+    var q1[512];
+    var q2[512];
+    var l1 = _sandhi_local_build_query_cls(0x1111, "alpha.local", &q1, 0x00);
+    var l2 = _sandhi_local_build_query_cls(0x2222, "beta.local", &q2, 0x00);
+    var until = clock_now_ms() + 2000;
+    var f1 = _sandhi_local_oneshot_open(_t_grp(), 15367, _t_lo(), &q1, l1, until);
+    var f2 = _sandhi_local_oneshot_open(_t_grp(), 15367, _t_lo(), &q2, l2, until);
+    var k = 0;
+    while (k < 2) {
+        if (_t_os_read() == 1) {
+            if (_t_os_id == 0x1111) { _t_os_answer(0x1111, _t_os_sport, "alpha.local", 1); }
+            if (_t_os_id == 0x2222) { _t_os_answer(0x2222, _t_os_sport, "beta.local", 2); }
+        }
+        k = k + 1;
+    }
+    var r1 = 0;
+    var r2 = 0;
+    if (f1 >= 0) { r1 = _sandhi_local_recv_for_id_tmo(f1, "alpha.local", 0x1111, 500); sock_close(f1); }
+    if (f2 >= 0) { r2 = _sandhi_local_recv_for_id_tmo(f2, "beta.local", 0x2222, 500); sock_close(f2); }
+    net_drop_multicast(_t_os_resp, _t_grp(), _t_lo());
+    sock_close(_t_os_resp);
+    assert_eq(r1, _t_ip(10, 1, 2, 1), "mdns/oneshot: two lookups at once, the first reads its own answer");
+    assert_eq(r2, _t_ip(10, 1, 2, 2), "mdns/oneshot: and the second its own");
+    return 0;
+}
+#endif
+
+#ifdef CYRIUS_TARGET_WIN
+fn test_mdns_oneshot() {
+    assert_eq(1, 1, "mdns/oneshot: Windows keeps the QU query (no sendto in lib/net) — skipped");
+    return 0;
+}
+#endif
 
 # ================================================================
 # Loopback HTTP stub (a daimon)
@@ -958,10 +1127,10 @@ fn test_mdns_eintr() {
     if (_t_pk == 0) { _t_pk = alloc(2048); }
     var pid = _t_stopper_start(1);
     if (pid < 0) { assert_eq(1, 1, "mdns eintr: pipes or fork unavailable — skipped"); return 0; }
-    var rx = _sandhi_local_mc_rx_open(_t_grp(), 15365, _t_lo());
+    var rx = _t_md_sock(15365);
     if (rx < 0) {
         _t_stopper_end(pid);
-        assert_eq(1, 1, "mdns eintr: multicast setsockopt unavailable — skipped");
+        assert_eq(1, 1, "mdns eintr: no UDP socket — skipped");
         return 0;
     }
     var rn = _t_pk_head(0, 0x84, 0x00, 0, 1, 0, 0);
@@ -971,7 +1140,6 @@ fn test_mdns_eintr() {
     _t_md_rn = rn;
     var th = thread_create(&_t_md_responder, 0);
     if (th == 0) {
-        net_drop_multicast(rx, _t_grp(), _t_lo());
         sock_close(rx);
         _t_stopper_end(pid);
         assert_eq(1, 1, "mdns eintr: threads unavailable — skipped");
@@ -981,13 +1149,12 @@ fn test_mdns_eintr() {
     var got = _sandhi_local_mc_recv_for_tmo(default_alloc(), rx, "myservice.local", 3000);
     thread_join(th);
     _t_stopper_end(pid);
-    net_drop_multicast(rx, _t_grp(), _t_lo());
     sock_close(rx);
     assert_eq(got, _t_ip(10, 1, 2, 3), "mdns eintr: stopped and continued while it waits, the answer after it");
 
     pid = _t_stopper_start(2);
     if (pid < 0) { return 0; }
-    rx = _sandhi_local_mc_rx_open(_t_grp(), 15365, _t_lo());
+    rx = _t_md_sock(15365);
     if (rx < 0) {
         _t_stopper_end(pid);
         return 0;
@@ -998,7 +1165,6 @@ fn test_mdns_eintr() {
     var g2 = _sandhi_local_mc_recv_for_tmo(default_alloc(), rx, "myservice.local", 400);
     var ms = clock_now_ms() - t0;
     _t_stopper_end(pid);
-    net_drop_multicast(rx, _t_grp(), _t_lo());
     sock_close(rx);
     assert_eq(g2, 0, "mdns eintr: a silent RX stopped twice, a miss");
     assert(ms >= 350, "mdns eintr: at the window's end, not at a stop");
@@ -1042,6 +1208,10 @@ fn main() {
     test_mdns_bind_shared();
     test_group("discovery/mdns/heap");
     test_mdns_heap();
+    test_group("discovery/mdns/rx_group_only");
+    test_mdns_rx_group_only();
+    test_group("discovery/mdns/oneshot");
+    test_mdns_oneshot();
     test_group("discovery/daimon/bounded");
     test_daimon_bounded();
     test_group("discovery/daimon/heap");
