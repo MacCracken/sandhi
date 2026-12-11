@@ -129,7 +129,7 @@ fn _sandhi_mcp_sse_response_a(a, body, blen, id, err_cell): i64 {
     while (i < n) {
         var d = sandhi_sse_event_data(vec_get(events, i));
         if (d != 0 && sandhi_json_has_path_a(a, d, "id") == 1) {
-            if (sandhi_json_get_int_a(a, d, "id") == id) {
+            if (_sandhi_json_path_int(d, "id") == id) {
                 if (sandhi_json_has_path_a(a, d, "result") == 1 || sandhi_json_has_path_a(a, d, "error") == 1) {
                     return d;
                 }
@@ -158,7 +158,7 @@ fn _sandhi_mcp_sse_response_a(a, body, blen, id, err_cell): i64 {
 fn _sandhi_mcp_sse_stop(id_cell, d, dlen): i64 {
     var a = default_alloc();
     if (sandhi_json_has_path_a(a, d, "id") == 0) { return 0; }
-    if (sandhi_json_get_int_a(a, d, "id") == load64(id_cell)) {
+    if (_sandhi_json_path_int(d, "id") == load64(id_cell)) {
         if (sandhi_json_has_path_a(a, d, "result") == 1 || sandhi_json_has_path_a(a, d, "error") == 1) { return 1; }
         return 0;
     }
@@ -249,7 +249,7 @@ fn sandhi_rpc_mcp_call_with_headers(endpoint_url, method_name, params_json, user
 fn sandhi_rpc_mcp_result_raw_a(a, resp): i64 {
     var body = sandhi_rpc_body(resp);
     if (body == 0) { return 0; }
-    return _sandhi_json_get_raw_a(a, body, "result");
+    return _sandhi_json_get_text_a(a, body, "result");
 }
 
 fn sandhi_rpc_mcp_result_raw(resp): i64 {

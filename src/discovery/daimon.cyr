@@ -169,7 +169,7 @@ fn _sandhi_daimon_scratch_init(sc): i64 {
 # fields, malformed input, or OOM.
 fn _sandhi_daimon_parse_service_sa(a, s, body, name): i64 {
     if (sandhi_json_has_path_a(s, body, "host") == 0) { return 0; }
-    var port = sandhi_json_get_int_a(s, body, "port");
+    var port = _sandhi_json_path_int(body, "port");
     if (port <= 0) { return 0; }
     if (port > 65535) { return 0; }
     # Daimon might also include a pre-resolved "address" field.

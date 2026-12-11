@@ -2057,6 +2057,159 @@ fn test_merge_patch_alloc() {
     return 0;
 }
 
+# ---- 1.14.8: D8 — sandhi_json_get_string decodes ------------------------
+#
+# The maintainer's decision D8 (2026-12-11): a JSON string comes back
+# unescaped, null as 0, an invalid escape refused (0); every other value as
+# its JSON text. sandhi_json_get_raw keeps the old raw token. Mutation: the
+# 1.14.7 get_string (the raw cut) fails every decoded row.
+
+# The issue's two repro lines, verbatim (cyrius issue 2026-12-06).
+fn test_json_decode_issue_repro() {
+    var a = sandhi_json_get_string("{\"value\":\"a\\nb \\\"q\\\"\"}", "value");   # -> a\nb \"q\"  (8 escape bytes kept)
+    var b = sandhi_json_get_string("{\"value\":null}", "value");                  # -> "null", not 0
+    _t_streq(a, "a\nb \"q\"", "json/decode: the issue's string comes back decoded");
+    assert_eq(strlen(a), 7, "json/decode: seven bytes, no backslash left");
+    assert_eq(b, 0, "json/decode: the issue's null is 0");
+    _t_streq(sandhi_json_get_string("{\"value\":\"a\\nb \\\"q\\\" é\"}", "value"), "a\nb \"q\" é", "json/decode: the issue's table row, UTF-8 kept");
+    _t_streq(sandhi_json_get_string("{\"value\":\"line1\\nline2\"}", "value"), "line1\nline2", "json/decode: a WebDriver Get Element Text body");
+    return 0;
+}
+
+fn test_json_decode_escapes() {
+    _t_streq(sandhi_json_get_string("{\"s\":\"q\\\"q\"}", "s"), "q\"q", "json/decode: \\\" is a quote");
+    _t_streq(sandhi_json_get_string("{\"s\":\"b\\\\b\"}", "s"), "b\\b", "json/decode: \\\\ is a backslash");
+    _t_streq(sandhi_json_get_string("{\"s\":\"a\\/b\"}", "s"), "a/b", "json/decode: \\/ is a slash");
+    _t_streq(sandhi_json_get_string("{\"s\":\"\\b\"}", "s"), "\b", "json/decode: \\b is a backspace");
+    _t_streq(sandhi_json_get_string("{\"s\":\"\\f\"}", "s"), "\f", "json/decode: \\f is a form feed");
+    _t_streq(sandhi_json_get_string("{\"s\":\"\\n\"}", "s"), "\n", "json/decode: \\n is a line feed");
+    _t_streq(sandhi_json_get_string("{\"s\":\"\\r\"}", "s"), "\r", "json/decode: \\r is a carriage return");
+    _t_streq(sandhi_json_get_string("{\"s\":\"\\t\"}", "s"), "\t", "json/decode: \\t is a tab");
+    _t_streq(sandhi_json_get_string("{\"s\":\"\\u0041\\u007e\"}", "s"), "A~", "json/decode: \\u in the ASCII range, one byte each");
+    _t_streq(sandhi_json_get_string("{\"s\":\"\\u0001\\u001F\"}", "s"), "\x01\x1f", "json/decode: \\u control bytes");
+    _t_streq(sandhi_json_get_string("{\"s\":\"\\u00e9\\u00E9\"}", "s"), "éé", "json/decode: \\u00e9 is two UTF-8 bytes, either hex case");
+    _t_streq(sandhi_json_get_string("{\"s\":\"\\u20ac\"}", "s"), "€", "json/decode: \\u20ac is three UTF-8 bytes");
+    _t_streq(sandhi_json_get_string("{\"s\":\"\\uFFFF\"}", "s"), "\xef\xbf\xbf", "json/decode: \\uFFFF, the top of the BMP");
+    _t_streq(sandhi_json_get_string("{\"s\":\"\\ud83d\\ude00\"}", "s"), "\xf0\x9f\x98\x80", "json/decode: a surrogate pair is one 4-byte code point");
+    _t_streq(sandhi_json_get_string("{\"s\":\"\\uDBFF\\uDFFF\"}", "s"), "\xf4\x8f\xbf\xbf", "json/decode: the last pair is U+10FFFF");
+    _t_streq(sandhi_json_get_string("{\"s\":\"x\\u00e9\\\\n\\ud83d\\ude00y\"}", "s"), "xé\\n\xf0\x9f\x98\x80y", "json/decode: escapes mixed with text");
+    _t_streq(sandhi_json_get_string("{\"s\":\"plain é\"}", "s"), "plain é", "json/decode: raw UTF-8 passes through");
+    _t_streq(sandhi_json_get_string("{\"s\":\"\"}", "s"), "", "json/decode: the empty string is an empty cstr, not 0");
+    return 0;
+}
+
+# An invalid escape refuses the whole string: 0, never decoded in part.
+fn test_json_decode_refused() {
+    assert_eq(sandhi_json_get_string("{\"s\":\"ok \\x41\"}", "s"), 0, "json/decode: \\x is no JSON escape: refused");
+    assert_eq(sandhi_json_get_string("{\"s\":\"\\a\"}", "s"), 0, "json/decode: \\a refused");
+    assert_eq(sandhi_json_get_string("{\"s\":\"\\'\"}", "s"), 0, "json/decode: \\' refused");
+    assert_eq(sandhi_json_get_string("{\"s\":\"\\u12G4\"}", "s"), 0, "json/decode: \\u with a non-hex digit refused");
+    assert_eq(sandhi_json_get_string("{\"s\":\"\\u123\"}", "s"), 0, "json/decode: \\u with three digits refused");
+    assert_eq(sandhi_json_get_string("{\"s\":\"\\ud83dx\"}", "s"), 0, "json/decode: a lone high surrogate refused");
+    assert_eq(sandhi_json_get_string("{\"s\":\"\\ud83d\"}", "s"), 0, "json/decode: a high surrogate at the end refused");
+    assert_eq(sandhi_json_get_string("{\"s\":\"\\ude00\"}", "s"), 0, "json/decode: a lone low surrogate refused");
+    assert_eq(sandhi_json_get_string("{\"s\":\"\\ud83d\\u0041\"}", "s"), 0, "json/decode: a high surrogate before a non-surrogate refused");
+    assert_eq(sandhi_json_get_string("{\"s\":\"\\ud83d\\ud83d\"}", "s"), 0, "json/decode: two high surrogates refused");
+    assert_eq(sandhi_json_get_string("{\"s\":\"a\\u0000b\"}", "s"), 0, "json/decode: \\u0000 refused (a cstr cannot carry it)");
+    _t_streq(sandhi_json_get_raw("{\"s\":\"ok \\x41\"}", "s"), "ok \\x41", "json/decode: get_raw still answers the refused token");
+    return 0;
+}
+
+# null / true / false / number / object / array through each reader.
+fn test_json_value_kinds() {
+    var d = "{\"n\":null,\"t\":true,\"f\":false,\"i\":42,\"m\":-7,\"x\":-1.5e3,\"o\":{\"k\":\"v\\n\"},\"r\":[1,\"a\"],\"s\":\"42\",\"q\":\"t\\\"x\"}";
+    assert_eq(sandhi_json_get_string(d, "n"), 0, "json/kinds: get_string null is 0");
+    _t_streq(sandhi_json_get_string(d, "t"), "true", "json/kinds: get_string true is its text");
+    _t_streq(sandhi_json_get_string(d, "f"), "false", "json/kinds: get_string false is its text");
+    _t_streq(sandhi_json_get_string(d, "i"), "42", "json/kinds: get_string a number is its text");
+    _t_streq(sandhi_json_get_string(d, "x"), "-1.5e3", "json/kinds: get_string keeps a number's spelling");
+    _t_streq(sandhi_json_get_string(d, "o"), "{\"k\":\"v\\n\"}", "json/kinds: get_string an object is its JSON text, escapes kept");
+    _t_streq(sandhi_json_get_string(d, "r"), "[1,\"a\"]", "json/kinds: get_string an array is its JSON text");
+    _t_streq(sandhi_json_get_string(d, "o.k"), "v\n", "json/kinds: get_string a string inside it decodes");
+    assert_eq(sandhi_json_get_string(d, "absent"), 0, "json/kinds: get_string absent is 0");
+    _t_streq(sandhi_json_get_raw(d, "n"), "null", "json/kinds: get_raw null is \"null\"");
+    _t_streq(sandhi_json_get_raw(d, "t"), "true", "json/kinds: get_raw true");
+    _t_streq(sandhi_json_get_raw(d, "f"), "false", "json/kinds: get_raw false");
+    _t_streq(sandhi_json_get_raw(d, "i"), "42", "json/kinds: get_raw a number");
+    _t_streq(sandhi_json_get_raw(d, "o"), "{\"k\":\"v\\n\"}", "json/kinds: get_raw an object");
+    _t_streq(sandhi_json_get_raw(d, "q"), "t\\\"x", "json/kinds: get_raw a string: no quotes, escapes kept");
+    _t_streq(sandhi_json_get_string(d, "q"), "t\"x", "json/kinds: get_string the same string, decoded");
+    assert_eq(sandhi_json_get_raw(d, "absent"), 0, "json/kinds: get_raw absent is 0");
+    assert_eq(sandhi_json_get_int(d, "t"), 1, "json/kinds: get_int true is 1");
+    assert_eq(sandhi_json_get_int(d, "f"), 0, "json/kinds: get_int false is 0");
+    assert_eq(sandhi_json_get_int(d, "n"), 0, "json/kinds: get_int null is 0");
+    assert_eq(sandhi_json_get_int(d, "i"), 42, "json/kinds: get_int a number");
+    assert_eq(sandhi_json_get_int(d, "m"), 0 - 7, "json/kinds: get_int a negative number");
+    assert_eq(sandhi_json_get_int(d, "s"), 42, "json/kinds: get_int a string's digits, as before");
+    assert_eq(sandhi_json_get_int(d, "o"), 0, "json/kinds: get_int an object is 0");
+    assert_eq(sandhi_json_get_int(d, "absent"), 0, "json/kinds: get_int absent is 0");
+    assert_eq(sandhi_json_get_int("{\"t\":truex}", "t"), 0, "json/kinds: get_int a token that only starts with true is 0");
+    assert_eq(sandhi_json_get_int("{\"t\":\"true\"}", "t"), 0, "json/kinds: get_int the string \"true\" is 0");
+    assert_eq(_sandhi_json_path_int(d, "t"), 0, "json/kinds: the digits-only reader still reads true as 0");
+    assert_eq(_sandhi_json_path_int(d, "i"), 42, "json/kinds: and a number as itself");
+    return 0;
+}
+
+# The _a forms: the same answers, allocated from `a`; OOM is 0.
+fn test_json_readers_a() {
+    var a = arena_allocator(65536);
+    var d = "{\"v\":\"a\\tb\\u00e9\",\"n\":null,\"t\":true}";
+    _t_streq(sandhi_json_get_string_a(a, d, "v"), "a\tbé", "json/_a: get_string_a decodes");
+    assert_eq(sandhi_json_get_string_a(a, d, "n"), 0, "json/_a: get_string_a null is 0");
+    _t_streq(sandhi_json_get_raw_a(a, d, "v"), "a\\tb\\u00e9", "json/_a: get_raw_a keeps the token");
+    _t_streq(sandhi_json_get_raw_a(a, d, "n"), "null", "json/_a: get_raw_a null is its text");
+    assert_eq(sandhi_json_get_int_a(a, d, "t"), 1, "json/_a: get_int_a true is 1");
+    var used = arena_used(allocator_state(a));
+    assert_eq(sandhi_json_get_string_a(a, "{\"v\":\"\\q\"}", "v"), 0, "json/_a: a refused string");
+    assert_eq(arena_used(allocator_state(a)), used, "json/_a: takes nothing from a");
+    sandhi_json_get_string_a(a, "{\"v\":\"\\u00e9\\u00e9\"}", "v");
+    assert_eq(arena_used(allocator_state(a)) - used, 8, "json/_a: a decoded string takes its decoded length + 1 (rounded to 8)");
+    assert_eq(sandhi_json_get_string_a(fail_after_n_allocs(0), d, "v"), 0, "json/_a: get_string_a OOM is 0");
+    assert_eq(sandhi_json_get_raw_a(fail_after_n_allocs(0), d, "v"), 0, "json/_a: get_raw_a OOM is 0");
+    return 0;
+}
+
+# The internal readers the decode reaches (1.14.8 audit): the WebDriver id
+# and error extractors and the MCP error message decode; a null session id
+# falls back to the legacy member; an MCP response id or a daimon port that
+# is `true` does not pass for 1; the MCP result keeps its JSON text.
+fn test_json_decode_callers() {
+    var a = arena_allocator(65536);
+    var r = _sandhi_rpc_resp_new_a(a, 200, "{\"value\":{\"sessionId\":null},\"sessionId\":\"legacy\"}", 0, SANDHI_OK, 0);
+    _t_streq(sandhi_wd_extract_session_id_a(a, r), "legacy", "json/callers: a null W3C session id falls back to the legacy member");
+    r = _sandhi_rpc_resp_new_a(a, 200, "{\"value\":{\"sessionId\":\"s\\u002d1\"}}", 0, SANDHI_OK, 0);
+    _t_streq(sandhi_wd_extract_session_id_a(a, r), "s-1", "json/callers: a session id decodes");
+    r = _sandhi_rpc_resp_new_a(a, 200, "{\"value\":{\"element-6066-11e4-a52e-4f735466cecf\":\"e\\/1\"}}", 0, SANDHI_OK, 0);
+    _t_streq(sandhi_wd_extract_element_id_a(a, r), "e/1", "json/callers: an element id decodes");
+    var wb = "{\"value\":{\"error\":\"no such element\",\"message\":\"line1\\nline2 \\\"#x\\\"\"}}";
+    r = _sandhi_rpc_wrap_body_a(a, 404, wb, strlen(wb), SANDHI_RPC_DIALECT_WEBDRIVER);
+    _t_streq(sandhi_rpc_err_message(r), "line1\nline2 \"#x\"", "json/callers: a WebDriver error message decodes");
+    var wn = "{\"value\":{\"error\":\"no such window\",\"message\":null}}";
+    r = _sandhi_rpc_wrap_body_a(a, 404, wn, strlen(wn), SANDHI_RPC_DIALECT_WEBDRIVER);
+    _t_streq(sandhi_rpc_err_message(r), "no such window", "json/callers: a null message falls back to the error code");
+    var jb = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32602,\"message\":\"bad \\u0022arg\\u0022\"}}";
+    r = _sandhi_rpc_wrap_body_a(a, 200, jb, strlen(jb), SANDHI_RPC_DIALECT_JSONRPC);
+    _t_streq(sandhi_rpc_err_message(r), "bad \"arg\"", "json/callers: a JSON-RPC error message decodes");
+    _t_streq(sandhi_rpc_mcp_error_message_a(a, r), "bad \"arg\"", "json/callers: and sandhi_rpc_mcp_error_message");
+    assert_eq(sandhi_rpc_mcp_error_code(r), 0 - 32602, "json/callers: the code is unchanged");
+    var rb = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"t\\\"x\"}";
+    r = _sandhi_rpc_resp_new_a(a, 200, rb, strlen(rb), SANDHI_OK, 0);
+    _t_streq(sandhi_rpc_mcp_result_raw_a(a, r), "\"t\\\"x\"", "json/callers: the MCP result stays JSON text, quotes and escapes kept");
+    var sse = "data: {\"jsonrpc\":\"2.0\",\"id\":true,\"result\":{}}\n\n";
+    var ec[8];
+    assert_eq(_sandhi_mcp_sse_response_a(a, sse, strlen(sse), 1, &ec), 0, "json/callers: an event whose id is true is not request 1's answer");
+    var idc[8];
+    store64(&idc, 1);
+    var sd = "{\"jsonrpc\":\"2.0\",\"id\":true,\"result\":{}}";
+    assert_eq(_sandhi_mcp_sse_stop(&idc, sd, strlen(sd)), 0, "json/callers: nor ends request 1's read");
+    assert_eq(_sandhi_daimon_parse_service_a(a, "{\"host\":\"h\",\"port\":true}", "x"), 0, "json/callers: a daimon port of true is refused, as before");
+    assert_eq(_sandhi_daimon_parse_service_a(a, "{\"host\":null,\"port\":80}", "x"), 0, "json/callers: a null daimon host is absent (it was the host \"null\")");
+    var sv = _sandhi_daimon_parse_service_a(a, "{\"host\":\"n\\u006fde-7\",\"port\":80,\"address\":null}", "x");
+    _t_streq(sandhi_service_host(sv), "node-7", "json/callers: a daimon host decodes");
+    assert_eq(sandhi_service_ipv4(sv), 0, "json/callers: a null address is no address");
+    return 0;
+}
+
 fn main() {
     test_group("rpc/json/build_flat");
     test_json_build_flat();
@@ -2191,6 +2344,20 @@ fn main() {
     test_merge_patch_refused();
     test_group("rpc/1143/merge_patch_alloc");
     test_merge_patch_alloc();
+
+    # 1.14.8 — D8: get_string decodes, get_raw, get_int true
+    test_group("rpc/1148/json_decode_issue_repro");
+    test_json_decode_issue_repro();
+    test_group("rpc/1148/json_decode_escapes");
+    test_json_decode_escapes();
+    test_group("rpc/1148/json_decode_refused");
+    test_json_decode_refused();
+    test_group("rpc/1148/json_value_kinds");
+    test_json_value_kinds();
+    test_group("rpc/1148/json_readers_a");
+    test_json_readers_a();
+    test_group("rpc/1148/json_decode_callers");
+    test_json_decode_callers();
 
     return assert_summary();
 }

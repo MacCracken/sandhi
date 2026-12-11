@@ -224,9 +224,13 @@ fn _js_probe(a, buf, n, cbuf, path, exact) {
     var s = sandhi_json_get_string_a(a, cbuf, path);
     fz_mix_cstr(s);
     if (s != 0 && strlen(s) > n) { syscall(60, 4); }
-    var raw = _sandhi_json_get_raw_a(a, cbuf, path);
+    var raw = _sandhi_json_get_text_a(a, cbuf, path);
     fz_mix_cstr(raw);
     if (raw != 0 && strlen(raw) > n) { syscall(60, 7); }
+    var tok = sandhi_json_get_raw_a(a, cbuf, path);
+    fz_mix_cstr(tok);
+    if (tok != 0 && strlen(tok) > n) { syscall(60, 8); }
+    if (s != 0 && tok != 0 && strlen(s) > strlen(tok)) { syscall(60, 9); }
     fz_mix(sandhi_json_get_int_a(a, cbuf, path));
     if (exact == 1) {
         if (r != ((_js_moff << 32) | _js_mlen)) { syscall(60, 5); }
@@ -285,6 +289,12 @@ fn main() {
     # --- baseline: valid JSON extract must work ---
     var okj = "{\"a\":{\"b\":\"hi\"}}";
     if (sandhi_json_get_string(okj, "a.b") == 0) { syscall(60, 10); }
+
+    # --- decoding (1.14.8): escapes cut short at the end of the string ---
+    if (sandhi_json_get_string("{\"a\":\"\\u12\"}", "a") != 0) { syscall(60, 11); }
+    if (sandhi_json_get_string("{\"a\":\"\\ud83d\"}", "a") != 0) { syscall(60, 11); }
+    if (sandhi_json_get_string("{\"a\":\"\\ud83d\\u\"}", "a") != 0) { syscall(60, 11); }
+    if (sandhi_json_get_string("{\"a\":\"\\ud83d\\ude0\"}", "a") != 0) { syscall(60, 11); }
 
     # --- degenerate / boundary ---
     _probe("", 0);
