@@ -10,6 +10,15 @@
 # Scope: the verb set yantra M2 needs to drive a session end-to-end.
 # Extensions can land as separate patches when additional consumers
 # ask; one dialect file stays small per CLAUDE.md.
+#
+# Bounds: every verb here and in appium.cyr, sandhi_wd_delete_session
+# included, is made with the options registered for its endpoint
+# (sandhi_rpc_set_default_options): their timeouts, response cap,
+# redirects and pool. With none registered, nothing bounds a call (a
+# script or a page load may run for minutes), so a driver that stops
+# answering holds it: register read_ms / total_ms for the endpoint to
+# bound it. A string a response carries is read decoded with
+# sandhi_json_get_string (1.14.8).
 
 # ================================================================
 # URL building helpers

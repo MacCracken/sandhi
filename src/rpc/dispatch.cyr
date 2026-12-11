@@ -652,8 +652,10 @@ fn sandhi_rpc_clear_all_default_tls_policy(): i64 {
 # Nothing bounds an RPC call by default (a WebDriver script or an MCP
 # tool call may legitimately run for minutes), so this is how a
 # consumer bounds one: register options with read_ms / total_ms for
-# the endpoint. 1.14.1; through 1.14.0 no RPC verb could be bounded at
-# all, and a peer that accepted and never answered hung the call.
+# the endpoint. Every sandhi_wd_* and sandhi_ap_* verb takes them,
+# sandhi_wd_delete_session included (tests/rpc.tcyr, 1.14.8). 1.14.1;
+# through 1.14.0 no RPC verb could be bounded at all, and a peer that
+# accepted and never answered hung the call.
 fn sandhi_rpc_set_default_options(base_url, opts): i64 {
     if (base_url == 0) { return SANDHI_ERR_INTERNAL; }
     var m = _sandhi_rpc_reg_mutex();

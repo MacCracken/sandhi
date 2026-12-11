@@ -356,6 +356,8 @@ fn _t_has(hay, needle): i64 {
 var _t_stub_lfd = 0 - 1;
 var _t_stub_stop = 0;
 var _t_stub_silent = 0;
+# How long a silent stub holds a connection before closing it (ms).
+var _t_stub_silent_ms = 4000;
 var _t_stub_hold = 0;
 var _t_stub_resp = 0;
 var _t_stub_req = 0;
@@ -397,7 +399,7 @@ fn _t_stub_loop(arg) {
             _t_stub_read(fd);
             if (_t_stub_silent == 1) {
                 var t0 = clock_now_ms();
-                while (_t_stub_stop == 0 && clock_now_ms() - t0 < 4000) { sleep_ms(10); }
+                while (_t_stub_stop == 0 && clock_now_ms() - t0 < _t_stub_silent_ms) { sleep_ms(10); }
             } else {
                 var r = _t_stub_resp;
                 sock_send_all(fd, r, strlen(r));
@@ -430,6 +432,7 @@ fn _t_stub_start(port): i64 {
     _t_stub_lfd = lfd;
     _t_stub_stop = 0;
     _t_stub_silent = 0;
+    _t_stub_silent_ms = 4000;
     _t_stub_hold = 0;
     _t_stub_accepts = 0;
     store8(_t_stub_req, 0);
@@ -2210,6 +2213,210 @@ fn test_json_decode_callers() {
     return 0;
 }
 
+# ---- 1.14.8: registered options bound every WebDriver / Appium verb ------
+#
+# The cyrius issue of 2026-12-06 (the RPC calls take no options). Each
+# sandhi_wd_* / sandhi_ap_* verb goes out with the options registered for its
+# endpoint (sandhi_rpc_set_default_options); with none registered nothing
+# bounds it.
+
+# WebDriver / Appium verb `k` (0-22) against base `b` through `a`.
+fn _t_wd_verb(a, b, k): i64 {
+    if (k == 0) { return sandhi_wd_new_session_a(a, b, 0); }
+    if (k == 1) { return sandhi_wd_delete_session_a(a, b, "s1"); }
+    if (k == 2) { return sandhi_wd_navigate_to_a(a, b, "s1", "https://example.test/x?y=\"z\""); }
+    if (k == 3) { return sandhi_wd_get_url_a(a, b, "s1"); }
+    if (k == 4) { return sandhi_wd_get_title_a(a, b, "s1"); }
+    if (k == 5) { return sandhi_wd_find_element_a(a, b, "s1", "css selector", "#id"); }
+    if (k == 6) { return sandhi_wd_element_click_a(a, b, "s1", "e1"); }
+    if (k == 7) { return sandhi_wd_element_text_a(a, b, "s1", "e1"); }
+    if (k == 8) { return sandhi_wd_element_attribute_a(a, b, "s1", "e1", "href"); }
+    if (k == 9) { return sandhi_wd_element_send_keys_a(a, b, "s1", "e1", "typed\n"); }
+    if (k == 10) { return sandhi_wd_status_a(a, b); }
+    if (k == 11) { return sandhi_wd_execute_script_a(a, b, "s1", "return 1;", "[]"); }
+    if (k == 12) { return sandhi_ap_new_session_a(a, b, "Android", "UiAutomator2", "{\"appium:app\":\"/x.apk\"}"); }
+    if (k == 13) { return sandhi_ap_get_contexts_a(a, b, "s1"); }
+    if (k == 14) { return sandhi_ap_set_context_a(a, b, "s1", "NATIVE_APP"); }
+    if (k == 15) { return sandhi_ap_current_context_a(a, b, "s1"); }
+    if (k == 16) { return sandhi_ap_install_app_a(a, b, "s1", "/x.apk"); }
+    if (k == 17) { return sandhi_ap_remove_app_a(a, b, "s1", "com.x"); }
+    if (k == 18) { return sandhi_ap_activate_app_a(a, b, "s1", "com.x"); }
+    if (k == 19) { return sandhi_ap_terminate_app_a(a, b, "s1", "com.x"); }
+    if (k == 20) { return sandhi_ap_mobile_exec_a(a, b, "s1", "mobile: shell", "{\"command\":\"ls\"}"); }
+    if (k == 21) { return sandhi_ap_source_a(a, b, "s1"); }
+    return sandhi_ap_screenshot_a(a, b, "s1");
+}
+
+var _t_wd_names = 0;
+
+fn _t_wd_name(k): i64 {
+    if (_t_wd_names == 0) {
+        var n = alloc(23 * 8);
+        store64(n + 0, "wd_new_session");
+        store64(n + 8, "wd_delete_session");
+        store64(n + 16, "wd_navigate_to");
+        store64(n + 24, "wd_get_url");
+        store64(n + 32, "wd_get_title");
+        store64(n + 40, "wd_find_element");
+        store64(n + 48, "wd_element_click");
+        store64(n + 56, "wd_element_text");
+        store64(n + 64, "wd_element_attribute");
+        store64(n + 72, "wd_element_send_keys");
+        store64(n + 80, "wd_status");
+        store64(n + 88, "wd_execute_script");
+        store64(n + 96, "ap_new_session");
+        store64(n + 104, "ap_get_contexts");
+        store64(n + 112, "ap_set_context");
+        store64(n + 120, "ap_current_context");
+        store64(n + 128, "ap_install_app");
+        store64(n + 136, "ap_remove_app");
+        store64(n + 144, "ap_activate_app");
+        store64(n + 152, "ap_terminate_app");
+        store64(n + 160, "ap_mobile_exec");
+        store64(n + 168, "ap_source");
+        store64(n + 176, "ap_screenshot");
+        _t_wd_names = n;
+    }
+    return load64(_t_wd_names + k * 8);
+}
+
+# Every verb, both forms: a 16-byte response cap registered for the endpoint
+# refuses each one's 47-byte answer (PROTOCOL); removed, each one succeeds.
+# Mutation: a verb that skipped the registry (sent with opts 0) answers OK
+# under the cap.
+fn test_rpc_options_every_verb() {
+    var t = _t_stub_start(26330);
+    if (t == 0) { assert_eq(1, 1, "rpc/options every verb: loopback unavailable — skipped"); return 0; }
+    _t_stub_resp = _t_resp("application/json", "{\"value\":{\"sessionId\":\"s1\",\"capabilities\":{}}}");
+    var base = _t_url(26330, "");
+    var o = sandhi_http_options_new();
+    sandhi_http_options_max_response_bytes(o, 16);
+    sandhi_rpc_set_default_options(base, o);
+    var ar = arena_allocator_growable(65536);
+    var capped = 0;
+    var k = 0;
+    while (k < 23) {
+        var e1 = sandhi_rpc_err_kind(_t_wd_verb(ar, base, k));
+        reset_via(ar);
+        var e2 = sandhi_rpc_err_kind(_t_wd_verb(default_alloc(), base, k));
+        if (e1 == SANDHI_ERR_PROTOCOL && e2 == SANDHI_ERR_PROTOCOL) { capped = capped + 1; }
+        else { assert_eq(e1 * 100 + e2, SANDHI_ERR_PROTOCOL * 101, _t_wd_name(k)); }
+        k = k + 1;
+    }
+    var ec = sandhi_rpc_err_kind(sandhi_rpc_call(_t_url(26330, "/status"), "GET", 0, SANDHI_RPC_DIALECT_WEBDRIVER));
+    sandhi_rpc_set_default_options(base, 0);
+    var ok = 0;
+    k = 0;
+    while (k < 23) {
+        if (sandhi_rpc_ok(_t_wd_verb(ar, base, k)) == 1) { ok = ok + 1; }
+        else { assert_eq(0, 1, _t_wd_name(k)); }
+        reset_via(ar);
+        k = k + 1;
+    }
+    _t_stub_end(t);
+    assert_eq(capped, 23, "rpc/options every verb: all 23 WebDriver / Appium verbs, both forms, honour the registered cap");
+    assert_eq(ec, SANDHI_ERR_PROTOCOL, "rpc/options every verb: and sandhi_rpc_call");
+    assert_eq(ok, 23, "rpc/options every verb: with the options removed each one succeeds");
+    return 0;
+}
+
+# The issue's repro, verbatim (a listener that accepts and never answers;
+# sandhi_wd_get_url("http://127.0.0.1:9988", "s")), with the endpoint's
+# options registered: TIMEOUT at the 300 ms bound. And the session's end, which
+# yantra could not bound at all. Mutation: not applying the registered options
+# holds each call until the stub gives up (4 s).
+fn test_rpc_wd_options_timeout() {
+    var t = _t_stub_start(9988);
+    if (t == 0) { assert_eq(1, 1, "rpc/wd options timeout: loopback unavailable — skipped"); return 0; }
+    _t_stub_silent = 1;
+    var o = sandhi_http_options_new();
+    sandhi_http_options_read_ms(o, 300);
+    sandhi_http_options_total_ms(o, 300);
+    sandhi_rpc_set_default_options("http://127.0.0.1:9988", o);
+    var t0 = clock_now_ms();
+    var r = sandhi_wd_get_url("http://127.0.0.1:9988", "s");
+    var ms1 = clock_now_ms() - t0;
+    t0 = clock_now_ms();
+    var r2 = sandhi_wd_delete_session("http://127.0.0.1:9988", "s");
+    var ms2 = clock_now_ms() - t0;
+    var ar = arena_allocator_growable(65536);
+    t0 = clock_now_ms();
+    var k3 = sandhi_rpc_err_kind(sandhi_wd_delete_session_a(ar, "http://127.0.0.1:9988", "s"));
+    var k4 = sandhi_rpc_err_kind(sandhi_ap_source_a(ar, "http://127.0.0.1:9988", "s"));
+    var ms3 = clock_now_ms() - t0;
+    sandhi_rpc_set_default_options("http://127.0.0.1:9988", 0);
+    _t_stub_end(t);
+    assert_eq(sandhi_rpc_err_kind(r), SANDHI_ERR_TIMEOUT, "rpc/wd options timeout: the repro's get_url is TIMEOUT");
+    assert_lt(ms1, 2000, "rpc/wd options timeout: at the registered bound");
+    assert_eq(sandhi_rpc_err_kind(r2), SANDHI_ERR_TIMEOUT, "rpc/wd options timeout: delete_session is TIMEOUT");
+    assert_lt(ms2, 2000, "rpc/wd options timeout: at the registered bound too");
+    assert_eq(k3, SANDHI_ERR_TIMEOUT, "rpc/wd options timeout: delete_session_a through an arena");
+    assert_eq(k4, SANDHI_ERR_TIMEOUT, "rpc/wd options timeout: an Appium verb");
+    assert_lt(ms3, 3000, "rpc/wd options timeout: both at the bound");
+    return 0;
+}
+
+# With no options registered sandhi adds no timeout of its own (a script or a
+# page load may run for minutes): the call waits for the peer, which here
+# closes after 1 s, and ends CONNECT, not TIMEOUT. Mutation: a default read
+# bound under 1 s ends it TIMEOUT, early.
+fn test_rpc_wd_unbounded_by_default() {
+    var t = _t_stub_start(26331);
+    if (t == 0) { assert_eq(1, 1, "rpc/unbounded: loopback unavailable — skipped"); return 0; }
+    _t_stub_silent = 1;
+    _t_stub_silent_ms = 1000;
+    var t0 = clock_now_ms();
+    var r = sandhi_wd_get_url(_t_url(26331, ""), "s");
+    var ms = clock_now_ms() - t0;
+    _t_stub_end(t);
+    assert_eq(sandhi_rpc_err_kind(r), SANDHI_ERR_CONNECT, "rpc/unbounded: the call lasted until the peer closed");
+    assert_gt(ms, 900, "rpc/unbounded: no default bound ended it first");
+    return 0;
+}
+
+# Every verb, with the endpoint's options registered (timeouts and a 1 MiB
+# cap), ten times each through one arena reset after each call: the global
+# heap does not grow. Measured at 1.14.7 and here: 0 bytes a call on every
+# verb (1.13.7, the issue: ~266 KB an eval, ~808 KB a click). Mutation: a
+# global-heap scratch in the RPC path grows it.
+fn test_rpc_global_heap_every_verb() {
+    var t = _t_stub_start(26332);
+    if (t == 0) { assert_eq(1, 1, "rpc/global heap every verb: loopback unavailable — skipped"); return 0; }
+    _t_stub_resp = _t_resp("application/json", "{\"value\":{\"sessionId\":\"s1\",\"capabilities\":{}}}");
+    var base = _t_url(26332, "");
+    var o = sandhi_http_options_new();
+    sandhi_http_options_connect_ms(o, 2000);
+    sandhi_http_options_read_ms(o, 2000);
+    sandhi_http_options_total_ms(o, 5000);
+    sandhi_http_options_max_response_bytes(o, 1048576);
+    sandhi_rpc_set_default_options(base, o);
+    var ar = arena_allocator_growable(262144);
+    var k = 0;
+    while (k < 23) {
+        _t_wd_verb(ar, base, k);
+        reset_via(ar);
+        k = k + 1;
+    }
+    var g0 = alloc_used();
+    var ok = 0;
+    var i = 0;
+    while (i < 10) {
+        k = 0;
+        while (k < 23) {
+            if (sandhi_rpc_ok(_t_wd_verb(ar, base, k)) == 1) { ok = ok + 1; }
+            reset_via(ar);
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    var g1 = alloc_used();
+    sandhi_rpc_set_default_options(base, 0);
+    _t_stub_end(t);
+    assert_eq(ok, 230, "rpc/global heap every verb: every call succeeded");
+    assert_eq(g1 - g0, 0, "rpc/global heap every verb: 230 _a calls with registered options grew the global heap by 0 bytes");
+    return 0;
+}
+
 fn main() {
     test_group("rpc/json/build_flat");
     test_json_build_flat();
@@ -2358,6 +2565,16 @@ fn main() {
     test_json_readers_a();
     test_group("rpc/1148/json_decode_callers");
     test_json_decode_callers();
+
+    # 1.14.8 — registered options bound every WebDriver / Appium verb
+    test_group("rpc/1148/options_every_verb");
+    test_rpc_options_every_verb();
+    test_group("rpc/1148/wd_options_timeout");
+    test_rpc_wd_options_timeout();
+    test_group("rpc/1148/wd_unbounded_by_default");
+    test_rpc_wd_unbounded_by_default();
+    test_group("rpc/1148/global_heap_every_verb");
+    test_rpc_global_heap_every_verb();
 
     return assert_summary();
 }
