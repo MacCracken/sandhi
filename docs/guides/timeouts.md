@@ -67,11 +67,12 @@ And the `_opts` verbs that honor them:
 
 - `sandhi_http_get_opts(url, user_headers, opts)`
 - `sandhi_http_post_opts(url, user_headers, body, body_len, opts)`
+- `sandhi_http_put_opts(url, user_headers, body, body_len, opts)` (1.14.8)
+- `sandhi_http_delete_opts(url, user_headers, opts)` (1.14.8)
 
-For other methods (PUT / PATCH / DELETE / HEAD) today you call the base verb; if
-you need `_opts` variants, open an issue — the dispatch layer
-(`_sandhi_http_dispatch`) already threads `opts` through and adding a public
-wrapper is three lines.
+Each has an `_a` form taking an allocator first. For PATCH and HEAD you call the
+base verb, or `sandhi_http_request_auto(method, url, user_headers, body, body_len,
+opts)`, which takes options for any method.
 
 ## Checking for timeout
 
@@ -168,8 +169,11 @@ apply normally — they're set on the fd. `total_ms` still bounds the outer loop
   handshake too, and a download's `total_ms` bounds each hop as a whole, headers and
   body.
 - **RPC verbs** (`sandhi_wd_*`, `sandhi_ap_*`, `sandhi_rpc_mcp_*`) take no options and
-  are unbounded by default. Register options for an endpoint with
-  `sandhi_rpc_set_default_options(base_url, opts)` (1.14.1; see `tls-policy.md`).
+  are unbounded by default: nothing sandhi adds ends a call to a driver that stops
+  answering. Register options for an endpoint with
+  `sandhi_rpc_set_default_options(base_url, opts)` (1.14.1; see `tls-policy.md`): every
+  verb under it, `sandhi_wd_delete_session` included, then carries their timeouts,
+  response cap and pool (shown per verb since 1.14.8).
 
 ## Idle turns on a stream (1.10.5)
 

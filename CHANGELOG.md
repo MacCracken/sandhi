@@ -4,6 +4,134 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.14.8] — 2026-12-11
+
+**A JSON string comes back decoded, and PUT and DELETE take options.** No pin change (6.7.18).
+Three new public verbs, six functions with their `_a` forms: `sandhi_json_get_raw(_a)`,
+`sandhi_http_put_opts(_a)` and `sandhi_http_delete_opts(_a)`. Both items were filed against
+cyrius on 2026-12-06, found by yantra 1.2.0 / 1.2.1: "`sandhi_json_get_string` returns the raw
+JSON token" and "the RPC / WebDriver calls take no request options".
+
+Post-fold, none of this reaches a consumer until a cyrius release re-vendors
+`lib/sandhi.cyr` from this `dist/sandhi.cyr`. Bumping a consumer's cyrius pin is not enough
+until that release ships.
+
+**Visible to a consumer:**
+- **`sandhi_json_get_string(_a)` decodes** (the maintainer's decision D8, 2026-12-11). A JSON
+  string comes back unescaped: `\"` `\\` `\/` `\b` `\f` `\n` `\r` `\t`, and `\u` with four hex
+  digits as UTF-8, a surrogate pair as one code point. A string holding an escape JSON does not
+  define, a `\u` without four hex digits, a lone surrogate or `\u0000` (a C string cannot carry
+  U+0000) is refused: 0, never decoded in part. JSON `null` is 0, as an absent member is. A
+  number, `true`, `false`, an object or an array still comes back as its JSON text. Through
+  1.14.7 it answered the token's bytes between the quotes, so `{"value":"a\nb \"q\""}` read
+  `a\nb \"q\"` with its backslashes, and `{"value":null}` read the text `null`. **A caller that
+  wants the wire text uses the new `sandhi_json_get_raw(_a)`**, which answers exactly what
+  `get_string` answered through 1.14.7.
+- **`sandhi_json_get_int(_a)` reads `true` as 1** (D8; it read 0). `false` and `null` are 0,
+  numbers as before, and a string's leading digits still read as a number (`"42"` is 42).
+- **What the decode reaches inside sandhi:** a WebDriver session or element id
+  (`sandhi_wd_extract_session_id`, `_element_id`), a WebDriver or JSON-RPC error message
+  (`sandhi_rpc_err_message`, `sandhi_rpc_mcp_error_message`) and a daimon lookup's host come
+  back decoded. A `null` W3C `value.sessionId` now falls back to the legacy top-level
+  `sessionId` (it was the id `null`); a `null` WebDriver `message` falls back to the error code;
+  a daimon answer whose `host` is `null` is no service (it was a host named `null`).
+  `sandhi_rpc_mcp_result_raw` still answers the `result` as JSON text, a string with its quotes
+  and escapes. An MCP response's `id` and a daimon `port` still read digits only, so `true`
+  never passes for request 1 or port 1.
+- **`sandhi_http_put_opts(_a)` / `sandhi_http_delete_opts(_a)`**: PUT and DELETE with an options
+  struct (timeouts, response cap, redirects, pool, TLS policy), shaped like the GET and POST
+  forms. Through 1.14.7 only the `_retry` and `_auto` forms took options for these methods.
+- **Every `sandhi_wd_*` / `sandhi_ap_*` verb takes its endpoint's registered options,
+  `sandhi_wd_delete_session` included**, and is now shown to: the issue's repro
+  (`sandhi_wd_get_url("http://127.0.0.1:9988", "s")` against a peer that accepts and never
+  answers) ends `SANDHI_ERR_TIMEOUT` at the bound registered with
+  `sandhi_rpc_set_default_options`. The registry, and the receive buffer that grows from
+  16 KiB instead of taking the 256 KiB cap per call, shipped in 1.14.1 and 1.14.0; this release
+  closes the issue's remainder (the DELETE / PUT verbs, the per-verb rows).
+- **A call with no options registered is still unbounded.** sandhi adds no default timeout: a
+  WebDriver script, a page load or an MCP tool call may run for minutes, and a default would end
+  a working long call. A driver that stops answering holds such a call; register `read_ms` /
+  `total_ms` for the endpoint to bound it.
+
+### Added
+
+- **rpc/json: `sandhi_json_get_raw_a(a, body, path)` / `sandhi_json_get_raw(body, path)`**: the
+  value at the dotted path as its raw token, a string's bytes between its quotes undecoded, any
+  other value's JSON text (`null` is `"null"`).
+- **http: `sandhi_http_put_opts_a(a, url, user_headers, body, body_len, opts)` /
+  `sandhi_http_put_opts(...)` and `sandhi_http_delete_opts_a(a, url, user_headers, opts)` /
+  `sandhi_http_delete_opts(...)`** (`src/http/client.cyr`). With `opts` 0 they are
+  `sandhi_http_put` / `sandhi_http_delete`.
+
+### Changed
+
+- **rpc/json: `sandhi_json_get_string(_a)` decodes and `sandhi_json_get_int(_a)` reads `true` as
+  1** (D8, above). The decoder is sandhi's own (`_sandhi_json_unescape`), not lib/str's
+  `str_json_unescape_cstr`: that one lets an unknown escape stand for itself, turns a lone
+  surrogate into U+FFFD and always takes the global heap, where D8 refuses the first two and
+  every `_a` reader takes the caller's allocator. A refused string takes nothing from `a`. The
+  module's header said a string value came back "unescaped" since 1.14.1; through 1.14.7 it did
+  not.
+- **rpc/mcp, discovery/daimon:** the MCP response-id match (`_sandhi_mcp_sse_response_a`,
+  `_sandhi_mcp_sse_stop`) and the daimon port read through `_sandhi_json_path_int`, the
+  digits-only reading `get_int` had through 1.14.7. The private `_sandhi_json_get_raw_a` (JSON
+  text, a string with its quotes) is `_sandhi_json_get_text_a`, so it is not mistaken for the
+  public `sandhi_json_get_raw_a`.
+- **Docs:** the WebDriver dialect's header and `sandhi_rpc_set_default_options` say which verbs
+  the registered options reach and that nothing bounds a call without them;
+  `docs/guides/timeouts.md` lists the new `_opts` verbs and the RPC bound.
+- **Roadmap:** the shared bind row on macOS, provisionally 1.14.8, is provisionally 1.14.9.
+- **README:** the snapshot names 1.14.8.
+
+### Measured
+
+The default heap per RPC call, 23 WebDriver / Appium verbs and an MCP call against a loopback
+peer, x86_64 Linux (a throwaway probe; `tests/rpc.tcyr` keeps the `_a` row):
+
+| | 1.14.7 | 1.14.8 |
+|---|---|---|
+| `_a` verbs, an arena reset after each call, no options registered | 0 B | 0 B |
+| the same with options registered (timeouts, a 1 MiB cap) | 0 B | 0 B |
+| the same with a pool registered | 0 B | 0 B |
+| `get_url_a` / `delete_session_a` timing out against a silent peer (40 calls) | 0 B | 0 B |
+| a refused connect (20 calls) | 0 B | 0 B |
+| `sandhi_json_build_a` (100 builds) | 0 B | 0 B |
+| the default-allocator verbs, per call | 18,200 – 19,552 B | 18,200 – 19,552 B |
+
+The issue measured ~266 KB an eval and ~808 KB a click on 1.13.7; 1.14.0's receive buffer
+(16 KiB first, grown as the response needs) and 1.14.1's `_a` threading of the JSON build, the
+session URL and the headers took that to the table's figures. A default-allocator verb's ~18 KB
+is that first buffer and the request, on the heap the caller chose.
+
+### Verification
+
+- **5,555 assertions** on Linux, all passing: sandhi 1,122, h2 1,794, alloc 631, rpc 500,
+  server 284, client 658, h2_live 227, stream 265, discovery 73, raw include 1. The 119 new:
+  rpc 103 (`rpc/1148/*`: 89 for D8, among them the issue's two repro lines verbatim, every
+  escape, the refusals, each value kind through the three readers and their `_a` forms, and the
+  internal readers; 14 for the registered options: the cap on each of the 23 verbs in both
+  forms, the repro's `get_url` and `delete_session` timing out, the unbounded default, and the
+  global heap across every verb) and client 16 (`client/1148/put_delete_opts`). Mutations each
+  fail rows: `get_string` answering the raw token (35 rows); the MCP id and daimon port read
+  through `get_int` (3); `delete_opts` dispatched without its options (6, the silent-peer rows
+  now failing instead of hanging); DELETE sent without the registered options (6).
+- Under wine 5,454 (1,106 / 1,792 / 623 / 486 / 278 / 631 / 227 / 256 / 55), all passing. As
+  aarch64 under qemu 5,554 (every suite as on Linux but the raw include), all passing, the
+  client suite on two of its five runs: on the other three one or two TLS timing rows
+  (`client/1145/tls_socket_failure_under_deadline`, `client/1141/tls_slow_response_read_ms`)
+  failed, the host at load 15-30 on 16 cores. Those rows bound an emulated TLS exchange in a
+  few hundred milliseconds; this release touches neither path, and they pass on Linux and
+  under wine.
+- `cyrius fuzz` 15/15, plain and `--poison=ab` (the json harness also reads every probed path
+  with `sandhi_json_get_raw_a`, checks a decoded string is never longer than its token, and
+  probes four escapes cut short at a string's end); `programs-compile-check` (36 programs),
+  `surface-link-check`, lint (CI's allowlist), fmt and vet clean; the smoke builds (DCE, libssl,
+  aarch64) pass.
+- All five dist bundles regenerated with `cyrius distlib --all` (a second run changes nothing);
+  `.deps` leaf sets unchanged; the tls and server bundles differ by the version only.
+  `tests/sandhi_raw_include.tcyr` compiles `dist/sandhi.cyr` alone (`--no-deps`), so its
+  `# Requires` block is compile-verified.
+
 ## [1.14.7] — 2026-12-08
 
 **A pooled server's start no longer keeps its records.** No pin change (6.7.18), no new public

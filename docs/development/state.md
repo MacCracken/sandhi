@@ -4,6 +4,28 @@
 
 ## Version
 
+**1.14.8** — 2026-12-11. **A JSON string comes back decoded, and PUT and DELETE take options.**
+No pin change (6.7.18). New public verbs: `sandhi_json_get_raw(_a)`, `sandhi_http_put_opts(_a)`,
+`sandhi_http_delete_opts(_a)`.
+- **What changed:** `sandhi_json_get_string(_a)` decodes a JSON string (escapes, `\u` and
+  surrogate pairs as UTF-8), answers 0 for `null` and refuses an invalid escape (0); other
+  values keep their JSON text (the maintainer's decision D8, 2026-12-11). `sandhi_json_get_int`
+  reads `true` as 1. The old raw token is `sandhi_json_get_raw`. PUT and DELETE take options;
+  every `sandhi_wd_*` / `sandhi_ap_*` verb, `sandhi_wd_delete_session` included, is shown to take
+  its endpoint's registered options (the issue's repro ends TIMEOUT at the bound). Nothing
+  bounds a call that has none (no new default).
+- **Filed by a consumer, in cyrius:** both items (yantra, 2026-12-06). They reach consumers only
+  when a cyrius release re-vendors `lib/sandhi.cyr`.
+- **Measured:** the `_a` RPC verbs keep 0 B of the global heap a call through a reset arena, with
+  and without registered options, a pool, a timeout or a refused connect (1.14.7 and 1.14.8 alike;
+  the issue's 1.13.7 figures were ~266 KB an eval, ~808 KB a click).
+- **Next on the line:** 1.14.9 the shared bind row on macOS (provisional; a test change).
+- **Counts:** **5,555 assertions** on Linux (rpc 500, client 658); 5,454 under wine, 5,554 as
+  aarch64 under qemu (client's TLS timing rows flaky there under host load: 2 of 5 runs clean);
+  15/15 fuzz plain and `--poison=ab`.
+- **dist:** all five bundles regenerated (idempotent); `.deps` leaf sets unchanged.
+- Not yet re-vendored into a cyrius release.
+
 **1.14.7** — 2026-12-08. **A pooled server's start no longer keeps its records.** No pin change
 (6.7.18), no new public verb.
 - **What changed:** a pooled start's start-up slots, worker arguments and peer table are one
@@ -1091,7 +1113,7 @@ Build outputs:
 
 ## Tests
 
-**5,416 assertions green** across ten suites at 1.14.5 on Linux (CI runs all ten; 5,395 at 1.14.4, 5,365 at 1.14.3, 5,305 at 1.14.2, 5,238 at 1.14.1, 3,394 across five at 1.14.0, 3,330 at 1.13.7). The 1.14.5 counts: sandhi 1,122, h2 1,794, alloc 631, rpc 397, server 270, client 642, h2_live 227, stream 265, discovery 67, raw include 1. The 1.14.1 suites: `tests/server.tcyr` **264**, `tests/client.tcyr` **551**, `tests/h2_live.tcyr` **227**, `tests/stream.tcyr` **265**, `tests/discovery.tcyr` **63** (under wine 258 / 524 / 227 / 256 / 49). Per-suite history of the older five:
+**5,555 assertions green** across ten suites at 1.14.8 on Linux (CI runs all ten; 5,436 at 1.14.7, 5,416 at 1.14.5, 5,395 at 1.14.4, 5,365 at 1.14.3, 5,305 at 1.14.2, 5,238 at 1.14.1, 3,394 across five at 1.14.0, 3,330 at 1.13.7). The 1.14.8 counts: sandhi 1,122, h2 1,794, alloc 631, rpc 500, server 284, client 658, h2_live 227, stream 265, discovery 73, raw include 1 (under wine 5,454). The 1.14.5 counts: sandhi 1,122, h2 1,794, alloc 631, rpc 397, server 270, client 642, h2_live 227, stream 265, discovery 67, raw include 1. The 1.14.1 suites: `tests/server.tcyr` **264**, `tests/client.tcyr` **551**, `tests/h2_live.tcyr` **227**, `tests/stream.tcyr` **265**, `tests/discovery.tcyr` **63** (under wine 258 / 524 / 227 / 256 / 49). Per-suite history of the older five:
 
 - `tests/sandhi.tcyr` — **1,122** at 1.14.1; **1,113** on Linux (+36 at 1.14.0, `server/1140/*`: the idle worker, the send timeout, the per-peer cap, chunked request bodies end to end and a byte at a time; +11 at 1.13.7: the headers and DNS over-read rows, the NUL-field row; 1,048 at 1.13.1; +18 in `server/framing/no_global_heap`). On Windows (CI's `windows` job since 1.11.3; measured under wine) **1,097**, all passing; as aarch64 under qemu (since 1.12.3) **1,113**, all passing. On Windows the fd-leak checks and the AF_UNIX closed-peer rows skip, and the Windows errno rows run. Coverage: headers / URL / response / client + redirect security (cred-strip cross-authority, https→http refusal, 303→GET) / DNS / discovery (incl. the 1.5.5 mDNS QM wire checks + a loopback live receive round-trip) / TLS policy + fingerprint (incl. the 1.6.0 native trust/mTLS enforcement-available + pin-available flips) / SSE / streaming (incl. the 1.6.5 split-inter-chunk-CRLF decoder fix — leading-CRLF parse + split-across-append round-trip, both fail pre-fix) / **download** (1.6.4: result accessors, fd-sink temp-file round-trip + write-error signal, redirect-target resolver across 302/200/follow-off/hops-exhausted/no-Location/downgrade-sentinel) / **server SIGPIPE guard** (1.6.6: `_sandhi_server_ignore_sigpipe()` returns 0 + idempotent) / **server routing** (1.6.7: `route_match` exact/`:name`-capture/segment-count/non-absolute, `_param_int` numeric+non-numeric→-1+oob, router add/cap-full, `router_dispatch` 200/404/405 + query-strip — 28 assertions) / **server TLS** (1.6.8: options `_tls`/`_get_tls` + `_backlog` decouple/floor, `SandhiConn` plain accessors + `conn_write`/`send_*_c` over a /dev/null conn, conn-aware `dispatch_c`/`router_handler_c` 200/404/405 — 22 assertions) / **client dispatch thread-safety** (1.6.9: the `_sandhi_reqctx_*` per-call request context — ctx==0 module-global fallback + per-call isolation, proving a context's open-error / cred-digest don't leak into a sibling context or the module global — 14 assertions) / **mDNS QU receive** (1.6.12: the `discovery/local/qu_unicast` loopback dispatch gate — an unconnected RX receives a unicast reply with a connected TX coexisting on the same port via `SO_REUSEPORT` — 1 assertion).
 - `tests/h2.tcyr` — **1,794** at 1.14.1; **1,716** (+25 at 1.13.7: the size-update cap, the integer bound, the HPACK over-read row, the HPACK NUL row) — HPACK static + Huffman (RFC 7541 C.4.1) / frame wire format / conn lifecycle / request-encode + roundtrip / response-decode / pool routing.
@@ -1156,13 +1178,14 @@ list this replaced predated every adoption below.
 
 ## Next
 
-**1.14.x is open** at 1.14.7 (a pooled start's records freed by its last thread; 1.14.6 mDNS
+**1.14.x is open** at 1.14.8 (`sandhi_json_get_string` decodes, D8; PUT / DELETE with options;
+1.14.7 a pooled start's records freed by its last thread; 1.14.6 mDNS
 one-shot queries; 1.14.5 six of the 1.14.1 audit's remainders; 1.14.4 a caller's own
 TLS ALPN list, the line's last proposal item;
 1.14.3 JSON Merge Patch, with JSON-RPC batch held for a consumer ask since MCP removed
 batching; 1.14.2 the roadmap's quick items; 1.14.1 the P(-1) audit and repair sweep; 1.14.0
 the pin to 6.7.18 and the eight consumer-filed defects of 2026-11-02 – 11-17). **Next:
-1.14.8** the shared bind row on macOS (provisional). Sixteen stdlib asks from the audit are open upstream; ask 13 (a park with a
+1.14.9** the shared bind row on macOS (provisional). Sixteen stdlib asks from the audit are open upstream; ask 13 (a park with a
 deadline in `lib/async.cyr`) blocks `run_async` cooperative I/O (S2-06), and ask 15 (`chan_free`)
 the channel a pooled start keeps; neither takes a number until it ships. No other sandhi defect is open; pramana's static-data advisory is open as an upstream item (the `.bss` is
 the stdlib's, `lib/tls.cyr` / sigil). sandhi's TLS server inherits 6.7.16's recorded

@@ -6,9 +6,11 @@
 > [`proposals/`](proposals/README.md); bugs + consumer-coordination in
 > [`issues/`](issues/README.md). When an item ships it moves out of this file
 > (into the CHANGELOG), so everything here is still to-do. Last swept clean of
-> completed work on **2026-12-08** at 1.14.7: a pooled start's records are freed by the last
-> of its threads to let go of them (its handoff channel waits on a stdlib `chan_free`, under
-> *Blocked on another repo*). 1.14.6 made the default mDNS lookup a one-shot query from an
+> completed work on **2026-12-11** at 1.14.8: `sandhi_json_get_string` decodes (the
+> maintainer's decision D8), `sandhi_json_get_raw` keeps the raw token, and PUT / DELETE take
+> options; both items were filed against cyrius on 2026-12-06. 1.14.7 freed a pooled start's
+> records by the last of its threads to let go of them (its handoff channel waits on a stdlib
+> `chan_free`, under *Blocked on another repo*). 1.14.6 made the default mDNS lookup a one-shot query from an
 > ephemeral port (Windows keeps the QU query until lib/net has `sendto` there, likewise). 1.14.5 shipped six of the 1.14.1 audit's remainders (the
 > maintainer's call); of the larger ones, `run_async` cooperative I/O waits on a stdlib verb,
 > under *Blocked on another repo*, and took no number. 1.14.4 shipped a caller's
@@ -49,12 +51,13 @@ is currently **cyrius 6.7.18** (since 1.14.0; the full trail is in `state.md`).
 ## 1.14.x — Proposals: RPC and TLS surface
 
 1.14.5 shipped six of the 1.14.1 audit's narrowed remainders, 1.14.6 the mDNS one and 1.14.7
-the pooled servers' per-start records. `run_async` cooperative I/O (S2-06) and the pooled
+the pooled servers' per-start records; 1.14.8 took the two consumer-filed items of 2026-12-06
+(the JSON string contract, the RPC options residue). `run_async` cooperative I/O (S2-06) and the pooled
 servers' handoff channel need stdlib verbs and are under *Blocked on another repo*: a blocked
 item takes no number here and lands on whatever line is open once its verb ships. The finding
 ids are the CHANGELOG [1.14.1] ones.
 
-- **1.14.8 — The shared bind row runs on macOS** (`tests/discovery.tcyr`,
+- **1.14.9 — The shared bind row runs on macOS** (`tests/discovery.tcyr`,
   `test_mdns_bind_shared`; provisional, may slip). The row (the QM receive socket binds
   beside a responder holding the port with SO_REUSEADDR only) is skipped on macOS because
   the 1.14.5 wildcard bind failed there beside such a holder. Since 1.14.6 the socket binds
