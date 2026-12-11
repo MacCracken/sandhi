@@ -1812,3 +1812,25 @@ fn sandhi_http_post_opts(url, user_headers, body, body_len, opts): i64 {
     return sandhi_http_post_opts_a(default_alloc(), url, user_headers, body, body_len, opts);
 }
 
+# PUT and DELETE with options (1.14.8): the request's timeouts, response
+# cap, redirect following, pool and TLS policy, as the GET and POST forms
+# take them. Through 1.14.7 only the _retry and _auto forms took options
+# for these methods, so a plain DELETE (a W3C session's end) could not be
+# bounded. With opts 0 they are sandhi_http_put / sandhi_http_delete,
+# which no timeout bounds.
+fn sandhi_http_put_opts_a(a, url, user_headers, body, body_len, opts): i64 {
+    return _sandhi_http_dispatch_a(a, "PUT", url, user_headers, body, body_len, opts);
+}
+
+fn sandhi_http_put_opts(url, user_headers, body, body_len, opts): i64 {
+    return sandhi_http_put_opts_a(default_alloc(), url, user_headers, body, body_len, opts);
+}
+
+fn sandhi_http_delete_opts_a(a, url, user_headers, opts): i64 {
+    return _sandhi_http_dispatch_a(a, "DELETE", url, user_headers, 0, 0, opts);
+}
+
+fn sandhi_http_delete_opts(url, user_headers, opts): i64 {
+    return sandhi_http_delete_opts_a(default_alloc(), url, user_headers, opts);
+}
+

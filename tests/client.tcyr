@@ -4789,6 +4789,74 @@ fn test_conn_open_alpn() {
     return 0;
 }
 
+# ---- 1.14.8: PUT and DELETE take options --------------------------------
+
+# The silent listener's watch: closes it after 4 s (or once told), so a call
+# that is not bounded fails on the reset instead of hanging the suite.
+var _tc_sil_fd = 0 - 1;
+var _tc_sil_done = 0;
+
+fn _tc_sil_watch(arg) {
+    var t0 = clock_now_ms();
+    while (_tc_sil_done == 0 && clock_now_ms() - t0 < 4000) { sleep_ms(10); }
+    sock_close(_tc_sil_fd);
+    return 0;
+}
+#
+# sandhi_http_put_opts(_a) / sandhi_http_delete_opts(_a): the method and body
+# on the wire, the response cap, redirect following, an arena, and a bound on
+# a peer that never answers. Through 1.14.7 neither existed (cyrius issue
+# 2026-12-06, the RPC calls take no options). Mutation: dispatching them with
+# opts 0 fails the cap, redirect and timeout rows.
+fn test_put_delete_opts() {
+    var th = _tc_start(24621);
+    if (th == 0) { assert_eq(1, 1, "put/delete opts: loopback unavailable — skipped"); return 0; }
+    var o = sandhi_http_options_new();
+    sandhi_http_options_read_ms(o, 2000);
+    var r = sandhi_http_put_opts(_tc_url(24621, "/put-me"), 0, "data", 4, o);
+    assert_eq(sandhi_http_status(r), 200, "put opts: 200");
+    assert_eq(_tc_pfx(_tc_last, "PUT /put-me HTTP/1.1"), 1, "put opts: a PUT on the wire");
+    assert_eq(_tc_req_clen(_tc_last, strlen(_tc_last)), 4, "put opts: with its body's length");
+    r = sandhi_http_delete_opts(_tc_url(24621, "/del-me"), 0, o);
+    assert_eq(sandhi_http_status(r), 200, "delete opts: 200");
+    assert_eq(_tc_pfx(_tc_last, "DELETE /del-me HTTP/1.1"), 1, "delete opts: a DELETE on the wire");
+    var cap = sandhi_http_options_new();
+    sandhi_http_options_max_response_bytes(cap, 1000);
+    assert_eq(sandhi_http_err_kind(sandhi_http_delete_opts(_tc_url(24621, "/big"), 0, cap)), SANDHI_ERR_PROTOCOL, "delete opts: the response cap applies");
+    assert_eq(sandhi_http_err_kind(sandhi_http_put_opts(_tc_url(24621, "/big"), 0, "d", 1, cap)), SANDHI_ERR_PROTOCOL, "put opts: the response cap applies");
+    assert_eq(sandhi_http_err_kind(sandhi_http_delete_opts(_tc_url(24621, "/big"), 0, 0)), SANDHI_OK, "delete opts: opts 0 is the default cap");
+    var fo = sandhi_http_options_new();
+    sandhi_http_options_follow_redirects(fo, 1);
+    assert_eq(sandhi_http_status(sandhi_http_delete_opts(_tc_url(24621, "/302"), 0, fo)), 200, "delete opts: follows a redirect when asked");
+    assert_eq(_tc_pfx(_tc_last, "DELETE /next HTTP/1.1"), 1, "delete opts: the DELETE goes to the Location");
+    assert_eq(sandhi_http_status(sandhi_http_delete_opts(_tc_url(24621, "/302"), 0, o)), 302, "delete opts: and does not when not asked");
+    var ar = arena_allocator_growable(65536);
+    assert_eq(sandhi_http_status(sandhi_http_put_opts_a(ar, _tc_url(24621, "/a"), 0, "xy", 2, o)), 200, "put opts _a: through an arena");
+    assert_eq(sandhi_http_status(sandhi_http_delete_opts_a(ar, _tc_url(24621, "/a"), 0, o)), 200, "delete opts _a: through an arena");
+    reset_via(ar);
+    _tc_end(th);
+    # A listener that never accepts: the connect completes in its backlog and
+    # no answer ever comes.
+    var lfd = _tc_listen(24622);
+    if (lfd < 0) { assert_eq(1, 1, "put/delete opts: silent listener unavailable — skipped"); return 0; }
+    _tc_sil_fd = lfd;
+    _tc_sil_done = 0;
+    var wt = thread_create(&_tc_sil_watch, 0);
+    var to = sandhi_http_options_new();
+    sandhi_http_options_read_ms(to, 300);
+    sandhi_http_options_total_ms(to, 300);
+    var t0 = clock_now_ms();
+    var k1 = sandhi_http_err_kind(sandhi_http_delete_opts(_tc_url(24622, "/session/s"), 0, to));
+    var k2 = sandhi_http_err_kind(sandhi_http_put_opts(_tc_url(24622, "/x"), 0, "{}", 2, to));
+    var ms = clock_now_ms() - t0;
+    _tc_sil_done = 1;
+    thread_join(wt);
+    assert_eq(k1, SANDHI_ERR_TIMEOUT, "delete opts: a silent peer is TIMEOUT");
+    assert_eq(k2, SANDHI_ERR_TIMEOUT, "put opts: a silent peer is TIMEOUT");
+    assert_lt(ms, 3000, "put/delete opts: both at their bound");
+    return 0;
+}
+
 fn main() {
     # Forked rows first, while no other thread exists.
     test_group("client/1141/location_oom_no_crash");
@@ -4984,6 +5052,9 @@ fn main() {
     test_group("client/1141/chunked_oom_is_internal");
     test_chunked_oom_is_internal();
     test_chunked_oom_is_internal_live();
+
+    test_group("client/1148/put_delete_opts");
+    test_put_delete_opts();
 
     return assert_summary();
 }
