@@ -57,7 +57,7 @@ servers' handoff channel need stdlib verbs and are under *Blocked on another rep
 item takes no number here and lands on whatever line is open once its verb ships. The finding
 ids are the CHANGELOG [1.14.1] ones.
 
-- **1.14.9 — The shared bind row runs on macOS** (`tests/discovery.tcyr`,
+- **1.14.10 — The shared bind row runs on macOS** (`tests/discovery.tcyr`,
   `test_mdns_bind_shared`; provisional, may slip). The row (the QM receive socket binds
   beside a responder holding the port with SO_REUSEADDR only) is skipped on macOS because
   the 1.14.5 wildcard bind failed there beside such a holder. Since 1.14.6 the socket binds

@@ -120,11 +120,18 @@ fn sandhi_download_stopped(r): i64 { if (r == 0) { return 0; } return load64(r +
 
 # Write the whole [buf, buf+len) to the fd in `ctx`, looping over
 # partial writes. Returns 1 to continue, (0 - 1) on a write error.
+# Each write asks for at most 1 GiB (1.14.9): macOS refuses a count over INT_MAX and Windows' WriteFile
+# takes a 32-bit count (2^32 wrapped to 0). cyrius issues/2026-12-11-fold-io-loops-pass-one-request-over-int-max.md.
+fn _sandhi_dl_rw_chunk(n): i64 {
+    if (n > 1073741824) { return 1073741824; }
+    return n;
+}
+
 fn _sandhi_dl_fd_sink(ctx, buf, len): i64 {
     var fd = ctx;
     var off = 0;
     while (off < len) {
-        var w = file_write(fd, buf + off, len - off);
+        var w = file_write(fd, buf + off, _sandhi_dl_rw_chunk(len - off));
         if (w <= 0) { return 0 - 1; }
         off = off + w;
     }

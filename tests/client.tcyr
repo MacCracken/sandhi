@@ -5056,6 +5056,12 @@ fn main() {
     test_group("client/1148/put_delete_opts");
     test_put_delete_opts();
 
+    # 1.14.9: the download sink asks for at most 1 GiB per write (macOS refuses a count over INT_MAX; Windows
+    # takes a 32-bit count, 2^32 wrapped to 0). cyrius issues/2026-12-11-fold-io-loops-pass-one-request-over-int-max.md.
+    assert_eq(_sandhi_dl_rw_chunk(4096), 4096, "_sandhi_dl_rw_chunk: a small write is itself");
+    assert_eq(_sandhi_dl_rw_chunk(1073741824), 1073741824, "_sandhi_dl_rw_chunk: exactly 1 GiB");
+    assert_eq(_sandhi_dl_rw_chunk(2147483648), 1073741824, "_sandhi_dl_rw_chunk: INT_MAX + 1, 1 GiB");
+    assert_eq(_sandhi_dl_rw_chunk(4294967296), 1073741824, "_sandhi_dl_rw_chunk: 2^32, 1 GiB");
     return assert_summary();
 }
 

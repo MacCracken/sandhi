@@ -4,6 +4,30 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.14.9] — 2026-12-12
+
+Two fixes found by cyrius 6.7.19. Pin unchanged (cyrius 6.7.18); the public API and the bundles' Requires are
+unchanged.
+
+### Fixed
+
+- **The download sink asks for at most 1 GiB per write.** `_sandhi_dl_fd_sink` handed the whole remainder of a
+  received block to one `file_write`. macOS refuses a count over INT_MAX (EINVAL) and Windows' WriteFile takes a
+  32-bit count, so a 2^32 request wrapped to 0 and the download failed. Each write is now `_sandhi_dl_rw_chunk(n)`, at
+  most 1 GiB, as cyrius's `lib/io.cyr` does since 6.7.19 (`_io_rw_chunk`). cyrius
+  `docs/development/issues/2026-12-11-fold-io-loops-pass-one-request-over-int-max.md`. Rows: `tests/client.tcyr` +4
+  (4096, exactly 1 GiB, INT_MAX + 1, 2^32); 662 / 662.
+- **The fuzz driver gives a real digest and a real case number where no shared page maps, and a case that exits 0
+  is not a pass.** `fuzz/fz_driver.cyr` mapped its case record MAP_SHARED and, when that failed (cx, agnos), fell back
+  to `alloc(16)` and still forked, so the parent read its own copy: every run printed `digest 0` (a `--poison=ab`
+  differential could not differ there) and a failing case was named `case -1`. A case that called `exit(0)` ended
+  the run as `<n> cases, digest 0`, exit 0 — a pass with the rest of the cases never run. The child now records into
+  a file both processes hold (or the cases run in-process), the parent checks the record it reads back, and the
+  record names case n only after the last case. cyrius 6.7.19's fix of its own copy, ported (cyrius
+  `docs/development/issues/2026-12-11-sandhi-fz-driver-private-page-fork-and-exit-zero-digest.md`). `cyrius fuzz`:
+  15 / 15 natively.
+
+
 ## [1.14.8] — 2026-12-11
 
 **A JSON string comes back decoded, and PUT and DELETE take options.** No pin change (6.7.18).
