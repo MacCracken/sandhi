@@ -16,7 +16,8 @@ bundles' Requires are unchanged.
   on Linux and macOS, 56 on Windows and 48 on agnos: true through cyrius 6.7.20 (every installed slot from 6.7.10 to
   6.7.20), but cyrius 6.7.21's park with a deadline grows `TASK_SIZE` to 80 on Linux, cx and macOS and 88 on Windows
   (agnos stays 48). The function reads `TASK_SIZE` and `RT_SIZE`, so the arena already follows; only the comment was
-  stale. The five dist bundles carry the new comment and version header.
+  stale. The five dist bundles carry the new version header; dist/sandhi.cyr and dist/sandhi-server.cyr also carry
+  the new comment.
 
 ## [1.14.9] — 2026-12-12
 

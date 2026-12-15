@@ -16,8 +16,8 @@ unchanged.
   this release.
 - **Next on the line:** 1.14.11 the shared bind row on macOS (provisional; a test change).
 - **Counts:** unchanged from 1.14.9 — **5,559 assertions** on Linux; 15/15 fuzz.
-- **dist:** all five bundles regenerated (the comment and the version header); `.deps` leaf sets
-  unchanged.
+- **dist:** all five bundles regenerated (the version header; the comment in sandhi.cyr and
+  sandhi-server.cyr); `.deps` leaf sets unchanged.
 - Re-vendored into cyrius 6.7.21 (in flight), which folds it.
 
 **1.14.9** — 2026-12-12. **Two fixes found by cyrius 6.7.19.** No pin change (6.7.18), no new
