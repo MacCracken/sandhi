@@ -4,6 +4,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.14.10] — 2026-12-14
+
+A comment, found by cyrius 6.7.21's docs pass. ⛔ Tag only after cyrius 6.7.21 is out: the comment states
+6.7.21's sizes, and 6.7.21 folds this release. Pin unchanged (cyrius 6.7.18); the code, the public API and the
+bundles' Requires are unchanged.
+
+### Changed
+
+- **`_sandhi_server_async_arena_size`'s comment gives the task sizes per cyrius version.** It said a task is 64 bytes
+  on Linux and macOS, 56 on Windows and 48 on agnos: true through cyrius 6.7.20 (every installed slot from 6.7.10 to
+  6.7.20), but cyrius 6.7.21's park with a deadline grows `TASK_SIZE` to 80 on Linux, cx and macOS and 88 on Windows
+  (agnos stays 48). The function reads `TASK_SIZE` and `RT_SIZE`, so the arena already follows; only the comment was
+  stale. The five dist bundles carry the new comment and version header.
+
 ## [1.14.9] — 2026-12-12
 
 Two fixes found by cyrius 6.7.19. Pin unchanged (cyrius 6.7.18); the public API and the bundles' Requires are
