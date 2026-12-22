@@ -275,10 +275,10 @@ fn test_mdns_matcher_live() {
 # systemd-resolved): the resolver's RX still binds beside it. Through 1.14.0
 # it set SO_REUSEPORT only, so the bind failed and every lookup missed.
 # Mutation: dropping sock_reuse fails the bind. A port held with neither
-# option still fails, and is logged once. The shared row is Linux's case:
-# Windows' sock_reuse is SO_EXCLUSIVEADDRUSE, and the macOS skip dates from
-# the wildcard RX of 1.14.5, which XNU refused beside a holder without
-# SO_REUSEPORT (mDNSResponder sets it); roadmap 1.14.8 runs it on macOS.
+# option still fails, and is logged once. The shared row runs on Linux, and on
+# macOS since 1.14.11: the RX binds the group since 1.14.6, which XNU allows
+# beside a wildcard holder (the wildcard RX of 1.14.5 was refused there).
+# Windows' sock_reuse is SO_EXCLUSIVEADDRUSE, so there it is skipped.
 # The exclusive row runs everywhere, its holder on the address the RX binds
 # (the group; INADDR_ANY on Windows): XNU lets a SO_REUSEADDR socket bind a
 # specific address beside a wildcard holder, so a wildcard holder refuses the
@@ -287,11 +287,7 @@ fn test_mdns_bind_shared() {
     #ifdef CYRIUS_TARGET_WIN
     assert_eq(1, 1, "mdns/bind: no SO_REUSEADDR-only holder on Windows — skipped");
     #endif
-    #ifdef CYRIUS_TARGET_MACOS
-    assert_eq(1, 1, "mdns/bind: no SO_REUSEADDR-only holder on macOS — skipped");
-    #endif
     #ifndef CYRIUS_TARGET_WIN
-    #ifndef CYRIUS_TARGET_MACOS
     var ht, holder = udp_socket();
     if (is_err_result(ht) == 1) { assert_eq(1, 1, "mdns/bind: no UDP — skipped"); return 0; }
     sock_reuse(holder);
@@ -305,7 +301,6 @@ fn test_mdns_bind_shared() {
     if (rx >= 0) { ok = 1; net_drop_multicast(rx, _t_grp(), _t_lo()); sock_close(rx); }
     sock_close(holder);
     assert_eq(ok, 1, "mdns/bind: the RX binds beside a SO_REUSEADDR holder");
-    #endif
     #endif
 
     var xt, excl = udp_socket();
