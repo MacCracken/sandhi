@@ -3266,13 +3266,10 @@ fn test_eintr_retried() {
 }
 
 # R5 C3: SO_RCVTIMEO / SO_SNDTIMEO bound each recv / send of the public
-# helpers, and one a signal interrupts is made again with the socket's whole
-# timeout, as TEMP_FAILURE_RETRY makes it (documented on sandhi_conn_send_all,
-# sandhi_conn_recv_all and sandhi_conn_recv_all_deadline): a stream of signals
-# faster than the timeout holds recv_all or send_all until it stops. A caller
-# wanting a bound on the whole call passes a deadline to
-# sandhi_conn_recv_all_deadline, which the signals never stretch: the deadline
-# is checked again after each interruption. Here the process is stopped and
+# helpers (test_eintr_timeout_not_stretched). A caller wanting a bound on the
+# whole call passes a deadline to sandhi_conn_recv_all_deadline, which signals
+# never stretch either: the deadline is checked again after each interruption.
+# Here the process is stopped and
 # continued 20 times, 130 ms apart (2.6 s), while a drain with a 500 ms
 # deadline waits on a silent peer with SO_RCVTIMEO 300 ms. Mutation: a
 # plaintext wait not bounded by what is left of the deadline fails the bound
@@ -3301,6 +3298,72 @@ fn test_eintr_deadline_not_stretched() {
     sock_close(c);
     assert_eq(n, 0 - _SANDHI_EAGAIN, "eintr deadline: a silent peer under signals is a timeout");
     assert_lt(ms, 1800, "eintr deadline: at the deadline, not after the signals stop");
+    return 0;
+}
+
+# 1.14.11: a plaintext recv of sandhi_conn_recv_all (k 0) and a send of
+# sandhi_conn_send_all (k 1) that signals interrupt end at the socket's own
+# timeout, 300 ms, and leave it as it was. The process is stopped and continued
+# 20 times, 130 ms apart (2.6 s), before a peer that neither sends nor reads.
+# Through 1.14.10 each interrupted call was made again with the whole timeout,
+# so signals faster than it held the call until they stopped (stdlib ask 9:
+# lib/net could not read the timeout back). Mutation: making the call again
+# without re-arming what is left (`_sandhi_conn_eintr_left`) fails both bounds;
+# not putting the timeout back (`_sandhi_conn_eintr_done`), a call that is
+# interrupted and then succeeds, fails the last row.
+fn test_eintr_timeout_not_stretched() {
+    var peer[8];
+    var k = 0;
+    while (k < 2) {
+        var pid = _tc_stopper_start(20);
+        if (pid < 0) { assert_eq(1, 1, "eintr timeout: pipes or fork unavailable — skipped"); return 0; }
+        var c = _tc_pair(24636 + k, &peer, k);
+        if (c < 0) {
+            _tc_stopper_end(pid);
+            assert_eq(1, 1, "eintr timeout: loopback unavailable — skipped");
+            return 0;
+        }
+        var conn = _tc_plain_conn(c, 0);
+        var buf = alloc(1048577);
+        var n = 0;
+        var opt = _SANDHI_SO_RCVTIMEO;
+        if (k == 1) { opt = _SANDHI_SO_SNDTIMEO; }
+        _sandhi_conn_set_timeout_ms(c, 300, opt);
+        _tc_stopper_go();
+        var t0 = clock_now_ms();
+        if (k == 0) { n = sandhi_conn_recv_all(conn, buf, 32); }
+        else { n = sandhi_conn_send_all(conn, buf, 1048576); }
+        var ms = clock_now_ms() - t0;
+        _tc_stopper_wait();
+        _tc_stopper_end(pid);
+        sock_close(load64(&peer));
+        sock_close(c);
+        assert_eq(n, 0 - _SANDHI_EAGAIN, "eintr timeout: a silent peer under signals is a timeout");
+        assert_lt(ms, 1800, "eintr timeout: at the socket's timeout, not after the signals stop");
+        k = k + 1;
+    }
+
+    # Interrupted once, then answered: the socket keeps its 3 s.
+    var pid2 = _tc_stopper_start(1);
+    if (pid2 < 0) { return 0; }
+    var c2 = _tc_pair(24638, &peer, 0);
+    if (c2 < 0) {
+        _tc_stopper_end(pid2);
+        return 0;
+    }
+    _sandhi_conn_set_timeout_ms(c2, 3000, _SANDHI_SO_RCVTIMEO);
+    _tc_drained = 0 - 1;
+    var th = thread_create(&_tc_eintr_peer, load64(&peer));
+    if (th != 0) {
+        _tc_stopper_go();
+        var b[64];
+        var got = sandhi_conn_recv_all(_tc_plain_conn(c2, 0), &b, 5);
+        thread_join(th);
+        assert_eq(got, 5, "eintr timeout: a recv interrupted once reads on");
+        assert_eq(sock_get_recv_timeout(c2), 3000, "eintr timeout: and leaves the socket's timeout as it was");
+    }
+    _tc_stopper_end(pid2);
+    sock_close(c2);
     return 0;
 }
 
@@ -3363,6 +3426,11 @@ fn test_eintr_retried() {
 
 fn test_eintr_deadline_not_stretched() {
     assert_eq(1, 1, "eintr deadline: the stop-and-continue trigger is Linux's — skipped");
+    return 0;
+}
+
+fn test_eintr_timeout_not_stretched() {
+    assert_eq(1, 1, "eintr timeout: the stop-and-continue trigger is Linux's — skipped");
     return 0;
 }
 
@@ -5174,6 +5242,7 @@ fn main() {
     test_group("client/1141/eintr_retried");
     test_eintr_retried();
     test_eintr_deadline_not_stretched();
+    test_eintr_timeout_not_stretched();
     test_tls_eintr_total_ms();
 
     test_group("client/1141/resolv_conf_ipv6_nameserver");

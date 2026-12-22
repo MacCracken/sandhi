@@ -1515,22 +1515,59 @@ fn sandhi_conn_send(conn, buf, len): i64 {
     return t.send(buf, len);
 }
 
+# A send or recv on `fd` begun at `t0` (clock_now_ms) that a signal
+# interrupted is to be made again: 1 with what is left of the socket's timeout
+# armed (`opt`: _SANDHI_SO_RCVTIMEO or _SANDHI_SO_SNDTIMEO), 0 once it has
+# passed. The word at `tmo` is -1 before the first interruption, then the
+# timeout read off the socket (0: none), for `_sandhi_conn_eintr_done`.
+#
+# 1.14.11 — sandhi_conn_send_all and sandhi_conn_recv_all made the call again
+# with the whole timeout, which they could not read (stdlib ask 9, cyrius
+# 6.7.21's getters): signals faster than it held them until they stopped.
+fn _sandhi_conn_eintr_left(fd, opt, t0, tmo): i64 {
+    if (load64(tmo) < 0) {
+        var ms = 0;
+        if (opt == _SANDHI_SO_SNDTIMEO) { ms = sock_get_send_timeout(fd); }
+        else { ms = sock_get_recv_timeout(fd); }
+        if (ms < 0) { ms = 0; }
+        store64(tmo, ms);
+    }
+    if (load64(tmo) == 0) { return 1; }
+    var left = load64(tmo) - (clock_now_ms() - t0);
+    if (left <= 0) { return 0; }
+    _sandhi_conn_set_timeout_ms(fd, left, opt);
+    return 1;
+}
+
+# The call `_sandhi_conn_eintr_left` watched is over: put the socket's timeout
+# back if it was re-armed.
+fn _sandhi_conn_eintr_done(fd, opt, tmo): i64 {
+    if (load64(tmo) > 0) { _sandhi_conn_set_timeout_ms(fd, load64(tmo), opt); }
+    store64(tmo, 0 - 1);
+    return 0;
+}
+
 # Send a full cstr. Loops on partial writes. Returns 0 on success,
 # `0 - _SANDHI_EAGAIN` on send-timeout, -1 on any other failure. SO_SNDTIMEO
-# bounds each write, not the whole call. A plaintext write a signal interrupted before any byte
-# went (EINTR) is made again (1.14.1; it was -1) with the socket's whole
-# SO_SNDTIMEO, as TEMP_FAILURE_RETRY makes it: signals arriving faster than
-# that timeout hold the call until they stop. This helper cannot know the
-# timeout the socket was given, so it cannot re-arm only what is left of it,
-# as the client's own writes do (they know write_ms). On a TLS conn nothing is
-# made again: the TLS layer reports an interrupted write as a failed one, so
-# the call returns -1 and the session is over (a stdlib limit).
+# bounds each write, not the whole call. A plaintext write a signal
+# interrupted before any byte went (EINTR) is made again (1.14.1; it was -1)
+# with what is left of the socket's SO_SNDTIMEO (1.14.11). On a TLS conn the
+# TLS layer makes it again itself, with the whole timeout (cyrius 6.7.19): there
+# signals faster than SO_SNDTIMEO hold the call until they stop.
 fn sandhi_conn_send_all(conn, buf, len): i64 {
     var sent = 0;
+    var t0 = 0;
+    var tmo[8];
+    store64(&tmo, 0 - 1);
     while (sent < len) {
+        if (load64(&tmo) < 0) { t0 = clock_now_ms(); }
         var n = sandhi_conn_send(conn, buf + sent, len - sent);
+        if (n == 0 - _SANDHI_EINTR) {
+            if (_sandhi_conn_eintr_left(sandhi_conn_fd(conn), _SANDHI_SO_SNDTIMEO, t0, &tmo) == 1) { continue; }
+            n = 0 - _SANDHI_EAGAIN;
+        }
+        if (load64(&tmo) >= 0) { _sandhi_conn_eintr_done(sandhi_conn_fd(conn), _SANDHI_SO_SNDTIMEO, &tmo); }
         if (n == 0 - _SANDHI_EAGAIN) { return 0 - _SANDHI_EAGAIN; }
-        if (n == 0 - _SANDHI_EINTR) { continue; }
         if (n <= 0) { return 0 - 1; }
         sent = sent + n;
     }
@@ -1558,11 +1595,9 @@ fn sandhi_conn_recv(conn, buf, max): i64 {
 # max reached. Returns total bytes read on success; `0 - _SANDHI_EAGAIN`
 # if read-timeout fires; `0 - 1` for any other error. Always null-
 # terminates buf at the returned length (buf must have room for max+1).
-# SO_RCVTIMEO bounds each recv, not the drain. A plaintext recv a signal
-# interrupts is made again with the socket's whole timeout; on a TLS conn the
-# interruption fails the drain (-1) and the session (see
-# `sandhi_conn_recv_all_deadline`). For a bound on the whole call, on either
-# transport, pass a deadline there.
+# SO_RCVTIMEO bounds each recv, not the drain. For a bound on the whole call,
+# on either transport, pass a deadline to `sandhi_conn_recv_all_deadline`,
+# which also says what a signal does.
 fn sandhi_conn_recv_all(conn, buf, max): i64 {
     return sandhi_conn_recv_all_deadline(conn, buf, max, 0);
 }
@@ -1591,17 +1626,17 @@ fn sandhi_conn_recv_all(conn, buf, max): i64 {
 # 1.14.1 — a plaintext read a signal interrupted before any byte arrived
 # (EINTR: a handler installed without SA_RESTART, and any handler while the
 # socket has SO_RCVTIMEO) is made again, the deadline checked first. It ended
-# the drain as -1. With no deadline the read is made again with the socket's
-# whole SO_RCVTIMEO, as TEMP_FAILURE_RETRY makes it (this helper cannot know
-# the timeout the socket was given): signals arriving faster than that timeout
-# hold the drain until they stop. A deadline is never stretched by them. Over
-# TLS nothing is made again: with no deadline the TLS layer reports an
-# interrupted read as a failed one, so the drain returns -1 and the session is
-# over (a stdlib limit); under a deadline the TLS layer waits on the socket
-# itself, and a signal does not fail the read.
+# the drain as -1. With no deadline the read is made again with what is left of
+# the socket's SO_RCVTIMEO (1.14.11, `_sandhi_conn_eintr_left`). Signals never
+# stretch either. Over TLS the TLS layer makes it again itself (cyrius 6.7.19):
+# under a deadline within it, with none with the socket's whole timeout, so
+# there signals faster than SO_RCVTIMEO hold the drain until they stop.
 fn sandhi_conn_recv_all_deadline(conn, buf, max, deadline_ms): i64 {
     var plain = 0;
     if (deadline_ms > 0 && conn != 0 && sandhi_conn_kind(conn) != SANDHI_CONN_TLS) { plain = 1; }
+    var t0 = 0;
+    var tmo[8];
+    store64(&tmo, 0 - 1);
     var have = 0;
     while (have < max) {
         if (deadline_ms > 0) {
@@ -1617,14 +1652,23 @@ fn sandhi_conn_recv_all_deadline(conn, buf, max, deadline_ms): i64 {
                 if (w == 0 || w == 0 - _SANDHI_EINTR) { continue; }
             }
             _sandhi_conn_tls_bound(conn, 0, deadline_ms);
+        } elif (load64(&tmo) < 0) {
+            t0 = clock_now_ms();
         }
         var n = sandhi_conn_recv(conn, buf + have, max - have);
         if (deadline_ms > 0) { _sandhi_conn_tls_bound(conn, 0, 0); }
+        if (n == 0 - _SANDHI_EINTR) {
+            if (deadline_ms > 0
+              || _sandhi_conn_eintr_left(sandhi_conn_fd(conn), _SANDHI_SO_RCVTIMEO, t0, &tmo) == 1) {
+                continue;
+            }
+            n = 0 - _SANDHI_EAGAIN;
+        }
+        if (load64(&tmo) >= 0) { _sandhi_conn_eintr_done(sandhi_conn_fd(conn), _SANDHI_SO_RCVTIMEO, &tmo); }
         if (n == 0 - _SANDHI_EAGAIN) {
             store8(buf + have, 0);
             return 0 - _SANDHI_EAGAIN;
         }
-        if (n == 0 - _SANDHI_EINTR) { continue; }
         if (n < 0) { return 0 - 1; }
         if (n == 0) { break; }
         have = have + n;
