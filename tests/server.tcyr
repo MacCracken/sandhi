@@ -1026,9 +1026,15 @@ fn test_11411_async_caps_are_live() {
     if (c1 >= 0) { _sv_send_s(c1, "G"); }
     if (c2 >= 0) { _sv_send_s(c2, "G"); }
     sleep_ms(100);
+    # The third sends nothing: the refusal closes without reading, and with a
+    # request unread the close is a reset, at which Windows drops the 503.
     var buf = alloc(512);
-    var req = "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
-    _sv_ask_ms(26233, req, buf, 2000);
+    store8(buf, 0);
+    var c3 = _sv_connect(26233);
+    if (c3 >= 0) {
+        _sv_peek_ms(c3, buf, 512, 2000);
+        sock_close(c3);
+    }
     var third = _sv_starts(buf, "HTTP/1.1 503");
     if (c1 >= 0) { sock_close(c1); }
     if (c2 >= 0) { sock_close(c2); }
