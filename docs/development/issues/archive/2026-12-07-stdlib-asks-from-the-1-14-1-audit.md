@@ -16,7 +16,7 @@ one in 1.14.7. The items below are as filed.
 
 | Ask | cyrius | sandhi 1.14.11 |
 |---|---|---|
-| 1. DNS deadline on Windows | 6.7.22 `net_resolve_ipv4_ms` | **Adopted.** `total_ms` bounds the lookup there (310 ms for a 300 ms deadline on Windows 11, 2.7 s before); without one nothing changes. |
+| 1. DNS deadline on Windows | 6.7.22 `net_resolve_ipv4_ms` | **Adopted.** `total_ms` bounds the lookup there (310 ms for a 300 ms deadline on Windows 11, 1.3 to 3 s before); without one nothing changes. |
 | 2. Public scanners, IPv6 parser, scopes | 6.7.22 `net_nameserver_ipv4` / `_ipv6`, `net_hosts_ipv4`, `net_is_localhost`, `net_parse_ipv6`, `net_connect_nb6_scoped` | **Adopted.** sandhi's IPv6 parser, its IPv6 scan and the two private calls are gone; a nameserver with a zone is asked on its interface. |
 | 3. Timed lock | 6.7.21 `mutex_timedlock` | **Adopted.** An exchange with a deadline waits in the conn's lock instead of polling; the admission ticket stays, as the pool's retire and spare paths read it. |
 | 4. Failure injection | 6.7.21 `fl_fail_after` | **Adopted** for S5-19(b)'s row (`tests/h2.tcyr`). The table's vectors grow on `default_alloc()`, whose refusal still cannot be injected, so that half has no row. |
