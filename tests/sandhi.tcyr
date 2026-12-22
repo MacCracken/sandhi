@@ -4680,6 +4680,16 @@ fn test_discovery_daimon_url_building() {
     assert_streq(_sandhi_daimon_url("http://127.0.0.1:9000/", "yantra"),
       "http://127.0.0.1:9000/services/yantra",
       "daimon: url trailing slash absorbed");
+    # 1.14.11 — the name is one path segment, whatever it holds.
+    assert_streq(_sandhi_daimon_url("http://127.0.0.1:9000", "My-svc_1.0~b"),
+      "http://127.0.0.1:9000/services/My-svc_1.0~b", "daimon: an ordinary name goes as it is");
+    assert_streq(_sandhi_daimon_url("http://127.0.0.1:9000", "db#2"),
+      "http://127.0.0.1:9000/services/db%232", "daimon: a '#' does not end the path (it asked for db)");
+    assert_streq(_sandhi_daimon_url("http://127.0.0.1:9000", "db?x=1 y"),
+      "http://127.0.0.1:9000/services/db%3Fx%3D1%20y", "daimon: nor a '?', and a space goes encoded");
+    assert_streq(_sandhi_daimon_url("http://127.0.0.1:9000", "../admin%\xC3\xA9"),
+      "http://127.0.0.1:9000/services/..%2Fadmin%25%C3%A9", "daimon: and a '/' stays in the name");
+    assert_eq(_sandhi_daimon_url("http://127.0.0.1:9000", ".."), 0, "daimon: a name that is a dot segment is refused");
     return 0;
 }
 
@@ -4707,6 +4717,10 @@ fn test_discovery_daimon_parse_service_rejects_malformed() {
     assert_eq(_sandhi_daimon_parse_service("{\"host\":\"h\"}", "x"), 0, "daimon parse: no port → 0");
     assert_eq(_sandhi_daimon_parse_service("{\"host\":\"h\",\"port\":0}", "x"), 0, "daimon parse: port 0 → 0");
     assert_eq(_sandhi_daimon_parse_service("{\"host\":\"h\",\"port\":99999}", "x"), 0, "daimon parse: port >65535 → 0");
+    # 1.14.11 — a host that is not a non-empty string is a miss.
+    assert_eq(_sandhi_daimon_parse_service("{\"host\":{\"a\":1},\"port\":80}", "x"), 0, "daimon parse: an object for a host → 0");
+    assert_eq(_sandhi_daimon_parse_service("{\"host\":true,\"port\":80}", "x"), 0, "daimon parse: true for a host → 0");
+    assert_eq(_sandhi_daimon_parse_service("{\"host\":\"\",\"port\":80}", "x"), 0, "daimon parse: an empty host → 0");
     return 0;
 }
 

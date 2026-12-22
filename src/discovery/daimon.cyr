@@ -7,6 +7,8 @@
 #
 # Contract (this file is the reference):
 #
+#   ({name} is one path segment, percent-encoded since 1.14.11)
+#
 #   GET  {base}/services/{name}
 #       200 → {"host":"...","port":N}  (service found)
 #       404 → miss
@@ -80,20 +82,51 @@ fn _sandhi_discovery_daimon_ctx_new(base_url): i64 {
     return _sandhi_discovery_daimon_ctx_new_a(default_alloc(), base_url);
 }
 
+# 1 when `c` stands for itself in a URL path segment: RFC 3986 §2.3's
+# unreserved bytes.
+fn _sandhi_daimon_name_plain(c): bool {
+    if (c >= 48 && c <= 57) { return true; }
+    if ((c | 32) >= 97 && (c | 32) <= 122 && c < 128) { return true; }
+    if (c == 45 || c == 46 || c == 95 || c == 126) { return true; }     # - . _ ~
+    return false;
+}
+
 # Build "{base}/services/{name}" with trailing-slash normalization,
 # in one allocation from `a` (1.14.1: its scratch went to the global
-# heap whatever `a` was). Returns 0 on OOM or a 0 `base` / `name`.
+# heap whatever `a` was). Returns 0 on OOM, a 0 `base` / `name`, or the names
+# "." and "..", which a path cannot hold.
+#
+# 1.14.11 — every other byte of the name than an unreserved one is
+# percent-encoded, so the name stays one path segment. It went in raw: `db#2`
+# looked up and registered `db`, `db?x=1` was a query on `db`, and `../admin`
+# left /services/.
 fn _sandhi_daimon_url_a(a, base, name): i64 {
     if (base == 0 || name == 0) { return 0; }
+    if (streq(name, ".") == 1 || streq(name, "..") == 1) { return 0; }
     var blen = strlen(base);
     if (blen > 0 && load8(base + blen - 1) == 47) { blen = blen - 1; }
     var nl = strlen(name);
-    var out = alloc_via(a, blen + 10 + nl + 1);
+    var out = alloc_via(a, blen + 10 + nl * 3 + 1);
     if (out == 0) { return 0; }
     memcpy(out, base, blen);
     memcpy(out + blen, "/services/", 10);
-    memcpy(out + blen + 10, name, nl);
-    store8(out + blen + 10 + nl, 0);
+    var o = blen + 10;
+    var hex = "0123456789ABCDEF";
+    var i = 0;
+    while (i < nl) {
+        var c = load8(name + i);
+        if (_sandhi_daimon_name_plain(c) == 1) {
+            store8(out + o, c);
+            o = o + 1;
+        } else {
+            store8(out + o, 37);                                        # '%'
+            store8(out + o + 1, load8(hex + (c >> 4)));
+            store8(out + o + 2, load8(hex + (c & 15)));
+            o = o + 3;
+        }
+        i = i + 1;
+    }
+    store8(out + o, 0);
     return out;
 }
 
@@ -167,8 +200,14 @@ fn _sandhi_daimon_scratch_init(sc): i64 {
 # parse's own scratch (a pre-resolved "address") from `s`. Nothing is taken
 # from `a` before the answer is known to be one. Returns 0 on missing
 # fields, malformed input, or OOM.
+#
+# 1.14.11 — a `host` that is not a non-empty JSON string is a miss. An object,
+# `true` or a number came back as a service whose host was its JSON text, and
+# "" as one with no host, and a chain stopped there.
 fn _sandhi_daimon_parse_service_sa(a, s, body, name): i64 {
-    if (sandhi_json_has_path_a(s, body, "host") == 0) { return 0; }
+    var ht = _sandhi_json_get_text_a(s, body, "host");
+    if (ht == 0) { return 0; }
+    if (load8(ht) != 34 || load8(ht + 1) == 34) { return 0; }
     var port = _sandhi_json_path_int(body, "port");
     if (port <= 0) { return 0; }
     if (port > 65535) { return 0; }
