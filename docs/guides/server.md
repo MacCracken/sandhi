@@ -283,10 +283,12 @@ Since 1.14.1:
 - **`run_async` starts each connection's budget at accept,** and since 1.14.11 a slow
   client holds its own connection only: up to `max_conns` connections are read, and
   drained when refused, side by side, each under its own `idle_ms` and `request_ms`.
-  Through 1.14.10 one client that sent half a request held the server, a stop included,
-  for up to `request_ms`. A handler, and the write of its response, still run to
-  completion on the one thread. (On agnos, where a task cannot wait on a socket,
-  connections are served one at a time.)
+  Through 1.14.10 one client that sent half a request held the server for up to
+  `request_ms`. A stop still waits for the connections already accepted, each for its own
+  `idle_ms` and `request_ms` at most. When the process is out of descriptors the loop goes
+  on with the connections it has and tries the accept again, up to 250 ms later. A handler,
+  and the write of its response, still run to completion on the one thread. (On agnos, where
+  a task cannot wait on a socket, connections are served one at a time.)
 - **Each server keeps its own settings.** One process may run several servers (an HTTP
   redirect port beside `run_tls`, say): `max_request`, `request_ms`, the request-arena
   size and the request buffers are each server's own. Through 1.14.0 they were process

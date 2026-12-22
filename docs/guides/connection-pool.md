@@ -94,9 +94,12 @@ hands back to the caller — you don't have to do anything.
 
 ## Memory cost
 
-- **The pool:** a 64-byte struct and two maps, from the pool's allocator (the `a` of
-  `sandhi_http_pool_new_a`, the global heap for `sandhi_http_pool_new`). That allocator
-  must outlive the pool and must not be reset while the pool is in use.
+- **The pool:** a 64-byte struct, its lock and two maps, from the pool's allocator (the `a`
+  of `sandhi_http_pool_new_a`, the global heap for `sandhi_http_pool_new`). That allocator
+  must outlive the pool and must not be reset while the pool is in use. Since 1.14.11 the
+  maps grow there too, and an h2 connection an `_auto` promotion builds (about 1 KB) is
+  there: when a fixed arena is full, a new route's connection is closed after its response
+  and not pooled.
 - **Per route:** its key and a list of conns, about 150-300 bytes in freelist blocks,
   given back when the once-per-idle-timeout sweep finds the route empty (since 1.14.5;
   before, they were kept for the pool's life). A close keeps them until that sweep, so a
@@ -108,6 +111,19 @@ hands back to the caller — you don't have to do anything.
   for plaintext), and for TLS the conn's own connection arena (about 192 KB at its high
   water), held until the conn is closed. There is no separate idle record: a conn's put
   time is in the conn.
+
+## `alloc_push` scopes and `alloc_reset()`
+
+A pool made before an `alloc_push` scope may be used inside it, and after the scope is
+reset (since 1.14.11: before, what the pool grew inside the scope went with it, and the next
+request read the program's memory). One made inside a scope goes with the scope. An
+allocator of your own that grows by itself, such as `arena_allocator_growable`, takes its
+next chunk from the scope open at that moment: give the pool one large enough, or
+`fl_allocator()`.
+
+`alloc_reset()` takes a pool on the global heap with everything else. In a program that has
+started a thread it takes every open or idle TLS connection too, whatever the pool's
+allocator: close the pool first.
 
 ## Cleanup
 

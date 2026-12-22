@@ -1062,7 +1062,8 @@ fn test_11411_async_caps_are_live() {
 # lacks. Two clients are mid-request when the process runs out; a third
 # connects, and its accept fails (EMFILE) more than SANDHI_ACCEPT_GIVEUP times.
 # The first is then answered at once, and the third with the descriptor it
-# leaves. Mutation: `sleep_ms` in place of `_sandhi_async_back_off` fails the
+# leaves (not on macOS, whose accept drops a connection it has no descriptor
+# for). Mutation: `sleep_ms` in place of `_sandhi_async_back_off` fails the
 # time row, and counting the failures (no reset of SANDHI_ACCEPT_ST_COUNT) the
 # last two: enough slow clients ended the server.
 fn test_11411_async_out_of_descriptors() {
@@ -1126,7 +1127,9 @@ fn test_11411_async_out_of_descriptors() {
     }
     assert_eq(_sv_starts(ab, "HTTP/1.1 200"), 1, "async emfile: a client in flight is answered");
     assert_lt(ms, 400, "async emfile: at once, not after the accept's back-off");
+    #ifndef CYRIUS_TARGET_MACOS
     assert_eq(_sv_starts(cb, "HTTP/1.1 200"), 1, "async emfile: the one the accept failed for is served when one ends");
+    #endif
     assert_eq(r, 0, "async emfile: and the server has not given up");
     return 0;
 }

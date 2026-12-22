@@ -5582,7 +5582,8 @@ fn _t_keep_thread(arg) { return 0; }
 # are global heap memory: the lists are forgotten at an alloc_reset(). Runs
 # last: the reset takes everything the suite allocated. The two lists judge
 # apart: after a second reset the serve loops' mark is made where the
-# connections' was, and the connections' list is forgotten all the same.
+# connections' was (on Linux; elsewhere the heap may put it apart), and the
+# connections' list is forgotten all the same.
 # Mutation: `_sandhi_kept_forget` answering false, or its word without `mark`,
 # crashes it or fails its row.
 fn test_kept_memory_after_threads() {
@@ -5606,7 +5607,9 @@ fn test_kept_memory_after_threads() {
     var at = _sandhi_conn_arena_mark;
     alloc_reset();
     _sandhi_server_arena_give(_sandhi_server_arena_take(12288));
+    #ifdef CYRIUS_TARGET_LINUX
     assert_eq(_sandhi_server_arena_mark, at, "kept memory: the other list's mark came to the same address (the setup holds)");
+    #endif
     p = alloc(900000);
     memset(p, 0x55, 900000);
     assert_eq(_t_keep_arenas_clear_of(p, 900000), 1, "kept memory: and does not stand for this list's");

@@ -2905,8 +2905,9 @@ fn sandhi_server_run_opts(addr, port, handler_fp, ctx, opts): i64 {
 # (`async_wait_fd_ms`, cyrius 6.7.21; stdlib ask 13), and the others run. So a
 # slow client holds its own slot. Through 1.14.10 each accepted batch ran to
 # its end before the next accept and every read and drain in it blocked: one
-# client that sent half a request held the server, every other connection and
-# a stop included, for up to request_ms (60 s by default). A handler, and the
+# client that sent half a request held the server, and every other connection,
+# for up to request_ms (60 s by default). A stop still waits for the connections
+# already accepted, each up to its own idle_ms and request_ms. A handler, and the
 # write of its response, still run to completion on the loop.
 #
 # An epoch is the time from a connection arriving at an idle server to the
