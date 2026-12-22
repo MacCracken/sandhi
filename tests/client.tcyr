@@ -266,6 +266,12 @@ fn _tc_answer(cfd, req, hl) {
         sock_send_all(cfd, _tc_b40k, 40000);
     } elif (_tc_pfx(path, "/302 ") == 1) {
         _tc_send(cfd, "HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\n\r\n");
+    } elif (_tc_pfx(path, "/303 ") == 1) {
+        _tc_send(cfd, "HTTP/1.1 303 See Other\r\nLocation: /see\r\nContent-Length: 0\r\n\r\n");
+    } elif (_tc_pfx(path, "/303-form ") == 1) {
+        _tc_send(cfd, "HTTP/1.1 303 See Other\r\nLocation: /next\r\nContent-Length: 0\r\n\r\n");
+    } elif (_tc_pfx(path, "/see ") == 1) {
+        _tc_send(cfd, "HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n");
     } elif (_tc_pfx(path, "/te-case ") == 1) {
         _tc_send(cfd, "HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
     } elif (_tc_pfx(path, "/head-te ") == 1) {
@@ -5101,6 +5107,37 @@ fn test_tls_silence_under_total_ms() {
     return 0;
 }
 
+# 1.14.11: a HEAD goes on as HEAD after a 303, through both redirect drivers
+# (k 0 the buffered verbs', k 1 `_auto`'s): the target declares a 1,000,000
+# byte body, more than max_response_bytes. RFC 9110 §15.4.4 answers a 303 with
+# "a GET or HEAD request". Through 1.14.10 it went on as GET, and the caller
+# got PROTOCOL for a body it never asked for. A POST still becomes a GET with
+# no body. Mutation: rewriting every method (`_sandhi_redirect_method`) fails
+# the HEAD rows; none, the POST one.
+fn test_head_through_303() {
+    var th = _tc_start(24640);
+    if (th == 0) { assert_eq(1, 1, "head 303: loopback unavailable — skipped"); return 0; }
+    var o = sandhi_http_options_new();
+    sandhi_http_options_follow_redirects(o, 1);
+    sandhi_http_options_read_ms(o, 2000);
+    var k = 0;
+    while (k < 2) {
+        var r = 0;
+        if (k == 0) { r = _sandhi_http_dispatch_a(default_alloc(), "HEAD", _tc_url(24640, "/303"), 0, 0, 0, o); }
+        else { r = sandhi_http_head_auto(_tc_url(24640, "/303"), 0, o); }
+        assert_eq(sandhi_http_status(r), 200, "head 303: a HEAD through a 303 is answered");
+        assert_eq(sandhi_http_body_len(r), 0, "head 303: with no body");
+        assert_eq(_tc_pfx(_tc_last, "HEAD /see HTTP/1.1"), 1, "head 303: by a HEAD of the target");
+        if (k == 0) { r = sandhi_http_post_opts(_tc_url(24640, "/303-form"), 0, "a=1", 3, o); }
+        else { r = sandhi_http_post_auto(_tc_url(24640, "/303-form"), 0, "a=1", 3, o); }
+        assert_eq(_tc_body_is(r, "ok"), 1, "head 303: a POST through a 303 is answered");
+        assert_eq(_tc_pfx(_tc_last, "GET /next HTTP/1.1"), 1, "head 303: by a GET of the target");
+        k = k + 1;
+    }
+    _tc_end(th);
+    return 0;
+}
+
 # The events the watch asked about.
 var _tc_sw_asked = 0;
 
@@ -5370,6 +5407,8 @@ fn main() {
     test_tls_closed_late_is_connect();
     test_group("client/11411/tls_refusal_behind_reset");
     test_tls_refusal_behind_reset();
+    test_group("client/11411/head_through_303");
+    test_head_through_303();
     test_group("client/11411/sse_watch_asks_once");
     test_sse_watch_asks_once();
     test_group("client/11411/tls_silence_under_total_ms");

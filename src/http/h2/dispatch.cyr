@@ -438,7 +438,7 @@ fn sandhi_h2_request(h2c, method, url, user_headers, body, body_len): i64 {
 #   - https→http downgrade refused (response surfaced with err=TLS)
 #   - Authorization / Cookie / Proxy-Authorization stripped on
 #     cross-authority hops
-#   - 303 rewrites method to GET and drops the body
+#   - 303 rewrites the method to GET (a HEAD stays one) and drops the body
 
 # ALPN-driven h2 auto-promotion (0.9.6). Called from
 # `_sandhi_http_auto_once` when the pool doesn't already have an h2
@@ -756,7 +756,8 @@ fn _sandhi_http_auto_follow_a(a, method, url, user_headers, body, body_len, opts
         }
         h = load64(&nh);
 
-        if (sandhi_http_status(r) == 303) { m = "GET"; b = 0; bl = 0; }
+        m = _sandhi_redirect_method(sandhi_http_status(r), m);
+        if (sandhi_http_status(r) == 303) { b = 0; bl = 0; }
         u = next;
         hops = hops + 1;
         r = _sandhi_http_auto_once_a(a, m, u, h, b, bl, opts, seed);

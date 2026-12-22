@@ -21,8 +21,10 @@ header, sandhi also stops and returns that response.
 
 ## 303 method rewrite
 
-`303 See Other` rewrites the method to `GET` and drops the body on the next hop.
-This matches RFC 7231 §6.4.4. `301 / 302 / 307 / 308` preserve method and body.
+`303 See Other` rewrites the method to `GET` and drops the body on the next hop; a
+`HEAD` stays a `HEAD` (since 1.14.11: through 1.14.10 it became a `GET`, whose body the
+caller had not asked for). This matches RFC 9110 §15.4.4. `301 / 302 / 307 / 308`
+preserve method and body.
 
 ## 0.9.0 security model
 
