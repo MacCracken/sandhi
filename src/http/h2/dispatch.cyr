@@ -107,42 +107,35 @@ fn _h2_full_path_a(a, u): i64 {
     return fp;
 }
 
-# Admit an exchange to the conn `c`: take its in-exchange flag
+# Admit an exchange to the conn `c`: take its lock, and its in-exchange flag
 # (`SANDHI_H2_CONN_OFF_IN_EXCH`), the ticket every exchange holds while it
-# uses the conn, from 0 to 1 by compare-and-swap, and its lock. 0 with both
-# held, or -1 once the deadline `dl` (clock_now_ms(); 0 = none) has passed
-# without the ticket. lib/sync.cyr has no timed lock, so an exchange with a
-# deadline polls for the ticket (every 1 ms, then every 4 ms), and takes the
-# lock only once it holds it; one without a deadline blocks in the lock as
-# before, and holds it only if the ticket is free, else gives it up and
-# tries again 1 ms later. So no exchange holds the lock without the ticket
-# for longer than that look, and an exchange with a deadline never waits in
-# the lock behind another's exchange. `_h2_conn_release` gives both back.
+# uses the conn, from 0 to 1 by compare-and-swap. 0 with both held, or -1 once
+# the deadline `dl` (clock_now_ms(); 0 = none) has passed without them. The
+# lock is waited for (an exchange with a deadline until it,
+# `mutex_timedlock`), and kept only if the ticket is free, else given up and
+# tried again 1 ms later. So no exchange holds the lock without the ticket for
+# longer than that look. `_h2_conn_release` gives both back.
 #
 # 1.14.1 (S5-06, H2-3) — the first cut of 1.14.1 polled for the flag to be
 # clear and then blocked in the lock, but the flag was set only by the lock's
 # holder: an exchange that took the lock in between (one with no deadline,
 # which went to the lock directly, or another poller) was waited out whole,
 # however long it took, and the request failed as TIMEOUT that much past its
-# total_ms. What it costs an exchange with no deadline: when one with a
-# deadline took the ticket first, it sleeps 1 ms and looks again (it then
-# blocks in the lock while that exchange runs).
+# total_ms.
+# 1.14.11 — an exchange with a deadline blocks in the lock until it; with no
+# timed lock in lib/sync (stdlib ask 3, cyrius 6.7.21) it polled for the
+# ticket every 1 to 4 ms while another exchange had the conn.
 fn _h2_conn_admit(c, dl): i64 {
     var t = c + SANDHI_H2_CONN_OFF_IN_EXCH;
-    if (dl > 0) {
-        var n = 0;
-        while (atomic_cas(t, 0, 1) == 0) {
-            if (clock_now_ms() >= dl) { return 0 - 1; }
-            if (n < 16) { sleep_ms(1); } else { sleep_ms(4); }
-            n = n + 1;
-        }
-        _sandhi_h2_conn_lock(c);
-        return 0;
-    }
     loop {
-        _sandhi_h2_conn_lock(c);
+        if (dl > 0) {
+            if (_sandhi_h2_conn_lock_by(c, dl) == 0) { return 0 - 1; }
+        } else {
+            _sandhi_h2_conn_lock(c);
+        }
         if (atomic_cas(t, 0, 1) == 1) { return 0; }
         _sandhi_h2_conn_unlock(c);
+        if (dl > 0 && clock_now_ms() >= dl) { return 0 - 1; }
         sleep_ms(1);
     }
     return 0;

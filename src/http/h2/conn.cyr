@@ -222,6 +222,14 @@ fn _sandhi_h2_conn_lock(c): i64 {
     return 0;
 }
 
+# Take the conn's lock by the deadline `dl` (clock_now_ms scale): 1, or 0 when
+# it passed first. 1.14.11
+fn _sandhi_h2_conn_lock_by(c, dl): i64 {
+    var m = load64(c + SANDHI_H2_CONN_OFF_MUTEX);
+    if (m == 0) { return 1; }
+    return mutex_timedlock(m, dl * 1000000);
+}
+
 fn _sandhi_h2_conn_unlock(c): i64 {
     var m = load64(c + SANDHI_H2_CONN_OFF_MUTEX);
     if (m != 0) { mutex_unlock(m); }
