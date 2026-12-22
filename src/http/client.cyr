@@ -734,7 +734,11 @@ fn _sandhi_req_is_head(req_data): bool {
 # so `write_ms` bounds TLS sends only when there is no deadline. It is never
 # made a deadline of its own: a TLS write is the whole buffer handed to it (a
 # request body), and an upload that took longer than `write_ms` to drain
-# would fail however steadily the peer read.
+# would fail however steadily the peer read. Nor, on cyrius 6.8.0, the TLS
+# layer's idle timeout, which reads have (1.14.11): its write waits for the
+# socket to poll writable, which Linux says only once a third of the send
+# buffer is free, so a peer reading 4 MB/s through a 4 MB buffer read as
+# silent for 220 ms (roadmap, *Blocked on another repo*).
 fn _sandhi_conn_send_all_dl(conn, buf, len, write_ms, deadline_ms, sent_cell): i64 {
     var sent = 0;
     while (sent < len) {
@@ -778,9 +782,9 @@ fn _sandhi_conn_send_dl(conn, buf, len, armed, write_ms, deadline_ms): i64 {
     var n = 0;
     var cut = 0;
     loop {
-        _sandhi_conn_tls_bound(conn, deadline_ms);
+        _sandhi_conn_tls_bound(conn, 0, deadline_ms);
         n = sandhi_conn_send(conn, buf, len);
-        _sandhi_conn_tls_bound(conn, 0);
+        _sandhi_conn_tls_bound(conn, 0, 0);
         if (n != 0 - _SANDHI_EINTR) { break; }
         if (armed > 0) {
             var left = armed - (clock_now_ms() - t0);

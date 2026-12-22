@@ -915,12 +915,11 @@ fn _sandhi_conn_arm_recv(conn, read_ms, deadline_ms): i64 {
 # names the kind). Shared by the buffered, streaming, download and h2 reads.
 # 1.14.0
 #
-# 1.14.1 — over TLS a read is bounded as a whole by the deadline
-# (`_sandhi_conn_tls_bound`); the TLS layer then waits on the socket itself,
-# so `read_ms` bounds TLS recvs only when there is no deadline. It is never
-# made a deadline of its own: the TLS layer takes in a whole record before it
-# returns any of it, and a response whose records each took longer than
-# `read_ms` to arrive would fail however steadily its bytes came.
+# 1.14.1 — over TLS a read is bounded as a whole by the deadline, and since
+# 1.14.11 by `read_ms` with no byte arriving (`_sandhi_conn_tls_bound`).
+# `read_ms` is never made a deadline of its own: the TLS layer takes in a whole
+# record before it returns any of it, and a response whose records each took
+# longer than `read_ms` to arrive would fail however steadily its bytes came.
 #
 # 1.14.1 — a plaintext read a signal interrupted before any byte arrived
 # (EINTR: a handler installed without SA_RESTART, and any handler while the
@@ -943,9 +942,9 @@ fn _sandhi_conn_recv_dl(conn, buf, max, read_ms, deadline_ms): i64 {
     var n = 0;
     var cut = 0;
     loop {
-        _sandhi_conn_tls_bound(conn, deadline_ms);
+        _sandhi_conn_tls_bound(conn, read_ms, deadline_ms);
         n = sandhi_conn_recv(conn, buf, max);
-        _sandhi_conn_tls_bound(conn, 0);
+        _sandhi_conn_tls_bound(conn, 0, 0);
         if (n != 0 - _SANDHI_EINTR) { break; }
         if (armed > 0) {
             var left = armed - (clock_now_ms() - t0);

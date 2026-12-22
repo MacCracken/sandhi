@@ -731,21 +731,26 @@ fn _sandhi_reqctx_set_deadline(ctx, deadline_ms): i64 {
     return 0;
 }
 
-# Bound the next TLS read or write on `conn` as a whole by the request
-# deadline `deadline_ms` (clock_now_ms scale), or clear the bound with 0. A
-# no-op on a plaintext conn. A backend that cannot honour a deadline (libssl
-# without SSL_get_error) refuses it, and the socket's SO_*TIMEO then bound
-# each recv / send alone.
+# Bound the next TLS read or write on `conn`: as a whole by the request
+# deadline `deadline_ms` (clock_now_ms scale; 0: none), and a read by `idle_ms`
+# with no byte arriving (its read_ms; <= 0: none). `(conn, 0, 0)` clears both. A
+# no-op on a plaintext conn. A backend that cannot honour them (libssl without
+# SSL_get_error) refuses them, and the socket's SO_*TIMEO then bound each recv
+# / send alone.
 #
-# Only the request deadline, never now + read_ms / write_ms. While a TLS
-# deadline is armed the TLS layer waits on the socket itself, so SO_RCVTIMEO
-# / SO_SNDTIMEO no longer apply, and an op_ms deadline would cap a whole
-# record read, or a whole tls_write (a request body is one): a slow but live
-# transfer would fail as TIMEOUT. So read_ms / write_ms bound each recv /
-# send of TLS I/O when there is no deadline, and under one the deadline alone
-# bounds it. An idle bound beside the deadline needs a TLS idle timeout the
-# stdlib does not have; waiting for the socket before a read cannot stand in
-# for one, because the TLS layer may already hold the plaintext asked for.
+# The deadline is the request's, never now + read_ms / write_ms: that would
+# cap a whole record read, or a whole tls_write (a request body is one), and a
+# slow but live transfer would fail as TIMEOUT. read_ms is the idle timeout,
+# which starts again whenever bytes arrive. A write has none
+# (`_sandhi_conn_send_dl` says why): write_ms bounds it only with no deadline.
+#
+# 1.14.11 — the idle timeout (`tls_set_idle_timeout`, cyrius 6.7.22; stdlib ask
+# 6). While a TLS deadline is armed the TLS layer waits on the socket itself
+# and SO_*TIMEO no longer apply, so through 1.14.10 read_ms did nothing over
+# TLS when total_ms was set: a silent peer held the call until total_ms. It is
+# armed with no deadline too, in place of SO_RCVTIMEO: the TLS layer makes a
+# read a signal interrupts again with the socket's whole timeout, so signals
+# faster than read_ms held the read until they stopped.
 #
 # 1.14.1 — SO_RCVTIMEO bounds one recv(), and the native TLS record reader
 # loops recv() until a whole record is in, so a peer that sent a byte just
@@ -753,13 +758,16 @@ fn _sandhi_reqctx_set_deadline(ctx, deadline_ms): i64 {
 # liked: total_ms did not bound TLS at all (S3-04). The TLS deadline is what
 # the stdlib gives for this; each read and write sets it and clears it after,
 # so no deadline outlives its call on a pooled conn.
-fn _sandhi_conn_tls_bound(conn, deadline_ms): i64 {
+fn _sandhi_conn_tls_bound(conn, idle_ms, deadline_ms): i64 {
     if (conn == 0 || sandhi_conn_kind(conn) != SANDHI_CONN_TLS) { return 0; }
     var tc = sandhi_conn_tls_ctx(conn);
     if (tc == 0) { return 0; }
     var dl = deadline_ms;
     if (dl < 0) { dl = 0; }
+    var idle = idle_ms;
+    if (idle < 0) { idle = 0; }
     tls_set_deadline(tc, dl * 1000000);
+    tls_set_idle_timeout(tc, idle);
     return 0;
 }
 
@@ -932,7 +940,7 @@ fn _sandhi_conn_finalize_with_early_data_a(a, fd, use_tls, sni_host,
     if (use_tls != 1) {
         return _sandhi_conn_plain_wrap(fl_alloc(SANDHI_CONN_STRUCT_SIZE), fd, ctx);
     }
-    return _sandhi_conn_finalize_tls(fd, sni_host, early_data, early_data_len, ctx);
+    return _sandhi_conn_finalize_tls(fd, sni_host, read_ms, early_data, early_data_len, ctx);
 }
 
 # The plaintext half of the finalize: `pc` (a freelist block, or 0 when it
@@ -965,7 +973,8 @@ fn _sandhi_conn_tls_name_a(a, host): i64 {
     return out;
 }
 
-# The TLS half of the finalize, in a connection arena of its own.
+# The TLS half of the finalize, in a connection arena of its own. `read_ms` is
+# the longest silence its handshake accepts (<= 0: none).
 #
 # 1.14.1 — `sni_host` reaches the TLS layer (the server name, the certificate
 # check, the session cache key) without the trailing dot of a rooted name
@@ -975,7 +984,7 @@ fn _sandhi_conn_tls_name_a(a, host): i64 {
 # 1.14.1 — a failed handshake records what failed (`_sandhi_conn_hs_err`):
 # CONNECT or TIMEOUT when its socket did, TLS when the TLS layer refused. It
 # was TLS whatever failed (R9-CLIENT-1).
-fn _sandhi_conn_finalize_tls(fd, sni_host, early_data, early_data_len, ctx): i64 {
+fn _sandhi_conn_finalize_tls(fd, sni_host, read_ms, early_data, early_data_len, ctx): i64 {
     var tls_ctx = 0;
     var alpn_data = 0;
     var early_data_status = 0;  # TLS_EARLY_DATA_NOT_SENT
@@ -1042,9 +1051,12 @@ fn _sandhi_conn_finalize_tls(fd, sni_host, early_data, early_data_len, ctx): i64
         return _sandhi_conn_finalize_fail(fd, 0, rec, ctx, SANDHI_CONN_OPEN_TLS);
     }
     # 1.14.1 — the request's deadline bounds the whole handshake, however its
-    # bytes are paced; cleared once it completes (S3-04).
+    # bytes are paced; cleared once it completes (S3-04). 1.14.11 — and
+    # `read_ms` its silence, with or without one (`_sandhi_conn_tls_bound`): the
+    # handshake waits on the peer's flights, never for room to write its own.
     var hs_dl = _sandhi_reqctx_deadline(ctx);
     if (hs_dl > 0) { tls_set_deadline(tls_ctx, hs_dl * 1000000); }
+    if (read_ms > 0) { tls_set_idle_timeout(tls_ctx, read_ms); }
     var cached_sess = 0;
     if (cacheable == 1) {
         cached_sess = _sandhi_session_cache_install(tls_ctx, name, hook_fp, _sandhi_reqctx_cred(ctx));
@@ -1070,6 +1082,7 @@ fn _sandhi_conn_finalize_tls(fd, sni_host, early_data, early_data_len, ctx): i64
         return _sandhi_conn_finalize_fail(fd, tls_ctx, rec, ctx, he);
     }
     if (hs_dl > 0) { tls_set_deadline(tls_ctx, 0); }
+    if (read_ms > 0) { tls_set_idle_timeout(tls_ctx, 0); }
     # Post-handshake early-data status — drives the
     # exchange path's send-or-skip decision.
     early_data_status = tls_get_early_data_status(tls_ctx);
@@ -1590,10 +1603,10 @@ fn sandhi_conn_recv_all_deadline(conn, buf, max, deadline_ms): i64 {
                 var w = fd_wait_ready(sandhi_conn_fd(conn), 0, left);
                 if (w == 0 || w == 0 - _SANDHI_EINTR) { continue; }
             }
-            _sandhi_conn_tls_bound(conn, deadline_ms);
+            _sandhi_conn_tls_bound(conn, 0, deadline_ms);
         }
         var n = sandhi_conn_recv(conn, buf + have, max - have);
-        if (deadline_ms > 0) { _sandhi_conn_tls_bound(conn, 0); }
+        if (deadline_ms > 0) { _sandhi_conn_tls_bound(conn, 0, 0); }
         if (n == 0 - _SANDHI_EAGAIN) {
             store8(buf + have, 0);
             return 0 - _SANDHI_EAGAIN;
