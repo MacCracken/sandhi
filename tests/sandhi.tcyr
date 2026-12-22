@@ -6330,8 +6330,16 @@ fn test_server_per_peer_cap() {
     var a = _t_s14_connect(19892);
     var b = _t_s14_connect(19892);
     sleep_ms(100);
+    # The third sends nothing: the refusal closes without reading, and with a
+    # request unread the close is a reset, at which Windows drops the 503.
     var buf = alloc(512);
-    _t_s14_ask(19892, "GET / HTTP/1.1\r\nHost: a\r\n\r\n", 28, buf);
+    memset(buf, 0, 512);
+    var c = _t_s14_connect(19892);
+    if (c >= 0) {
+        _sandhi_conn_set_timeout_ms(c, 2000, _SANDHI_SO_RCVTIMEO);
+        sock_recv(c, buf, 511);
+        sock_close(c);
+    }
     assert_eq(memeq(buf, "HTTP/1.1 503", 12), 1, "peer cap: a third connection from the peer is answered 503");
     if (a >= 0) { sock_close(a); }
     if (b >= 0) { sock_close(b); }
