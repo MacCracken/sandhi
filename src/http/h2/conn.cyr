@@ -140,7 +140,7 @@ fn sandhi_h2_conn_new_a(a, sandhi_conn_ptr): i64 {
     if (enc == 0) { return 0; }
     var dec = sandhi_hpack_table_new_a(a, 0);
     if (dec == 0) { return 0; }
-    var mx = mutex_new();
+    var mx = _sandhi_mutex_new_a(a);
     if (mx == 0) { return 0; }
     store64(c + SANDHI_H2_CONN_OFF_CONN, sandhi_conn_ptr);
     store64(c + SANDHI_H2_CONN_OFF_HPACK_ENC, enc);
@@ -176,11 +176,14 @@ fn sandhi_h2_conn_new(sandhi_conn_ptr): i64 {
     return sandhi_h2_conn_new_a(default_alloc(), sandhi_conn_ptr);
 }
 
-# A conn for the h2 promotion: built on the global heap, unattached, and
-# marked as the promotion's own, so a later promotion of its route may revive
-# it once it is retired (`_sandhi_h2_pool_install`). 0 on OOM. 1.14.1
-fn _h2_conn_new_owned(): i64 {
-    var c = sandhi_h2_conn_new_a(default_alloc(), 0);
+# A conn for the h2 promotion: built from the pool's allocator `a` (since
+# 1.14.11, or from the global heap when `a` is out of room, as it was through
+# 1.14.10), unattached, and marked as the promotion's own, so a later promotion
+# of its route may revive it once it is retired (`_sandhi_h2_pool_install`). 0
+# on OOM. The caller holds the pool's lock. 1.14.1
+fn _h2_conn_new_owned(a): i64 {
+    var c = sandhi_h2_conn_new_a(a, 0);
+    if (c == 0 && a != default_alloc()) { c = sandhi_h2_conn_new_a(default_alloc(), 0); }
     if (c == 0) { return 0; }
     store64(c + SANDHI_H2_CONN_OFF_DEAD, 1);
     store64(c + SANDHI_H2_CONN_OFF_MAGIC, _SANDHI_H2_CONN_MAGIC_OWNED);

@@ -141,13 +141,19 @@ fn _h2_conn_home(c, key): bool {
 # +0 the route's spare conns (`_h2_route_keep_spare`; a vec, 0 until a conn
 # the route's promotion built is first stored, `_h2_route_spares_room`),
 # and the key's characters from +8. The key is the record + 8, so its spares
-# are at key - 8. 0 on OOM. 1.14.1
+# are at key - 8. The route is in the map without a conn from here on, so
+# storing one does not grow the map. 0 on OOM. 1.14.1
 fn _h2_route_key_new(pool, kb): i64 {
+    var a = _sandhi_pool_alloc(pool);
     var n = strlen(kb);
-    var rec = alloc_via(_sandhi_pool_alloc(pool), 8 + n + 1);
+    var rec = alloc_via(a, 8 + n + 1);
     if (rec == 0) { return 0; }
     store64(rec, 0);
     memcpy(rec + 8, kb, n + 1);
+    if (map_set_a(a, load64(pool + SANDHI_POOL_OFF_H2_MAP), rec + 8, 0) != 0) {
+        free_via(a, rec);
+        return 0;
+    }
     return rec + 8;
 }
 
@@ -317,7 +323,7 @@ fn _sandhi_h2_pool_install(pool, host, port, tls, hs, conn): i64 {
             got = e;
         } elif (key != 0) {
             var c = _h2_route_take_spare(key, e);
-            if (c == 0) { c = _h2_conn_new_owned(); }
+            if (c == 0) { c = _h2_conn_new_owned(_sandhi_pool_alloc(pool)); }
             if (c != 0) {
                 _sandhi_h2_conn_lock(c);
                 _h2_conn_adopt_locked(c, hs, conn);

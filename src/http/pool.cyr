@@ -67,7 +67,16 @@ var SANDHI_POOL_DEFAULT_IDLE_TIMEOUT_MS  = 90000;  # 90 s — Go default
 #
 # 1.14.1 — this said `a` held an idle-conn wrapper per put (gone in 1.14.0)
 # and suggested an arena reset periodically, which corrupts the pool (S3-18).
+#
+# 1.14.11 — the maps grow in `a` too, and the lock and the h2 conns a promotion
+# builds are in it. All of these were plain alloc(): a pool used inside an
+# alloc_push scope had them in the scope whatever `a` was, and the next request
+# after the scope's reset read the program's memory for them. A pool on
+# default_alloc() made outside any scope stays on the global heap
+# (`_sandhi_grow_alloc`). When `a` is out of room a new route is not kept (its
+# conn is closed after the response).
 fn sandhi_http_pool_new_a(a, max_per_host, idle_timeout_ms): i64 {
+    var used = alloc_scope_used();
     var p = alloc_via(a, SANDHI_POOL_STRUCT_SIZE);
     if (p == 0) { return 0; }
     # 1.9.13 P1 — both maps must land, or there is no pool.
@@ -83,7 +92,7 @@ fn sandhi_http_pool_new_a(a, max_per_host, idle_timeout_ms): i64 {
     var mh2 = map_new_a(a);
     if (mh2 == 0) { return 0; }
     # 1.13.0 — the pool's lock. Same fail-closed rule as the maps.
-    var mx = mutex_new();
+    var mx = _sandhi_mutex_new_a(a);
     if (mx == 0) { return 0; }
     store64(p + SANDHI_POOL_OFF_MUTEX, mx);
     store64(p + SANDHI_POOL_OFF_MAP, m11);
@@ -99,7 +108,7 @@ fn sandhi_http_pool_new_a(a, max_per_host, idle_timeout_ms): i64 {
     # sandhi_h2_conn ptrs, not idle conn vecs: the pool keeps a conn while
     # requests use it, and it holds the time of its last use (1.14.11).
     store64(p + SANDHI_POOL_OFF_H2_MAP, mh2);
-    store64(p + SANDHI_POOL_OFF_ALLOC, a);
+    store64(p + SANDHI_POOL_OFF_ALLOC, _sandhi_grow_alloc(a, used));
     store64(p + SANDHI_POOL_OFF_SWEPT, clock_now_ms());
     return p;
 }
@@ -540,8 +549,9 @@ fn _sandhi_pool_put(pool, host, port, tls, conn): i64 {
         if (key != 0) { v = _sandhi_pool_route_list_new(room); }
         if (v == 0) {
             _sandhi_pool_route_free(key, 0);
-        } else {
-            map_set(m, key, v);
+        } elif (map_set_a(_sandhi_pool_alloc(pool), m, key, v) != 0) {
+            _sandhi_pool_route_free(key, v);
+            v = 0;
         }
     }
     if (v != 0) {

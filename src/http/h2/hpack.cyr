@@ -212,13 +212,14 @@ fn sandhi_hpack_static_value(idx): i64 {
 # `fl_alloc` block holding "name\0value\0", freed when the entry is
 # evicted; entries are held oldest first, so an add appends and an
 # eviction removes from the front, and neither rebuilds the vecs. The
-# vecs grow on the global heap only up to the table's largest entry
-# count. Through 1.13.5 the table held the caller's pointers (a decoded
+# vecs grow only up to the table's largest entry count, where the table is
+# (1.14.11, `_sandhi_grow_enter`: it was the global heap, or the alloc_push
+# scope a request ran in). Through 1.13.5 the table held the caller's pointers (a decoded
 # field's, in the request's arena), and every add rebuilt both vecs
 # through the caller's allocator: after a per-request arena was reset,
 # the conn's decode table pointed into reused memory.
 #
-# Struct layout (40 bytes):
+# Struct layout (48 bytes; 40 through 1.14.10):
 #   +0   names    (vec<cstr>: oldest at vec[0]; each entry's block)
 #   +8   values   (vec<cstr>: parallel; inside the same blocks)
 #   +16  cur_size (int: bytes used)
@@ -226,6 +227,7 @@ fn sandhi_hpack_static_value(idx): i64 {
 #   +32  limit    (int: the size the table was built with — for a decode
 #                  table, the SETTINGS_HEADER_TABLE_SIZE its endpoint
 #                  advertised; a peer's size update may not exceed it)
+#   +40  alloc    (what the vecs grow from, `_sandhi_grow_alloc`; 1.14.11)
 
 enum SandhiHpackTableOff {
     SANDHI_HPACK_TBL_OFF_NAMES    = 0;
@@ -235,7 +237,10 @@ enum SandhiHpackTableOff {
     SANDHI_HPACK_TBL_OFF_LIMIT    = 32;
 }
 
-var SANDHI_HPACK_TABLE_STRUCT_SIZE = 40;
+# What a table's vecs grow from.
+const _SANDHI_HPACK_TBL_OFF_ALLOC = 40;
+
+var SANDHI_HPACK_TABLE_STRUCT_SIZE = 48;
 var SANDHI_HPACK_ENTRY_OVERHEAD    = 32;
 
 # Build a dynamic table from `a`. The struct + parallel name/value
@@ -243,8 +248,10 @@ var SANDHI_HPACK_ENTRY_OVERHEAD    = 32;
 # tables live as long as the conn). Entries are the table's own copies
 # (see Storage above). Returns 0 on OOM.
 fn sandhi_hpack_table_new_a(a, max_size): i64 {
+    var used = alloc_scope_used();
     var t = alloc_via(a, SANDHI_HPACK_TABLE_STRUCT_SIZE);
     if (t == 0) { return 0; }
+    store64(t + _SANDHI_HPACK_TBL_OFF_ALLOC, _sandhi_grow_alloc(a, used));
     # 1.13.3 — both vecs must land, or there is no table (they were stored
     # unchecked, and the first entry added pushed onto a null vec).
     var names = vec_new_a(a);
@@ -340,12 +347,13 @@ fn sandhi_hpack_table_add_a(a, t, name, value): i64 {
     store8(blk + nlen + 1 + vlen, 0);
     var names = load64(t + SANDHI_HPACK_TBL_OFF_NAMES);
     var values = load64(t + SANDHI_HPACK_TBL_OFF_VALUES);
-    if (vec_push_a(default_alloc(), names, blk) != 0) {
-        fl_free(blk);
-        return 0 - 1;
-    }
-    if (vec_push_a(default_alloc(), values, blk + nlen + 1) != 0) {
-        vec_pop(names);
+    var entered = _sandhi_grow_enter(load64(t + _SANDHI_HPACK_TBL_OFF_ALLOC));
+    var rn = vec_push_a(default_alloc(), names, blk);
+    var rv = 0;
+    if (rn == 0) { rv = vec_push_a(default_alloc(), values, blk + nlen + 1); }
+    _sandhi_kept_leave(entered);
+    if (rn != 0 || rv != 0) {
+        if (rn == 0) { vec_pop(names); }
         fl_free(blk);
         return 0 - 1;
     }

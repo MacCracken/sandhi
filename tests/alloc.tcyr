@@ -5444,8 +5444,8 @@ fn test_r3_h2_close_keeps_routes() {
 
 # What sandhi keeps for the life of the process: a connection arena grown past
 # its first chunk and given back, a serve loop's arena given back, the ALPN list,
-# the HPACK tables, a cached session, an endpoint's default policy, and two
-# mutexes.
+# the HPACK tables, a session cache grown past its first table, an endpoint's
+# default policy, and two mutexes.
 fn _t_keep_fill(policy): i64 {
     var rec = _sandhi_conn_arena_take();
     memset(alloc_via(load64(rec), 200000), 0x11, 200000);
@@ -5456,6 +5456,11 @@ fn _t_keep_fill(policy): i64 {
     _hpack_huffman_get();
     sandhi_session_cache_enable(1);
     sandhi_session_cache_store("keep.test", 0, 0, 0x7001);
+    var i = 0;
+    while (i < 40) {
+        sandhi_session_cache_store("keep.test", 0, 1 + i, 0x7100 + i);
+        i = i + 1;
+    }
     sandhi_rpc_set_default_tls_policy("https://keep.test", policy);
     _sandhi_peer_mutex();
     return 0;
@@ -5470,6 +5475,7 @@ fn _t_keep_tables_ok(policy): i64 {
     if (_hpack_huffman_bits_of(_hpack_huffman_get(), 65) != 6) { return 0; }
     if (load64(_sandhi_session_cache_mutex()) != 0 || load64(_sandhi_peer_mutex()) != 0) { return 0; }
     if (sandhi_session_cache_lookup("keep.test", 0, 0) != 0x7001) { return 0; }
+    if (sandhi_session_cache_lookup("keep.test", 0, 40) != 0x7127) { return 0; }
     if (sandhi_rpc_get_default_tls_policy("https://keep.test") != policy) { return 0; }
     return 1;
 }
@@ -5522,8 +5528,10 @@ fn _t_keep_arenas_clear_of(p, n): i64 {
 # it, an open advertised whatever the ALPN list had become, and h2 read HPACK
 # tables of zeros (filed by yantra 2026-12-22). Runs first: once a thread has
 # started no scope routes, and `test_kept_memory_after_threads` has that case.
-# Mutation: `default_alloc()` for `fl_allocator()` at any table, or an arena
-# made without `_sandhi_kept_enter`, fails its row or crashes it.
+# An HPACK table with an allocator of its own keeps its entries too.
+# Mutation: `default_alloc()` for `fl_allocator()` at any table or where the
+# session cache grows, an arena made without `_sandhi_kept_enter`, or an HPACK
+# entry added without `_sandhi_grow_enter`, fails its row or crashes it.
 fn test_kept_memory_survives_reset() {
     var policy[8];
     var k = 0;
@@ -5534,6 +5542,12 @@ fn test_kept_memory_survives_reset() {
             alloc_push(step);
         }
         _t_keep_fill(&policy);
+        var t = sandhi_hpack_table_new_a(fl_allocator(), 4096);
+        var i = 0;
+        while (i < 40) {
+            sandhi_hpack_table_add(t, "x-kept", "yes");
+            i = i + 1;
+        }
         var p = 0;
         if (k == 1) {
             alloc_pop();
@@ -5546,6 +5560,16 @@ fn test_kept_memory_survives_reset() {
         memset(p, 0x55, 900000);
         assert_eq(_t_keep_tables_ok(&policy), 1, "kept memory: the tables, the cache and the registry are as they were");
         assert_eq(_t_keep_arenas_clear_of(p, 900000), 1, "kept memory: and the idle arenas are not the program's memory");
+        var nm[8];
+        var vl[8];
+        var kept = 0;
+        i = 0;
+        while (i < 40) {
+            sandhi_hpack_lookup(t, 62 + i, &nm, &vl);
+            if (load64(&nm) != 0x5555555555555555 && streq(load64(&nm), "x-kept") == 1) { kept = kept + 1; }
+            i = i + 1;
+        }
+        assert_eq(kept, 40, "kept memory: and an HPACK table with its own allocator has its entries");
         _t_keep_forget();
         k = k + 1;
     }
@@ -5556,8 +5580,11 @@ fn _t_keep_thread(arg) { return 0; }
 
 # The same once a thread has started, when alloc_push() refuses and the arenas
 # are global heap memory: the lists are forgotten at an alloc_reset(). Runs
-# last: the reset takes everything the suite allocated. Mutation:
-# `_sandhi_kept_forget` answering false crashes it or fails its row.
+# last: the reset takes everything the suite allocated. The two lists judge
+# apart: after a second reset the serve loops' mark is made where the
+# connections' was, and the connections' list is forgotten all the same.
+# Mutation: `_sandhi_kept_forget` answering false, or its word without `mark`,
+# crashes it or fails its row.
 fn test_kept_memory_after_threads() {
     var th = thread_create(&_t_keep_thread, 0);
     if (th != 0) { thread_join(th); }
@@ -5573,6 +5600,16 @@ fn test_kept_memory_after_threads() {
     memset(p, 0x55, 900000);
     assert_eq(_t_keep_tables_ok(&policy), 1, "kept memory: with threads, the tables are as they were");
     assert_eq(_t_keep_arenas_clear_of(p, 900000), 1, "kept memory: and the idle arenas are not the program's memory either");
+
+    alloc_reset();
+    _sandhi_conn_arena_put(_sandhi_conn_arena_take());
+    var at = _sandhi_conn_arena_mark;
+    alloc_reset();
+    _sandhi_server_arena_give(_sandhi_server_arena_take(12288));
+    assert_eq(_sandhi_server_arena_mark, at, "kept memory: the other list's mark came to the same address (the setup holds)");
+    p = alloc(900000);
+    memset(p, 0x55, 900000);
+    assert_eq(_t_keep_arenas_clear_of(p, 900000), 1, "kept memory: and does not stand for this list's");
     _t_keep_forget();
     return 0;
 }

@@ -499,7 +499,9 @@ fn _sandhi_session_cache_store_locked(key, session): i64 {
         _sandhi_session_cache_release(session);
         return 0;
     }
-    if (map_set_a(default_alloc(), _sandhi_session_cache_map, _sandhi_session_entry_key(entry), entry) != 0) {
+    # Grown from the allocator that made it, or its table is the program's again
+    # after an alloc_reset() (1.14.11).
+    if (map_set_a(fl_allocator(), _sandhi_session_cache_map, _sandhi_session_entry_key(entry), entry) != 0) {
         # The map could not grow: release what this store took.
         _sandhi_session_entry_drop(entry);
     }

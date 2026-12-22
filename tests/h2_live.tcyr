@@ -3170,8 +3170,117 @@ fn test_h2l_value_whitespace_trimmed() {
     return 0;
 }
 
+# 1.14.11 — a pool used inside alloc_push scopes, each reset and its memory
+# written over: one on the default heap made before them (k 0), and one with an
+# arena of its own (k 1; one that holds it all, as an arena that grows inside a
+# scope takes its chunk from it). Four scopes each keep ten HTTP/1.1 routes and
+# four h2 ones (both maps grow), and put 20 entries in the decode table of the
+# first h2 conn and of a caller's own. Every route, conn and entry is still
+# there. Through 1.14.10 the maps grew, and an h2 conn, its lock and its tables
+# were made, in the scope: the requests after its reset read the program's
+# memory. Runs first: once a thread has started no scope routes. Mutation:
+# `a` in place of `_sandhi_grow_alloc(a, used)`, in the pool or the table, fails
+# or crashes k 0; `default_alloc()` for the pool's allocator where a route is
+# stored or an h2 conn made, or `mutex_new()` for its lock, both.
+fn test_h2l_pool_in_alloc_scopes() {
+    var hs = alloc(SANDHI_H2_CONN_STRUCT_SIZE);
+    memset(hs, 0, SANDHI_H2_CONN_STRUCT_SIZE);
+    store64(hs + SANDHI_H2_CONN_OFF_PEER_FRAME, 16384);
+    store64(hs + SANDHI_H2_CONN_OFF_PEER_WINDOW, 65535);
+    store64(hs + SANDHI_H2_CONN_OFF_SEND_WINDOW, 65535);
+    var step = arena_allocator_growable(262144);
+    var k = 0;
+    while (k < 2) {
+        var pa = default_alloc();
+        if (k == 1) { pa = arena_allocator(65536); }
+        var pool = sandhi_http_pool_new_a(pa, 8, 90000);
+        var own = sandhi_h2_conn_new(0);
+        var cs[128];
+        var ks[448];                             # the test's conns, made outside the scopes
+        var i = 0;
+        while (i < 56) {
+            var hc = _l_spare_conn();
+            if (hc == 0) { _l_skip("pool in scopes: no sockets — skipped"); return 0; }
+            store64(&ks + i * 8, hc);
+            i = i + 1;
+        }
+        var s = 0;
+        while (s < 4) {
+            alloc_push(step);
+            var j = 0;
+            while (j < 10) {
+                _sandhi_pool_put(pool, "h1.test", 1000 + s * 10 + j, 0, load64(&ks + (s * 10 + j) * 8));
+                j = j + 1;
+            }
+            j = 0;
+            while (j < 4) {
+                i = s * 4 + j;
+                store64(&cs + i * 8, _sandhi_h2_pool_install(pool, "h2.test", 2000 + i, 1, hs, load64(&ks + (40 + i) * 8)));
+                j = j + 1;
+            }
+            j = 0;
+            while (j < 20) {
+                sandhi_hpack_table_add(load64(load64(&cs) + SANDHI_H2_CONN_OFF_HPACK_DEC), "x-kept", "yes");
+                sandhi_hpack_table_add(load64(own + SANDHI_H2_CONN_OFF_HPACK_DEC), "x-kept", "yes");
+                j = j + 1;
+            }
+            alloc_pop();
+            reset_via(step);
+            memset(alloc_via(step, 200000), 0x55, 200000);
+            reset_via(step);
+            s = s + 1;
+        }
+        var kb[296];
+        var routes = 0;
+        i = 0;
+        while (i < 40) {
+            _sandhi_pool_route_key_into(&kb, 296, "h1.test", 1000 + i, 0);
+            var v = map_get(load64(pool + SANDHI_POOL_OFF_MAP), &kb);
+            if (v != 0 && vec_len(v) == 1) { routes = routes + 1; }
+            i = i + 1;
+        }
+        assert_eq(routes, 40, "pool in scopes: every HTTP/1.1 route has its conn");
+        var h2s = 0;
+        i = 0;
+        while (i < 16) {
+            var c = load64(&cs + i * 8);
+            if (c != 0 && sandhi_http_pool_take_h2(pool, "h2.test", 2000 + i, 1) == c
+              && load64(load64(c + SANDHI_H2_CONN_OFF_MUTEX)) == 0) {
+                h2s = h2s + 1;
+            }
+            i = i + 1;
+        }
+        assert_eq(h2s, 16, "pool in scopes: and every h2 route its own, unlocked");
+        if (h2s == 16) {
+            assert_eq(_l_kept_entries(load64(&cs)), 80, "pool in scopes: whose decode table has its entries");
+        }
+        assert_eq(_l_kept_entries(own), 80, "pool in scopes: as has a caller's conn");
+        if (routes == 40 && h2s == 16) { sandhi_http_pool_close(pool); }
+        assert_eq(sandhi_http_pool_idle_count(pool), 0, "pool in scopes: and the pool closes them all");
+        k = k + 1;
+    }
+    return 0;
+}
+
+# How many of the 80 newest entries of `c`'s decode table are "x-kept".
+fn _l_kept_entries(c): i64 {
+    var nm[8];
+    var vl[8];
+    var n = 0;
+    var i = 0;
+    while (i < 80) {
+        sandhi_hpack_lookup(load64(c + SANDHI_H2_CONN_OFF_HPACK_DEC), 62 + i, &nm, &vl);
+        if (load64(&nm) != 0x5555555555555555 && streq(load64(&nm), "x-kept") == 1) { n = n + 1; }
+        i = i + 1;
+    }
+    return n;
+}
+
 fn main() {
     alloc_init();
+
+    test_group("h2_live/11411/pool_in_alloc_scopes");
+    test_h2l_pool_in_alloc_scopes();
 
     test_group("h2_live/rst_after_headers");
     test_h2l_rst_after_headers();
