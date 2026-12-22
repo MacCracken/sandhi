@@ -46,8 +46,8 @@ put on its roadmap.
 The last eight closed together at **1.14.0**, all consumer-filed between 2026-11-02 and 2026-11-17
 (bote, hoosh, agnostic, agnosai, ushma, selah, pramana): see the top of the [Archived](#archived-resolved)
 table. None reaches those consumers until a cyrius release re-vendors `lib/sandhi.cyr` from the 1.14.0
-`dist/sandhi.cyr`; a ninth filing from the same sweep (pramana's static-data advisory) is not a sandhi
-defect and is listed under [Upstream dependencies](#upstream-dependencies-sandhi-is-blocked-on-stdlib--toolchain).
+`dist/sandhi.cyr`; a ninth filing from the same sweep (pramana's static-data advisory) was not a sandhi
+defect: cyrius fixed it, and it is archived since 1.14.11.
 
 Before them, the last one closed at **1.10.10**: [`archive/2026-10-15-bote-server-run-failures-return-bare-1.md`](archive/2026-10-15-bote-server-run-failures-return-bare-1.md)
 (bote 3.4.0; every serve entry point returned a bare `1`, and two leaked the listen socket on a
@@ -99,15 +99,11 @@ as `YYYY-MM-DD-kebab-case.md` and move to `archive/` when fully closed.
 
 ## Upstream dependencies (sandhi is blocked on stdlib / toolchain)
 
-**Open:**
+**Open:** none.
 
-| Doc | Reporter | State |
-|-----|----------|-------|
-| [`2026-12-07-stdlib-asks-from-the-1-14-1-audit.md`](2026-12-07-stdlib-asks-from-the-1-14-1-audit.md) | sandhi 1.14.1 audit | **Open, filed in cyrius 2026-12-08** (one cyrius issue per ask; ask 15 joins pravash's `chan_free` issue). Sixteen stdlib gaps the audit and its review could not close here: a DNS lookup with a deadline on Windows; `net_conf_scan` / `net_is_localhost` public (with an IPv6 nameserver mode) plus an IPv6 text parser; a timed lock or trylock; an allocation-failure hook for `fl_alloc` and `vec`; an atomic `thread_local_alloc`; an inactivity timeout for native TLS I/O beside its deadline; a `sock_bind` that allocates nothing; an arena that can give its memory back; getters for a socket's timeouts; native TLS reads and writes, and a non-blocking connect, that retry a signal-interrupted call; a hashmap lookup that returns the stored key; a TLS write failure that keeps the alert the peer sent before its reset; a park with a deadline in `lib/async.cyr` (ask 13, added 2026-12-08), which `run_async` cooperative I/O (S2-06) waits on; a public `sendto` on every target (ask 14, added 2026-12-08), which the Windows mDNS lookup waits on to stop binding 5353; a channel that can be freed (ask 15, added 2026-12-08), the last record a pooled start keeps; and a detached thread on macOS that keeps nothing once it exits (ask 16, added 2026-12-08). Asks 1–14 each have a sandhi-side mitigation in 1.14.1; 15 and 16 are what 1.14.7 could not free from sandhi's side. |
-| [`2026-11-17-static-data-fills-the-compilers-advisory.md`](2026-11-17-static-data-fills-the-compilers-advisory.md) | pramana 2.0.1 | **Open, routed to cyrius.** A consumer with a few KB of tables crosses cyrius's 128 KiB static-data advisory beside one sandhi call. Measured at 1.14.0: the `.bss` is the stdlib's (`lib/tls.cyr` 114,176 B, sigil 108,416 B of it; sakshi 11,408 B), kept under DCE; sandhi adds 3,120 B and owns no large static buffer. Needs a cyrius-side filing (DCE of unreferenced `.bss`, sigil scratch at first use, or a per-project threshold). |
-
-Every other upstream dependency filed to date is **resolved and archived** — most recently
-the three closed at 1.10.9 (the libssl smoke link, the macOS serial channel and the per-accept
+Every upstream dependency filed to date is **resolved and archived** — most recently the two
+closed at 1.14.11 on cyrius 6.8.0 (the 1.14.1 audit's sixteen stdlib asks and pramana's static-data
+advisory), before them the three closed at 1.10.9 (the libssl smoke link, the macOS serial channel and the per-accept
 PEM decode), and before them the `lib/tls.cyr` native-TLS swap off the fdlopen-libssl bridge (✅ cyrius 6.2.8 /
 sandhi 1.6.0) and the daimon `serve_async` max-conns enforcement (sandhi-side
 ✅ 1.4.9) both closed and moved to `archive/` in the 2026-06-23 sweep. New
@@ -120,6 +116,8 @@ stdlib primitive are tracked in [`../roadmap.md`](../roadmap.md)
 
 | Doc | Closed at | Summary |
 |-----|-----------|---------|
+| [`archive/2026-12-07-stdlib-asks-from-the-1-14-1-audit.md`](archive/2026-12-07-stdlib-asks-from-the-1-14-1-audit.md) | cyrius 6.7.19 – 6.7.22 / sandhi 1.14.11 | sandhi's 1.14.1 audit: sixteen verbs it needed from the stdlib and must not reimplement. All shipped; **ten adopted** (a bounded DNS lookup on Windows, the public resolver scanners, a timed lock, `fl_fail_after`, the TLS idle timeout and `tls_pending`, the timeout getters, `map_get_key`, a park with a deadline, `sock_sendto`, `chan_free`), five needed no change, one (an arena that gives its memory back) is not adopted, with the measurement. The doc's *Outcome* table has each. |
+| [`archive/2026-11-17-static-data-fills-the-compilers-advisory.md`](archive/2026-11-17-static-data-fills-the-compilers-advisory.md) | cyrius 6.7.21 / sandhi 1.14.11 | pramana 2.0.1: beside one sandhi call a consumer with a few KB of tables crossed cyrius's 128 KiB static-data advisory. The static data was the stdlib's: on cyrius 6.8.0 a program with sandhi's stdlib has 54,312 B of `.bss` (123,872 B on 6.7.18), a sandhi call adds 3,152 B, and `CYRIUS_DCE=1` drops what nothing reachable uses. |
 | [`archive/2026-11-02-bote-tls-connect-keeps-each-connection-on-the-heap.md`](archive/2026-11-02-bote-tls-connect-keeps-each-connection-on-the-heap.md) | sandhi 1.14.0 | bote 3.6.5, hoosh 2.9.3, **High**: the client's TLS connect used `tls_connect_alloc`, the global heap, whatever allocator it was given: ~175 KB kept per `https://` request. **Fixed**: each TLS connection lives in a connection arena of sandhi's own (`tls_connect_alloc_in`), reset and reused at close; hoosh's per-thread / session-cache / pooled-conn constraints hold. CI gate `programs/_tls_client_heap_gate.cyr`: 60 HTTPS requests, 0 B on the global heap (4.78 MB over 30 with the old call). The DNS lookup got a deadline, and the pool's promised stale-conn fallback now exists. |
 | [`archive/2026-11-08-agnosai-a-pooled-connection-lives-in-the-requests-allocator.md`](archive/2026-11-08-agnosai-a-pooled-connection-lives-in-the-requests-allocator.md) | sandhi 1.14.0 | agnosai 2.3.6: a conn pooled by an `_a` request lived in that request's arena (a dangling pool entry after the documented reset); the route key cost 128 B per take and per put on the global heap; a pooled request resolved its host first; `total_ms` could not end a blocked read. **Fixed**, all four: conns own their memory, keys are built in the caller's frame, the pool is asked first, reads are armed from the deadline. |
 | [`archive/2026-11-11-total-ms-does-not-bound-a-blocked-first-read.md`](archive/2026-11-11-total-ms-does-not-bound-a-blocked-first-read.md) | sandhi 1.14.0 | ushma 2.0.0, selah: `total_ms` was checked only between reads, so a silent server held the request (3,001 ms under a 1,000 ms deadline; selah's ended as PROTOCOL). **Fixed**: every read and write (buffered, stream, download), the TLS handshake and the DNS lookup are bounded by what is left of the deadline; the repro prints ~1,030 ms / TIMEOUT on all three rows. |

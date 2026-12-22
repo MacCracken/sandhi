@@ -24,10 +24,10 @@ sandhi was scaffolded with "cleaner HTTP client surface for LLM-provider routing
 
 ## What sandhi now provides (ready for hoosh / ifran)
 
-- **`sandhi::http::client`** — full method surface (`sandhi_http_get` / `_post` / `_put` / `_delete` / `_patch` / `_head`), auto Content-Length for body-bearing methods, HTTP/1.1 with `Connection: close`, native DNS (A-records via `/etc/resolv.conf` + public fallback), chunked response decoding. Opt-in redirect following via `sandhi_http_options_new()` + `_opts`-suffix variants.
+- **`sandhi::http::client`** — full method surface (`sandhi_http_get` / `_post` / `_put` / `_delete` / `_patch` / `_head`), auto Content-Length for body-bearing methods, HTTP/1.1 (`Connection: close` unless a pool is attached, which keeps the connection alive), native DNS (`localhost` and `/etc/hosts`, then A and AAAA records from the first nameserver in `/etc/resolv.conf`, 127.0.0.1 when it lists none; the system resolver on Windows), chunked response decoding. Opt-in redirect following via `sandhi_http_options_new()` + `_opts`-suffix variants.
 - **`sandhi::http::headers`** — real key-value store (`set` / `add` / `get` / `remove` / `has` / serialize / parse). Pass as the `headers` param to any request verb; `Authorization: Bearer ...` and provider-specific headers land here.
 - **`sandhi::rpc::json`** — nested JSON build + dotted-path extract. Needed for typical LLM request/response shapes (`{"model": "...", "messages": [...]}` → `{"choices": [{"message": {"content": "..."}}]}`).
-- **`sandhi::discovery`** — *optional* for hoosh/ifran. A chain resolver lets callers hit providers via hostname, via daimon-registered local gateway, or via mDNS (interface only today). Configured base URLs work without any discovery layer.
+- **`sandhi::discovery`** — *optional* for hoosh/ifran. A chain resolver lets callers hit providers via hostname, via daimon-registered local gateway, or via mDNS. Configured base URLs work without any discovery layer.
 
 ## Minimal migration shape
 

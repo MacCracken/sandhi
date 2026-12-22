@@ -1,6 +1,6 @@
 # sandhi's static data alone nearly fills cyrius's 128 KiB static-data advisory, so a consumer with any tables crosses it — routed upstream (1.14.0)
 
-**Status:** 🟡 **OPEN, routed upstream** (not a sandhi defect; see *Measured at 1.14.0*). Filed against sandhi as folded into cyrius 6.7.18's stdlib (`lib/sandhi.cyr`), measured 2026-11-17.
+**Status:** ✅ **CLOSED at sandhi 1.14.11** (cyrius 6.8.0): the stdlib's share more than halved, and cyrius 6.7.21 drops static data no reachable code uses under `CYRIUS_DCE=1`; see *Measured at 1.14.11*. Filed against sandhi as folded into cyrius 6.7.18's stdlib (`lib/sandhi.cyr`), measured 2026-11-17.
 **Filed:** 2026-11-17, by **pramana** (Rust → Cyrius port, M7 part b: the AI client, `pramana/src/ai_sandhi.cyr`,
 whose `[lib.ai]` profile a consumer builds with `include "lib/sandhi.cyr"`).
 **Affects:** every consumer whose own static data (tables, `.bss` buffers) is over about 3.9 KB.
@@ -51,3 +51,16 @@ are on the stack. So the first proposal has nothing to move in sandhi. The fix i
 `.bss` under DCE, have sigil allocate its scratch at first use (its one large top-level array is `_p1305_state`,
 10,752 B; the rest of its 108 KB was not attributed here), or let a project raise the advisory's threshold, as the
 second proposal asks. Needs a cyrius-side filing; sandhi's roadmap records it under *Not sandhi's slot*.
+
+## Measured at 1.14.11 (cyrius 6.8.0, x86_64, `size`)
+
+| Binary | `.bss` | with `CYRIUS_DCE=1` |
+|---|---|---|
+| an empty program, built with sandhi's `[deps].stdlib` | 54,312 B (it was 123,872 B) | 6,248 B |
+| one `sandhi_http_post` call through `dist/sandhi.cyr` | 57,464 B (it was 126,992 B) | 40,552 B |
+
+sandhi's own share is 3,152 B, and a consumer has about 73 KB of static data of its own before the
+131,072 B advisory; neither build prints it. What was cyrius's to fix is fixed there: the stdlib carries
+less, and since 6.7.21 dead-code elimination drops the static data nothing reachable uses. sandhi still
+owns no large static buffer. pramana's combined binary was not rebuilt here: most of one would now be its
+own 97,728 B of tables, less whatever `CYRIUS_DCE=1` finds unused.

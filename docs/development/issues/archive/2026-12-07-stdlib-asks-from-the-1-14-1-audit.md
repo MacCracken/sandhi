@@ -1,16 +1,37 @@
 # Sixteen stdlib gaps the 1.14.1 audit could not close from sandhi's side — routed upstream (1.14.1)
 
-**Status:** 🟡 **OPEN, filed in cyrius 2026-12-08** (none is a sandhi defect to patch here: each
-needs a stdlib primitive sandhi must not reimplement). Every ask is its own issue in cyrius's
-`docs/development/issues/`, named under each item; ask 15 joined pravash's existing `chan_free` issue.
-All are core stdlib (`lib/net`, `sync`, `freelist`, `vec`, `thread_local`, `tls_native_conn`, `alloc`,
-`hashmap`, `async`, `thread`); none is in a folded library (sigil, sakshi, bayan, yantra). Through
-2026-12-08 this doc said "routed upstream", but nothing had been filed in cyrius. Found 2026-12-07 by the 1.14.1 P(-1) audit, against
-cyrius **6.7.18** (`lib/` resolved by `cyrius deps` from the pin).
+**Status:** ✅ **CLOSED at sandhi 1.14.11** (cyrius 6.8.0). All sixteen shipped in cyrius 6.7.19 – 6.7.22;
+*Outcome*, below, says what sandhi did with each. Two limits are left, neither an ask here: a TLS write's
+`write_ms` under `total_ms` waits on a defect in cyrius's idle timeout (roadmap, *Blocked on another
+repo*), and one half of ask 4 stays untestable.
+Every ask was its own issue in cyrius's `docs/development/issues/` (filed 2026-12-08, now in its
+`archived/`), named under each item; ask 15 joined pravash's `chan_free` issue. All are core stdlib
+(`lib/net`, `sync`, `freelist`, `vec`, `thread_local`, `tls_native_conn`, `alloc`, `hashmap`, `async`,
+`thread`). Found 2026-12-07 by the 1.14.1 P(-1) audit, against cyrius **6.7.18**.
 **Affects:** sandhi as vendored into stdlib (`lib/sandhi.cyr`), and so every consumer of it.
-**Severity:** Low to medium. Asks 1–14 each have a sandhi-side mitigation in 1.14.1, and ask 15
-one in 1.14.7 (a pooled start frees all it takes but the channel); ask 16 needs no sandhi change.
-What is left is named under each item.
+**Severity:** Low to medium. Asks 1–14 each had a sandhi-side mitigation in 1.14.1, and ask 15
+one in 1.14.7. The items below are as filed.
+
+## Outcome (sandhi 1.14.11 on cyrius 6.8.0)
+
+| Ask | cyrius | sandhi 1.14.11 |
+|---|---|---|
+| 1. DNS deadline on Windows | 6.7.22 `net_resolve_ipv4_ms` | **Adopted.** `total_ms` bounds the lookup there (310 ms for a 300 ms deadline on Windows 11, 2.7 s before); without one nothing changes. |
+| 2. Public scanners, IPv6 parser, scopes | 6.7.22 `net_nameserver_ipv4` / `_ipv6`, `net_hosts_ipv4`, `net_is_localhost`, `net_parse_ipv6`, `net_connect_nb6_scoped` | **Adopted.** sandhi's IPv6 parser, its IPv6 scan and the two private calls are gone; a nameserver with a zone is asked on its interface. |
+| 3. Timed lock | 6.7.21 `mutex_timedlock` | **Adopted.** An exchange with a deadline waits in the conn's lock instead of polling; the admission ticket stays, as the pool's retire and spare paths read it. |
+| 4. Failure injection | 6.7.21 `fl_fail_after` | **Adopted** for S5-19(b)'s row (`tests/h2.tcyr`). The table's vectors grow on `default_alloc()`, whose refusal still cannot be injected, so that half has no row. |
+| 5. Atomic `thread_local_alloc` | 6.7.19 | **No change.** sandhi's once-claim stays: it publishes one slot per process, whatever the allocator does. |
+| 6. TLS idle timeout, `tls_pending` | 6.7.22 | **Adopted** for client reads and the handshake (`read_ms` under `total_ms`), the server's records and handshake (`idle_ms`) and the pool's put-back. **Not for client writes:** on 6.8.0 the idle timeout ends a write whose peer is reading, because its wait for POLLOUT needs a third of the send buffer free (reported to cyrius). |
+| 7. `sock_bind` allocates | 6.7.21 | **Nothing to change.** `tests/server.tcyr` holds a pooled start to 32 B of heap (it was 256). |
+| 8. An arena that gives memory back | 6.7.22, in part | **Not adopted.** `arena_free` hands an arena's chunks to the next of its capacity but keeps about 57 – 96 B per arena made and freed; sandhi's idle-arena list and the daimon scratch allocator keep nothing per start or lookup. |
+| 9. Timeout getters; a timeout apart from a dead socket | 6.7.21 | **Adopted.** sandhi no longer guesses a native TLS failure's kind by elapsed time, `sandhi_conn_send_all` / `_recv_all` bound an interrupted call by the socket's own timeout, and a manual h2 verb on a caller's TLS conn reads TIMEOUT. |
+| 10. EINTR in native TLS and the nb connect | 6.7.19 | **Nothing to change.** The rows that pinned the old limit are corrected. |
+| 11. The stored key; a walk with a context | 6.7.21 `map_get_key`, `map_iter_ctx` | **Adopted** `map_get_key`. The pool's three walks stay on `map_entries` / `map_cap`: they stop part way, resume by slot or delete as they go, which `map_iter_ctx` does not do. |
+| 12. The alert behind a failed write | 6.7.22 | **Nothing to change.** A client-certificate refusal behind a reset reads TLS (a row in `tests/client.tcyr`); Windows drops the alert, so it stays CONNECT there. |
+| 13. A park with a deadline | 6.7.21 `async_wait_fd_ms` | **Adopted.** `run_async` parks each connection's request read and drain, so a slow client holds its own connection (S2-06). agnos has no park and serves one at a time. |
+| 14. A public `sendto` | 6.7.21 `sock_sendto` | **Adopted.** The default mDNS lookup is a one-shot query on Windows too. |
+| 15. `chan_free` | 6.7.22 | **Adopted.** A pooled start keeps nothing. |
+| 16. A detached macOS thread | 6.7.22 | **Nothing to change.** |
 
 sandhi composes the stdlib's primitives and does not fork them (CLAUDE.md, *Compose, don't
 reimplement*). These came up where the right fix is a stdlib verb. They are filed together

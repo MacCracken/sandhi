@@ -32,6 +32,9 @@ This doc makes the assumption explicit and provides a paste-ready spec so the da
 
 Base URL: whatever daimon's local HTTP listener serves on (conventionally `http://127.0.0.1:9000`, but sandhi doesn't assume this — consumers pass the base URL at resolver construction).
 
+`{name}` is one path segment: since 1.14.11 sandhi percent-encodes every byte of it but RFC 3986's
+unreserved ones (`A-Z a-z 0-9 - . _ ~`), so daimon decodes the segment to get the name.
+
 ### `GET {base}/services/{name}`
 
 Resolve a service by logical name.
@@ -45,7 +48,7 @@ Resolve a service by logical name.
     "address": "10.0.0.42"
   }
   ```
-  - `host` (required, string): hostname or dotted-quad. Used as the `Host:` header when sandhi's HTTP client connects.
+  - `host` (required, string, not empty; anything else is a miss since sandhi 1.14.11): hostname or dotted-quad. Used as the `Host:` header when sandhi's HTTP client connects.
   - `port` (required, integer 1..65535): listening port.
   - `address` (optional, string, dotted-quad IPv4): pre-resolved IPv4 when daimon already knows it. sandhi's resolver uses this to skip a DNS round-trip.
 - `404 Not Found`: the name is not registered. Body ignored.
@@ -86,7 +89,7 @@ the surface — no longer applies: the fold shipped at sandhi 1.0.0, and ADR 000
 lapsed with it. A contract change is now an ordinary sandhi patch plus a cyrius release
 that re-vendors `lib/sandhi.cyr`. If daimon prefers to keep everything under `/v1/`,
 sandhi re-points the single URL builder (`_sandhi_daimon_url_a`,
-`src/discovery/daimon.cyr:62`; `register.cyr` reuses it) — say which in the daimon-side
+`src/discovery/daimon.cyr`; `register.cyr` reuses it) — say which in the daimon-side
 filing so both halves land together.
 
 ## Proposed roadmap entry for daimon

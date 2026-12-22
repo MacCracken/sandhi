@@ -6,21 +6,15 @@
 > [`proposals/`](proposals/README.md); bugs + consumer-coordination in
 > [`issues/`](issues/README.md). When an item ships it moves out of this file
 > (into the CHANGELOG), so everything here is still to-do. Last swept clean of
-> completed work on **2026-12-11** at 1.14.8: `sandhi_json_get_string` decodes (the
-> maintainer's decision D8), `sandhi_json_get_raw` keeps the raw token, and PUT / DELETE take
-> options; both items were filed against cyrius on 2026-12-06. 1.14.7 freed a pooled start's
-> records by the last of its threads to let go of them (its handoff channel waits on a stdlib
-> `chan_free`, under *Blocked on another repo*). 1.14.6 made the default mDNS lookup a one-shot query from an
-> ephemeral port (Windows keeps the QU query until lib/net has `sendto` there, likewise). 1.14.5 shipped six of the 1.14.1 audit's remainders (the
-> maintainer's call); of the larger ones, `run_async` cooperative I/O waits on a stdlib verb,
-> under *Blocked on another repo*, and took no number. 1.14.4 shipped a caller's
-> own TLS ALPN list on a raw connection (`sandhi_conn_open_alpn`), the line's last proposal
-> item. 1.14.3 shipped JSON
-> Merge Patch (RFC 7396) and held JSON-RPC batch for a consumer ask: MCP, its motivating use,
-> removed batching (the proposal has the details). 1.14.2 took the roadmap's quick items in
-> one patch (the maintainer's call). 1.14.1 was the P(-1) audit and repair sweep; what it left open is the
-> last 1.14.x entry and, where it needs a stdlib verb, *Blocked on another repo*. 1.14.0 opened the line with the pin to
-> cyrius 6.7.18 and the eight consumer-filed defects of 2026-11-02 – 11-17. The 1.11.x,
+> completed work on **2026-12-22** at 1.14.11: the pin moved to cyrius 6.8.0 and the
+> sixteen stdlib asks of the 1.14.1 audit closed, `run_async` cooperative I/O (S2-06) among
+> what they unblocked, with the client and server defects a review of the fold found and
+> the repairs of each. 1.14.10 and 1.14.9 took what cyrius 6.7.19 and 6.7.21 found; 1.14.8 the JSON
+> string contract and the PUT / DELETE options; 1.14.7 freed a pooled start's records;
+> 1.14.6 made the default mDNS lookup a one-shot query; 1.14.5 shipped six of the 1.14.1
+> audit's remainders; 1.14.4 a caller's own TLS ALPN list; 1.14.3 JSON Merge Patch
+> (RFC 7396), holding JSON-RPC batch for a consumer ask; 1.14.2 the roadmap's quick items;
+> 1.14.1 was the P(-1) audit and repair sweep; 1.14.0 opened the line. The 1.11.x,
 > 1.12.x and 1.13.x lines are complete (the 1.12.x traits item was re-scoped to the
 > transport seam: CHANGELOG [1.12.3]). History is in the CHANGELOG.
 
@@ -31,7 +25,7 @@ sandhi folded into Cyrius stdlib at **v5.7.0 / sandhi 1.0.0**
 **post-fold maintenance**: patches land here first, `dist/sandhi.cyr` is
 regenerated, and a small cyrius-side slot refreshes `lib/sandhi.cyr`. The public
 surface is no longer frozen (ADR 0005's freeze applied only 0.9.2 → 1.0.0). Pin
-is currently **cyrius 6.7.18** (since 1.14.0; the full trail is in `state.md`).
+is currently **cyrius 6.8.0** (since 1.14.11; the full trail is in `state.md`).
 
 **How the lines work.**
 - Each line is a minor release (1.11.0, 1.12.0, …) followed by its patches; items
@@ -50,45 +44,12 @@ is currently **cyrius 6.7.18** (since 1.14.0; the full trail is in `state.md`).
 
 ## 1.14.x — Proposals: RPC and TLS surface
 
-1.14.5 shipped six of the 1.14.1 audit's narrowed remainders, 1.14.6 the mDNS one and 1.14.7
-the pooled servers' per-start records; 1.14.8 took the two consumer-filed items of 2026-12-06
-(the JSON string contract, the RPC options residue). `run_async` cooperative I/O (S2-06) and the pooled
-servers' handoff channel need stdlib verbs and are under *Blocked on another repo*: a blocked
-item takes no number here and lands on whatever line is open once its verb ships. The finding
-ids are the CHANGELOG [1.14.1] ones.
+No numbered item is open on this line. What is left is optional, waits on another repo, or
+is held for a consumer ask. The finding ids are the CHANGELOG [1.14.1] ones.
 
-- **1.14.11 — The shared bind row runs on macOS** (`tests/discovery.tcyr`,
-  `test_mdns_bind_shared`; provisional, may slip). The row (the QM receive socket binds
-  beside a responder holding the port with SO_REUSEADDR only) is skipped on macOS because
-  the 1.14.5 wildcard bind failed there beside such a holder. Since 1.14.6 the socket binds
-  the group, which XNU allows beside a wildcard holder: the macOS CI job saw it bind beside
-  one that shares nothing. So the row should pass there. Drop the skip once CI's arm64 job
-  runs it green; a test change only (no macOS host to run it on before CI).
-- **What else the 1.14.1 audit left open** (no patch yet: optional, or waiting on a stdlib
-  verb, or held for a consumer ask).
+- **What the 1.14.1 audit left open** (no patch yet).
   - **`programs/_policy_runtime_probe.cyr` has no libssl trust-store row** (S6-03; optional,
     moot at 2.0). The fail-closed refusal is covered offline by `tests/stream.tcyr`.
-  - **A TLS handshake whose socket fails after lasting its timeout reads as a timeout**
-    (`src/http/conn.cyr`, `_sandhi_conn_hs_err`; found by the 1.14.1 review, P3). With no
-    `total_ms`, a native handshake that fails on its socket (`TLS_ERR_IO`) is
-    `SANDHI_CONN_OPEN_TIMEOUT` / `SANDHI_ERR_TIMEOUT` once it has lasted the sooner of
-    `read_ms` and `write_ms`. The TLS layer reports an expired `SO_RCVTIMEO` /
-    `SO_SNDTIMEO` as `TLS_ERR_IO`, the same as a reset, so a slow handshake the peer then
-    resets reads TIMEOUT, and with `write_ms` far below `read_ms` a reset or signal after
-    `write_ms` does too. The no-deadline read and write check above has the same shape.
-    Needs the TLS layer to report an expired socket timeout apart from a dead socket
-    (stdlib ask 9).
-  - **A TLS refusal behind a reset** (`src/http/conn.cyr`, `src/http/pool.cyr`; found by
-    the 1.14.1 review, P3). When stdlib ask 12 lands, a TLS 1.3 client-certificate refusal
-    whose server resets the connection before the request's write reads `SANDHI_ERR_TLS` too
-    (today CONNECT, retried). The rest of this item shipped in 1.14.5: a failed TLS write is
-    asked what failed, and the h2 promotion returns a TLS refusal at once.
-  - **A manual h2 verb's timeout on a TLS connection you built reads as CONNECT**
-    (`src/http/h2/conn.cyr`; found by the 1.14.1 review, P3). When the caller set the
-    socket's own timeout and no `_auto` request has used the connection, sandhi does not
-    know that timeout, so a TLS read or write it ends is `SANDHI_ERR_CONNECT` (1.14.0:
-    PROTOCOL; plaintext: TIMEOUT). Needs a socket-timeout getter (stdlib ask 9), or a verb
-    that tells sandhi the connection's timeouts (new surface: wait for a consumer ask).
   - **A 408 over TLS when the server's idle wait times out** (`src/server/mod.cyr`; parity,
     optional). Since 1.14.1 the readiness wait before a TLS read leaves the session sound,
     so the server could answer 408 as it does over plaintext; today it closes with a TLS
@@ -193,59 +154,14 @@ move a sandhi pin.
 
 ## Blocked on another repo (no line until it moves)
 
-- **Stdlib asks from the 1.14.1 audit** ([`issues/2026-12-07-stdlib-asks-from-the-1-14-1-audit.md`](issues/2026-12-07-stdlib-asks-from-the-1-14-1-audit.md)).
-  Sixteen stdlib verbs sandhi must not reimplement: a DNS lookup with a deadline on Windows
-  (`total_ms` does not bound DNS there, S4-25); `net_conf_scan` / `net_is_localhost` public,
-  with an IPv6 nameserver mode, and an IPv6 text parser (sandhi calls the private scanners
-  and carries its own IPv6 scan and parser meanwhile); a timed lock or trylock (the h2
-  shared-conn wait then blocks instead of polling); an allocation-failure hook for
-  `fl_alloc` and `vec` (gives S5-19(b) a regression row); an atomic `thread_local_alloc`; an
-  inactivity timeout for native TLS I/O beside its deadline (so `read_ms` / `write_ms` also
-  apply over TLS when `total_ms` is set); a `sock_bind` that allocates nothing (16 B per
-  bind today); an arena that can give its memory back (sandhi keeps idle serve-loop
-  arenas on a reuse list meanwhile); getters for a socket's `SO_RCVTIMEO` /
-  `SO_SNDTIMEO` (so the public conn helpers and the manual h2 verbs can bound an EINTR retry
-  or classify a timeout they did not arm); native TLS reads and writes, and a non-blocking
-  connect, that retry a call a signal interrupts (today one fails the session, the TLS
-  handshake included: an HTTPS request with `read_ms` and no `total_ms` fails CONNECT when
-  the process is stopped and continued, and a connect a signal handler interrupts fails
-  CONNECT); a hashmap lookup
-  that returns the stored key (the h2 pool calls the private `_map_lookup` meanwhile); and a
-  TLS write that fails without losing the alert the peer sent before resetting (a TLS 1.3
-  client-certificate refusal then reads TLS, not CONNECT); a park with a deadline in
-  `lib/async.cyr` (ask 13, below); a public `sendto` on every target (ask 14, below); a
-  channel that can be freed (ask 15, below); and a detached thread on macOS that keeps nothing
-  once it exits (ask 16, below). Each is filed as its own issue in cyrius's
-  `docs/development/issues/` (2026-12-08; ask 15 joins pravash's `chan_free` issue of 2026-11-13),
-  named under each ask in the doc. Each takes a patch on the open line once its cyrius release
-  ships.
-- **`run_async` cooperative per-connection I/O** (`src/server/mod.cyr`; audit S2-06, P2;
-  stdlib ask 13). Each connection's budget starts at accept (1.14.1), so a batch of slow
-  clients costs about one `request_ms`, not one each; but reads and writes still block inside
-  the batch, so one slow client holds the loop for up to `request_ms` (a refused one for the
-  1 s drain, one that does not read its response for `idle_ms`). The fix parks each
-  connection's non-blocking request read, refusal writes and drain on the runtime with its own
-  `idle_ms` / `request_ms` timer. lib/async at 6.7.18 has no such timer: a parked task wakes
-  only when its fd fires, `async_with_timeout` retires its task and spawns a sentinel per call
-  (so an inactivity timer re-armed per read grows the batch), an `async_interval` tick delays
-  the batch's end by up to a period, and on Windows and agnos a task cannot park on a socket at
-  all. Takes a patch on the open line once a cyrius release has a park with a deadline;
-  Windows and agnos keep the blocking path until their peers can park.
-- **The Windows mDNS lookup without 5353** (`src/discovery/local.cyr`; stdlib ask 14). Since
-  1.14.6 the default mDNS resolver sends a one-shot query from an ephemeral port, except on
-  Windows, where lib/net has no `sendto`: there it keeps the QU query from 5353, so a unicast
-  datagram meant for the host's responder can reach the lookup's socket, and two lookups at
-  once share the port and one can miss the other's answer. Takes a patch on the open line once
-  a cyrius release has `sock_sendto` on Windows (and sandhi then drops `sys_sendto` and the
-  private `_net_sa4_fill` it uses on Linux and macOS).
-- **A pooled start's handoff channel, and macOS's per-worker thread leftovers**
-  (`src/server/mod.cyr`; stdlib asks 15 and 16). Since 1.14.7 a pooled start frees its own
-  records when the last of its threads lets go of them, but it keeps lib/thread's channel
-  (no `chan_free`: 1,120 B at the default backlog of 128) and, with every start, lib/net's
-  16-byte sockaddr (ask 7). On macOS each worker it starts also keeps lib/thread's control
-  block after it exits, and on arm64 its pthread stack. Takes a patch on the open line once a
-  cyrius release has `chan_free` (sandhi frees the channel in `_sandhi_pool_rec_release`); the
-  macOS part needs no sandhi change.
+- **`write_ms` over TLS when `total_ms` is set** (`src/http/client.cyr`,
+  `_sandhi_conn_send_dl`; the write half of stdlib ask 6). Reads have the TLS layer's idle
+  timeout beside the deadline since 1.14.11; writes do not, because on cyrius 6.8.0 it ends a
+  write whose peer is reading steadily: its wait for POLLOUT is Linux's, which needs about a
+  third of the send buffer free, 220 ms at 4 MB/s. So a peer that stops reading an HTTPS
+  upload holds it until `total_ms`. Takes a patch once a cyrius release tries the write again
+  at the bound (reported to cyrius 2026-12-22, with a repro); the row
+  `client/1141/tls_upload_write_ms` holds the slow but live upload.
 - **Daimon resolver context: auth token + timeouts** (`src/discovery/daimon.cyr`).
   The resolver ctx reserves a +8 slot (held 0) for an auth token / per-request
   timeouts, but daimon's registry contract defines no auth surface, and its
@@ -274,8 +190,8 @@ move a sandhi pin.
   cap (architecture/001).
 - **`tests/sandhi.tcyr` cap-drift.** If a patch pushes `sandhi.tcyr` against the
   per-program fixup cap (architecture/001), carve out another `tests/<name>.tcyr` in
-  the same patch (as the 1.2.8 sandhi → rpc split did). The suite is 1,066
-  assertions on Linux at 1.13.2.
+  the same patch (as the 1.2.8 sandhi → rpc split did). The suite is 1,137
+  assertions on Linux at 1.14.11.
 - **Fuzz-corpus expansion.** Add harnesses as new parse surfaces land; each
   proposal above that parses wire input (`Set-Cookie`, the CONNECT response; batch
   responses if batch returns) brings its own `fuzz/*.fcyr`. The server's request-header
@@ -297,18 +213,12 @@ move a sandhi pin.
   owned by stdlib `lib/tls.cyr`. Auditing it for fdlopen-leaning assumptions is a
   cyrius-side issue, not a sandhi slot — sandhi composes the contract; cyrius
   keeps it byte-identical across any transport swap (ADR 0001).
-- **Server-only use drags the whole client + h2 + hpack + tls `.bss`** — a
-  server-only consumer still links ~400 KB of static h2/hpack/tls tables
-  (`CYRIUS_DCE=1` NOPs the code but keeps the `.bss`). This is a **cyrius**
-  toolchain lib-packaging / DCE-`.bss`-reclaim concern, not sandhi's: sandhi is one
-  composed library, and splitting it into server-only/client-only sub-libs would be
-  sandhi inventing packaging the toolchain owns. Closed won't-fix here so it doesn't
-  drift back in as a sandhi slot. pramana met the same thing as cyrius's 128 KiB
-  static-data advisory
-  ([`issues/2026-11-17-static-data-fills-the-compilers-advisory.md`](issues/2026-11-17-static-data-fills-the-compilers-advisory.md),
-  routed upstream at 1.14.0): on 6.7.18 an empty program with sandhi's stdlib leaves
-  has 123,872 B of `.bss`, `lib/tls.cyr` 114,176 B of it (sigil 108,416 B), and a
-  sandhi call adds 3,120 B.
+- **Server-only use links the client's, h2's and hpack's code and static data** — a
+  **cyrius** lib-packaging concern, not sandhi's: sandhi is one composed library, and
+  splitting it would be sandhi inventing packaging the toolchain owns (the `-server` profile
+  bundle is the narrower include). `CYRIUS_DCE=1` drops the static data no reachable code
+  uses since cyrius 6.7.21: an empty program with sandhi's stdlib has 6,248 B of `.bss`
+  (54,312 B without, 123,872 B on 6.7.18), one with a `sandhi_http_post` call 40,552 B.
 - **SIMD / hot-path micro-optimization** — Cyrius has no SIMD intrinsics, and
   byte-at-a-time is adequate at the SSE / HTTP / HPACK rates observed so far. A
   cyrius feature first, if ever.
