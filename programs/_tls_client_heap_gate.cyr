@@ -19,9 +19,11 @@
 #       fixture is self-signed), 30 calls, global heap flat;
 #   [3] the process made one connection arena for all of it (each closed
 #       connection's arena was reused);
-#   [4] four threads making 10 requests each at once: all 200, and no more
-#       arenas than connections ever open at once (here at most four, plus the
-#       one from [1]).
+#   [4] requests inside an alloc_push scope take nothing from it, and one after
+#       its reset writes nothing into what the program allocated since (1.14.11);
+#   [5] four threads making 10 requests each at once: all 200, and no more
+#       arenas than connections ever open at once (at most four more than [4]
+#       left).
 #
 # Skip cleanly (exit 0) when TLS is unavailable or the fixtures are missing.
 # Exit 0 = PASS / clean SKIP; non-zero = FAIL.
@@ -172,16 +174,56 @@ fn main() {
     say("[3] connection arenas made: "); fmt_int(made); say(" (want 1)\n");
     if (made != 1) { fails = fails + 1; }
 
-    # [4] four threads at once.
+    # [4] inside an alloc_push scope (1.14.11): a connection's arena, made and
+    # grown there, takes nothing from the scope, so what the program allocates
+    # after the scope's reset stays its own. First chunks of 1,024 to 2,176 bytes,
+    # so that somewhere a chunk runs out inside the X.509 parse, which takes the
+    # raw arena. Mutation: `_sandhi_conn_finalize_tls` without `_sandhi_kept_enter`
+    # draws from the scope at four of the ten sizes. Before the threads: once one
+    # has started, no scope routes.
+    var chunk = SANDHI_CONN_ARENA_CHUNK;
+    var step = arena_allocator_growable(1048576);
+    var drew = 0;
+    ok = 0;
+    k = 0;
+    while (k < 10) {
+        SANDHI_CONN_ARENA_CHUNK = 1024 + k * 128;
+        _sandhi_conn_arena_free = 0;
+        alloc_push(step);
+        if (get(a, _trust) == 200) { ok = ok + 1; }
+        drew = drew + alloc_scope_used();
+        alloc_pop();
+        reset_via(step);
+        reset_via(a);
+        k = k + 1;
+    }
+    var p = alloc_via(step, 900000);
+    memset(p, 0x55, 900000);
+    var after = get(a, _trust);
+    var wrote = 0;
+    k = 0;
+    while (k < 900000) {
+        if (load8(p + k) != 0x55) { wrote = wrote + 1; }
+        k = k + 1;
+    }
+    SANDHI_CONN_ARENA_CHUNK = chunk;
+    reset_via(a);
+    made = sandhi_conn_arena_count();
+    say("[4] in an alloc_push scope: "); fmt_int(ok); say(" / 10 → 200, "); fmt_int(drew);
+    say(" B of it taken (want 0); after its reset: "); fmt_int(after);
+    say(", "); fmt_int(wrote); say(" B of the program's memory written (want 0)\n");
+    if (ok != 10 || drew != 0 || after != 200 || wrote != 0) { fails = fails + 1; }
+
+    # [5] four threads at once.
     var t1 = thread_create(&worker, 0);
     var t2 = thread_create(&worker, 0);
     var t3 = thread_create(&worker, 0);
     var t4 = thread_create(&worker, 0);
     thread_join(t1); thread_join(t2); thread_join(t3); thread_join(t4);
-    made = sandhi_conn_arena_count();
-    say("[4] threaded: "); fmt_int(_thr_ok); say(" / 40 → 200; arenas made: ");
-    fmt_int(made); say(" (want <= 5)\n");
-    if (_thr_ok != 40 || made > 5) { fails = fails + 1; }
+    made = sandhi_conn_arena_count() - made;
+    say("[5] threaded: "); fmt_int(_thr_ok); say(" / 40 → 200; arenas made: ");
+    fmt_int(made); say(" (want <= 4)\n");
+    if (_thr_ok != 40 || made > 4) { fails = fails + 1; }
 
     syscall(62, pid, 9);
     syscall(61, pid, 0, 0, 0);

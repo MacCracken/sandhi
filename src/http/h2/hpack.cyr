@@ -153,8 +153,9 @@ fn _hpack_static_build_a(a): i64 {
 }
 
 # The static table, or 0 on OOM. Built on first use from
-# `default_alloc()`: it is a process-wide singleton consulted by every
-# HPACK encode/decode and must outlive any per-request arena.
+# `fl_allocator()` (`_sandhi_kept_enter`'s comment says why): it is a
+# process-wide singleton consulted by every HPACK encode/decode and must
+# outlive any per-request arena, and an alloc_reset().
 #
 # 1.13.4 — built in a local and published by one store after a fence, as
 # `_sandhi_alpn_wire_get` does. Through 1.13.3 the build wrote straight
@@ -166,7 +167,7 @@ fn _hpack_static_build_a(a): i64 {
 fn _hpack_static_get(): i64 {
     var t = _hpack_static_tbl;
     if (t != 0) { return t; }
-    t = _hpack_static_build_a(default_alloc());
+    t = _hpack_static_build_a(fl_allocator());
     if (t == 0) { return 0; }
     atomic_fence();
     _hpack_static_tbl = t;

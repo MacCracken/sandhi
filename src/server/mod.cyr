@@ -2249,14 +2249,7 @@ fn _sandhi_server_arm_idle(cfd, idle_ms): i64 {
 var _sandhi_peer_mtx = 0;
 
 # The peer tables' mutex, made on first use, or 0 on OOM.
-fn _sandhi_peer_mutex(): i64 {
-    var m = atomic_load(&_sandhi_peer_mtx);
-    if (m != 0) { return m; }
-    m = mutex_new();
-    if (m == 0) { return 0; }
-    if (atomic_cas(&_sandhi_peer_mtx, 0, m) == 1) { return m; }
-    return atomic_load(&_sandhi_peer_mtx);
-}
+fn _sandhi_peer_mutex(): i64 { return _sandhi_kept_mutex(&_sandhi_peer_mtx); }
 
 # A table of `n` entries, or 0 on OOM.
 fn _sandhi_peer_table_new(n): i64 {
@@ -2602,10 +2595,10 @@ fn _sandhi_accept_step(st, err): i64 {
 # ================================================================
 # Each serve loop, and each pooled worker, takes its request buffer and its
 # arenas once it is listening and gives them back when it returns. The request
-# buffer comes from lib/freelist.cyr and is freed. An arena cannot be freed
-# (lib/alloc.cyr draws its memory from the global heap, which has no free), so
-# it is rewound and kept on the list below, and the next loop that wants one of
-# the same size takes it.
+# buffer comes from lib/freelist.cyr and is freed. An arena is rewound and kept
+# on the list below, and the next loop that wants one of the same size takes it:
+# arena_free (cyrius 6.7.22) hands an arena's chunks on, but keeps its 56-byte
+# header each time, and this list keeps nothing.
 #
 # 1.14.1 — run_opts, run_tls and run_async took them from the global heap at
 # every start, before binding: each start that failed to bind (a restart while
@@ -2614,20 +2607,29 @@ fn _sandhi_accept_step(st, err): i64 {
 # 6.9 MB under run_opts. Each stop kept them too, as each pooled worker kept
 # its own, and run_async its batch arena (8.4 MB at the defaults).
 
-# Arenas given back: { next @0, allocator @8, capacity @16 } nodes, each in its arena.
+# Arenas given back: { next @0, allocator @8, capacity @16 } nodes, lib/freelist.cyr
+# blocks (in the arena itself through 1.14.10).
 var _sandhi_server_arena_free = 0;
 # The list's mutex, made on first use.
 var _sandhi_server_arena_mtx = 0;
 
-# The list's mutex, made on first use, or 0 on OOM.
-fn _sandhi_server_arena_mutex(): i64 {
-    var m = atomic_load(&_sandhi_server_arena_mtx);
-    if (m != 0) { return m; }
-    m = mutex_new();
-    if (m == 0) { return 0; }
-    if (atomic_cas(&_sandhi_server_arena_mtx, 0, m) == 1) { return m; }
-    return atomic_load(&_sandhi_server_arena_mtx);
+# The list's `_sandhi_kept_forget` cell.
+var _sandhi_server_arena_mark = 0;
+
+# Drop the list if its arenas went with an alloc_reset(): 1 when it did. The
+# caller holds the list's mutex.
+fn _sandhi_server_arena_forget(): bool {
+    if (_sandhi_kept_forget(&_sandhi_server_arena_mark) == 0) { return false; }
+    while (_sandhi_server_arena_free != 0) {
+        var nd = _sandhi_server_arena_free;
+        _sandhi_server_arena_free = load64(nd);
+        fl_free(nd);
+    }
+    return true;
 }
+
+# The list's mutex, made on first use, or 0 on OOM.
+fn _sandhi_server_arena_mutex(): i64 { return _sandhi_kept_mutex(&_sandhi_server_arena_mtx); }
 
 # An empty arena allocator of `cap` bytes: one a returned serve loop gave back,
 # else a new one; 0 on OOM.
@@ -2636,6 +2638,7 @@ fn _sandhi_server_arena_take(cap): i64 {
     var m = _sandhi_server_arena_mutex();
     if (m != 0) {
         mutex_lock(m);
+        _sandhi_server_arena_forget();
         var prev = 0;
         var nd = _sandhi_server_arena_free;
         while (nd != 0 && load64(nd + 16) != cap) {
@@ -2646,11 +2649,11 @@ fn _sandhi_server_arena_take(cap): i64 {
             if (prev == 0) { _sandhi_server_arena_free = load64(nd); }
             else { store64(prev, load64(nd)); }
             al = load64(nd + 8);
+            fl_free(nd);
         }
         mutex_unlock(m);
     }
-    if (al == 0) { return arena_allocator(cap); }
-    reset_via(al);                           # its node goes with the rest
+    if (al == 0) { return _sandhi_kept_arena_new(cap, 0); }
     return al;
 }
 
@@ -2658,16 +2661,20 @@ fn _sandhi_server_arena_take(cap): i64 {
 # and listed under its capacity for the next `_sandhi_server_arena_take`.
 fn _sandhi_server_arena_give(al): i64 {
     if (al == 0) { return 0; }
-    var cap = arena_capacity_total(allocator_state(al));
-    reset_via(al);
-    var nd = alloc_via(al, 24);
     var m = _sandhi_server_arena_mutex();
-    if (nd == 0 || m == 0) { return 0; }
-    store64(nd + 8, al);
-    store64(nd + 16, cap);
+    if (m == 0) { return 0; }
     mutex_lock(m);
-    store64(nd, _sandhi_server_arena_free);
-    _sandhi_server_arena_free = nd;
+    # An alloc_reset() since took this arena with the rest: it is not read.
+    if (_sandhi_server_arena_forget() == 0) {
+        reset_via(al);
+        var nd = fl_alloc(24);
+        if (nd != 0) {
+            store64(nd, _sandhi_server_arena_free);
+            store64(nd + 8, al);
+            store64(nd + 16, arena_capacity_total(allocator_state(al)));
+            _sandhi_server_arena_free = nd;
+        }
+    }
     mutex_unlock(m);
     return 0;
 }

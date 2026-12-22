@@ -150,7 +150,7 @@ fn _hpack_huffman_build_a(a): i64 {
 }
 
 # The Huffman tables, or 0 on OOM. Built on first use from
-# `default_alloc()` whichever `_a` verb asks: the tree + table are
+# `fl_allocator()` whichever `_a` verb asks: the tree + table are
 # process-wide singletons consulted from every h2 conn, so an
 # arena-reset in one request would invalidate them for every other
 # in-flight request.
@@ -165,7 +165,7 @@ fn _hpack_huffman_build_a(a): i64 {
 fn _hpack_huffman_get(): i64 {
     var t = _hpack_huffman_tbl;
     if (t != 0) { return t; }
-    t = _hpack_huffman_build_a(default_alloc());
+    t = _hpack_huffman_build_a(fl_allocator());
     if (t == 0) { return 0; }
     atomic_fence();
     _hpack_huffman_tbl = t;

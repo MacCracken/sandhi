@@ -163,16 +163,9 @@ fn _sandhi_session_entry_touch(entry, now_ms): i64 {
     return 0;
 }
 
-# The cache's mutex, made on first use, or 0 on OOM. Two threads making
-# it at once each allocate one; the CAS keeps the first and the other
-# is never used.
+# The cache's mutex, made on first use, or 0 on OOM.
 fn _sandhi_session_cache_mutex(): i64 {
-    var m = _sandhi_session_cache_mtx;
-    if (m != 0) { return m; }
-    m = mutex_new();
-    if (m == 0) { return 0; }
-    if (atomic_cas(&_sandhi_session_cache_mtx, 0, m) == 1) { return m; }
-    return _sandhi_session_cache_mtx;
+    return _sandhi_kept_mutex(&_sandhi_session_cache_mtx);
 }
 
 # Take the cache's lock. Returns the mutex taken, for the unlock, or 0
@@ -195,7 +188,7 @@ fn _sandhi_session_cache_init(): i64 {
     # 1.4.0: always allocate. The cache is just a hashmap; it has no
     # TLS dependency at the data-structure level. Capability is
     # queried separately via `sandhi_session_cache_supported()`.
-    _sandhi_session_cache_map = map_new_a(default_alloc());
+    _sandhi_session_cache_map = map_new_a(fl_allocator());
     _sandhi_session_cache_initialized = 1;
     return 0;
 }

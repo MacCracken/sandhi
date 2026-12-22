@@ -186,22 +186,14 @@ var _sandhi_rpc_policy_count = 0;
 # The registry's mutex, published once by `_sandhi_rpc_reg_mutex`.
 var _sandhi_rpc_policy_mtx = 0;
 
-# The registry's mutex, made on first use, or 0 on OOM. Two threads
-# making it at once each allocate one; the CAS keeps the first.
-fn _sandhi_rpc_reg_mutex(): i64 {
-    var m = _sandhi_rpc_policy_mtx;
-    if (m != 0) { return m; }
-    m = mutex_new();
-    if (m == 0) { return 0; }
-    if (atomic_cas(&_sandhi_rpc_policy_mtx, 0, m) == 1) { return m; }
-    return _sandhi_rpc_policy_mtx;
-}
+# The registry's mutex, made on first use, or 0 on OOM.
+fn _sandhi_rpc_reg_mutex(): i64 { return _sandhi_kept_mutex(&_sandhi_rpc_policy_mtx); }
 
 # The table, allocated (zeroed) on first use, or 0 on OOM. The caller
 # holds the registry's lock.
 fn _sandhi_rpc_policy_tbl_ensure(): i64 {
     if (_sandhi_rpc_policy_tbl != 0) { return _sandhi_rpc_policy_tbl; }
-    var t = alloc_via(default_alloc(), _SANDHI_RPC_POLICY_CAP * _SANDHI_RPC_POLICY_SLOT);
+    var t = fl_alloc(_SANDHI_RPC_POLICY_CAP * _SANDHI_RPC_POLICY_SLOT);
     if (t == 0) { return 0; }
     memset(t, 0, _SANDHI_RPC_POLICY_CAP * _SANDHI_RPC_POLICY_SLOT);
     _sandhi_rpc_policy_tbl = t;

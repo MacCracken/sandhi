@@ -5298,6 +5298,45 @@ fn test_sse_watch_asks_once() {
     return 0;
 }
 
+# 1.14.11 — an https:// request, an alloc_reset(), 2 MB the program then takes
+# and fills, and the same request again: it is answered, and no byte of the
+# program's memory changed. Through 1.14.10 the second drew its connection from
+# that memory, and hung past its total_ms or crashed (filed by yantra
+# 2026-12-22). Runs last: the reset takes everything the suite allocated.
+# Mutation: `_sandhi_kept_forget` answering false fails or crashes it.
+fn test_https_after_alloc_reset() {
+    var k = 0;
+    var p = 0;
+    while (k < 2) {
+        if (_tc_tls_ready() == 0) {
+            assert_eq(1, 1, "https after reset: TLS, threads or the fixtures unavailable — skipped");
+            return 0;
+        }
+        _tc_tls_want = 0;
+        var th = _tc_tls_start(24642 + k, 0);
+        if (th == 0) { assert_eq(1, 1, "https after reset: loopback unavailable — skipped"); return 0; }
+        var r = sandhi_http_get_opts(_tc_https(24642 + k), 0, _tc_tls_opts(3000, 3000, 5000));
+        assert_eq(_tc_body_is(r, "ok"), 1, "https after reset: the request is answered");
+        thread_join(th);
+        sock_close(_tc_tls_lfd);
+        if (k == 0) {
+            alloc_reset();
+            _tc_tls_cert = 0;                # the fixtures went with the rest
+            p = alloc(2000000);
+            memset(p, 0x55, 2000000);
+        }
+        k = k + 1;
+    }
+    var bad = 0;
+    var i = 0;
+    while (i < 2000000) {
+        if (load8(p + i) != 0x55) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "https after reset: and wrote nothing over the program's memory");
+    return 0;
+}
+
 fn main() {
     # Forked rows first, while no other thread exists.
     test_group("client/1141/location_oom_no_crash");
@@ -5518,6 +5557,9 @@ fn main() {
     assert_eq(_sandhi_dl_rw_chunk(1073741824), 1073741824, "_sandhi_dl_rw_chunk: exactly 1 GiB");
     assert_eq(_sandhi_dl_rw_chunk(2147483648), 1073741824, "_sandhi_dl_rw_chunk: INT_MAX + 1, 1 GiB");
     assert_eq(_sandhi_dl_rw_chunk(4294967296), 1073741824, "_sandhi_dl_rw_chunk: 2^32, 1 GiB");
+
+    test_group("client/11411/https_after_alloc_reset");
+    test_https_after_alloc_reset();
     return assert_summary();
 }
 
