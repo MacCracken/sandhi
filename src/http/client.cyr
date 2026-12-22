@@ -54,11 +54,8 @@ fn _sandhi_client_resolve(host): i64 {
 
 # `_sandhi_client_resolve_a` with the DNS lookup bounded by `deadline_ms`
 # (clock_now_ms scale; 0 = the lookup's own timeout). (0 - 1) once the
-# deadline has passed. 1.14.0
-#
-# On Windows the lookup is the system resolver's (getaddrinfo, see
-# `_sandhi_resolve_ipv4_query_tmo_a`), which takes no timeout: there the
-# deadline is checked before the lookup but does not bound it.
+# deadline has passed. 1.14.0; on Windows, whose lookup is the system
+# resolver's, 1.14.11 (`_sandhi_resolve_ipv4_query_tmo_a`).
 fn _sandhi_client_resolve_dl_a(a, host, deadline_ms): i64 {
     if (_sandhi_client_resolver_fn != 0) { return _sandhi_client_resolve_a(a, host); }
     var lit = sandhi_net_parse_ipv4(host);

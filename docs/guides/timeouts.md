@@ -32,8 +32,8 @@ backend, a handshake the server never answered fails as `SANDHI_ERR_TLS`.)
 deadline before its next syscall. Per-phase knobs clamp against it: the effective
 `connect_ms` is `min(connect_ms, deadline - now)`; if the deadline has already
 passed when a phase is about to start, the request returns `SANDHI_ERR_TIMEOUT`
-without issuing the syscall. It bounds the DNS lookup too (not on Windows, whose
-system resolver takes no timeout), and since 1.14.1 the TLS handshake as a whole and
+without issuing the syscall. It bounds the DNS lookup too (on Windows, whose lookup is
+the system resolver's, since 1.14.11), and since 1.14.1 the TLS handshake as a whole and
 each TLS read and write as a whole: a server that sends its handshake or a record a byte
 at a time can no longer hold a request past its deadline. It is the only knob that
 bounds the lookup (`connect_ms` starts after it). Without it, or when it is longer, the
@@ -161,8 +161,7 @@ apply normally — they're set on the fd. `total_ms` still bounds the outer loop
 - **Long-polling / slow response**: set `total_ms` high (or `0`); keep
   `connect_ms` tight so a SYN black hole still fails fast. `connect_ms` does not reach
   the DNS lookup: a DNS black hole is bounded by the lookup's own 5 s per address family
-  (about 10 s), or by `total_ms` when that is sooner (on Windows by the system resolver
-  alone, as above).
+  (about 10 s), or by `total_ms` when that is sooner.
 - **Never-stall server-sent events stream**: use `sandhi_http_stream_opts` with
   the same option shape — `total_ms` bounds the whole stream lifetime, not per-event.
   Since 1.14.1 it bounds a stream's (and a download's) DNS lookup, connect and TLS

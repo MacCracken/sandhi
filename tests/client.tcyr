@@ -1593,8 +1593,8 @@ fn test_resolv_conf_ipv6_nameserver() {
         assert_eq(1, 1, "resolv.conf v6: cannot write a temp file — skipped");
         return 0;
     }
-    var ns6[16];
-    memset(&ns6, 0, 16);
+    var ns6[24];
+    memset(&ns6, 0, 24);
     assert_eq(_sandhi_resolve_ns_in(path, &ns6), 0 - 1, "resolv.conf v6: only IPv6 nameservers, so an IPv6 one");
     assert_eq(_tc_v6_is(&ns6, "fd00::53"), 1, "resolv.conf v6: the first of them");
     var c2 = "nameserver fd00::53\nnameserver 10.0.0.2\n";
@@ -1610,10 +1610,27 @@ fn test_resolv_conf_ipv6_nameserver() {
     memset(&ns6, 0, 16);
     assert_eq(_sandhi_resolve_ns_in(path, &ns6), 0 - 1, "resolv.conf v6: a last line with no newline");
     assert_eq(_tc_v6_is(&ns6, "::1"), 1, "resolv.conf v6: is read too");
-    var c5 = "nameserver fe80::1%eth0\nnameserver fd00::zz\nnameserver\n";
+    var c5 = "nameserver fe80::1%no-such-if0\nnameserver fd00::zz\nnameserver\n";
     _tc_write_file(path, c5, strlen(c5));
     assert_eq(_sandhi_resolve_ns_in(path, &ns6), INADDR_LOOPBACK(),
-      "resolv.conf v6: a scoped or malformed one is not used");
+      "resolv.conf v6: one on no interface of this machine, or malformed, is not used");
+    # 1.14.11 — a link-local one on the loopback interface: read with its scope.
+    var lo = "lo";
+    #ifdef CYRIUS_TARGET_MACOS
+    lo = "lo0";
+    #endif
+    var idx = net_if_index(lo);
+    if (idx > 0) {
+        var c7 = alloc(64);
+        var o7 = _tc_cat(c7, 0, "nameserver fe80::53%");
+        o7 = _tc_cat(c7, o7, lo);
+        o7 = _tc_cat(c7, o7, "\n");
+        _tc_write_file(path, c7, o7);
+        memset(&ns6, 0, 24);
+        assert_eq(_sandhi_resolve_ns_in(path, &ns6), 0 - 1, "resolv.conf v6: a scoped one is used");
+        assert_eq(_tc_v6_is(&ns6, "fe80::53"), 1, "resolv.conf v6: its address");
+        assert_eq(load64(&ns6 + 16), idx, "resolv.conf v6: and its interface");
+    }
     var c6 = "search example\n";
     _tc_write_file(path, c6, strlen(c6));
     assert_eq(_sandhi_resolve_ns_in(path, &ns6), INADDR_LOOPBACK(), "resolv.conf v6: none listed, 127.0.0.1");
@@ -1677,6 +1694,13 @@ fn test_dns_ipv6_nameserver_live() {
     }
     assert_eq(v, 0x0708090A, "dns v6 live: the A lookup asks the IPv6 nameserver");
     assert_eq(_tc_dns6_run(path, 1), 7, "dns v6 live: and so does the AAAA lookup");
+    # 1.14.11 — and one written with a zone (it went to 127.0.0.1).
+    rc = "nameserver ::1%lo\n";
+    #ifdef CYRIUS_TARGET_MACOS
+    rc = "nameserver ::1%lo0\n";
+    #endif
+    _tc_write_file(path, rc, strlen(rc));
+    assert_eq(_tc_dns6_run(path, 0), 0x0708090A, "dns v6 live: a nameserver with a zone is asked");
     _t_rm(path);
     return 0;
 }
@@ -2984,6 +3008,27 @@ fn test_request_connection_te() {
     return 0;
 }
 
+# A loopback pair through the listener on `port`: the client fd, its peer's at
+# `peer_cell`; -1 when unavailable. `small` holds both ends' buffers small.
+fn _tc_pair(port, peer_cell, small) {
+    var lfd = _tc_listen(port);
+    if (lfd < 0) { return 0 - 1; }
+    if (small == 1) { _tc_sockbuf(lfd, 0, 16384); }
+    var ct, c = tcp_socket();
+    if (is_err_result(ct) == 1) { sock_close(lfd); return 0 - 1; }
+    if (small == 1) { _tc_sockbuf(c, 1, 16384); }
+    if (is_err_result(sock_connect(c, INADDR_LOOPBACK(), port)) == 1) {
+        sock_close(c);
+        sock_close(lfd);
+        return 0 - 1;
+    }
+    var at, s = sock_accept(lfd);
+    sock_close(lfd);
+    if (is_err_result(at) == 1) { sock_close(c); return 0 - 1; }
+    store64(peer_cell, s);
+    return c;
+}
+
 #ifdef CYRIUS_TARGET_LINUX
 # C5 — EINTR. On Linux a socket read with SO_RCVTIMEO set (or a write with
 # SO_SNDTIMEO) that a stop and continue of the process catches comes back
@@ -3154,27 +3199,6 @@ fn _tc_eintr_peer(arg) {
     }
     sock_close(arg);
     return 0;
-}
-
-# A loopback pair through the listener on `port`: the client fd, its peer's at
-# `peer_cell`; -1 when unavailable. `small` holds both ends' buffers small.
-fn _tc_pair(port, peer_cell, small) {
-    var lfd = _tc_listen(port);
-    if (lfd < 0) { return 0 - 1; }
-    if (small == 1) { _tc_sockbuf(lfd, 0, 16384); }
-    var ct, c = tcp_socket();
-    if (is_err_result(ct) == 1) { sock_close(lfd); return 0 - 1; }
-    if (small == 1) { _tc_sockbuf(c, 1, 16384); }
-    if (is_err_result(sock_connect(c, INADDR_LOOPBACK(), port)) == 1) {
-        sock_close(c);
-        sock_close(lfd);
-        return 0 - 1;
-    }
-    var at, s = sock_accept(lfd);
-    sock_close(lfd);
-    if (is_err_result(at) == 1) { sock_close(c); return 0 - 1; }
-    store64(peer_cell, s);
-    return c;
 }
 
 # C5: a plaintext read or write a signal interrupted before it moved a byte
@@ -5144,6 +5168,31 @@ fn test_head_through_303() {
     return 0;
 }
 
+# 1.14.11: total_ms covers the DNS lookup on Windows (S4-25; stdlib ask 1,
+# cyrius 6.7.22). A name nobody answers for takes the system resolver there
+# 2.7 s (measured on Windows 11: it tries mDNS); under a 300 ms deadline the
+# lookup is over in about that. Elsewhere, sandhi's own exchange, it has been
+# since 1.14.0. wine cannot cancel a lookup, which the stdlib's own verb shows:
+# skipped there. Mutation: `net_resolve_ipv4` for the bounded one fails the row
+# on Windows.
+fn test_dns_deadline_every_target() {
+    var a = arena_allocator(65536);
+    #ifdef CYRIUS_TARGET_WIN
+    var p0 = clock_now_ms();
+    net_resolve_ipv4_ms("zz-sandhi-no-such-probe.local", 300);
+    if (clock_now_ms() - p0 >= 1500) {
+        assert_eq(1, 1, "dns deadline: this host cannot cancel a lookup (wine) — skipped");
+        return 0;
+    }
+    #endif
+    var t0 = clock_now_ms();
+    var v = _sandhi_client_resolve_dl_a(a, "zz-sandhi-no-such-host.local", t0 + 300);
+    var ms = clock_now_ms() - t0;
+    assert_eq(v, 0 - 1, "dns deadline: a name nobody answers for is a miss");
+    assert_lt(ms, 1500, "dns deadline: within the deadline, on Windows too");
+    return 0;
+}
+
 # The events the watch asked about.
 var _tc_sw_asked = 0;
 
@@ -5413,6 +5462,8 @@ fn main() {
     test_tls_closed_late_is_connect();
     test_group("client/11411/tls_refusal_behind_reset");
     test_tls_refusal_behind_reset();
+    test_group("client/11411/dns_deadline_every_target");
+    test_dns_deadline_every_target();
     test_group("client/11411/head_through_303");
     test_head_through_303();
     test_group("client/11411/sse_watch_asks_once");
