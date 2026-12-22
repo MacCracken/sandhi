@@ -277,7 +277,26 @@ fn _l_opts(port, h2c, total_ms): i64 {
 var _l_h1_lfd = 0;
 var _l_h1_served = 0;
 
-# Answer `arg` requests on `_l_h1_lfd` with a 200 and the body "ok".
+# The bytes of the request in the cstr `buf`, its Content-Length body included,
+# or 0 while its head has not ended.
+fn _l_h1_need(buf): i64 {
+    var e = strstr(buf, "\r\n\r\n");
+    if (e < 0) { return 0; }
+    var n = 0;
+    var p = strstr(buf, "Content-Length: ");
+    if (p >= 0 && p < e) {
+        p = p + 16;
+        while (load8(buf + p) >= 48 && load8(buf + p) <= 57) {
+            n = n * 10 + load8(buf + p) - 48;
+            p = p + 1;
+        }
+    }
+    return e + 4 + n;
+}
+
+# Answer `arg` requests on `_l_h1_lfd` with a 200 and the body "ok", each read
+# whole first: a close over unread bytes is a reset, at which Windows drops
+# the answer.
 fn _l_h1_serve(arg) {
     var k = 0;
     while (k < arg) {
@@ -295,7 +314,8 @@ fn _l_h1_serve(arg) {
             else {
                 have = have + n;
                 store8(buf + have, 0);
-                if (strstr(buf, "\r\n\r\n") >= 0) { done = 1; }
+                var need = _l_h1_need(buf);
+                if (need > 0 && have >= need) { done = 1; }
             }
         }
         var resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
