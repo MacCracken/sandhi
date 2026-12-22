@@ -15,7 +15,10 @@ Post-fold, none of this reaches a consumer until a cyrius release re-vendors `li
 
 **Visible to a consumer:**
 - **An `https://` request after `alloc_reset()`, or after the reset of an `alloc_push` scope an earlier one ran in,
-  works.** It crashed, hung past `total_ms`, or wrote over the program's memory.
+  works.** It crashed, hung past `total_ms`, or wrote over the program's memory. (Two limits once a thread has started,
+  see *Not fixed here*.)
+- **A connection pool can be used inside `alloc_push` scopes.** Once a scope was reset, the next request crashed when
+  the pool had taken its thirteenth route, or its first h2 connection, inside it.
 - **`read_ms` ends a silent HTTPS server with `total_ms` set too.** Through 1.14.10 a TLS deadline was all the TLS
   layer took, so `read_ms` did nothing over HTTPS once `total_ms` was set and a silent server held the request, stream,
   download or h2 exchange until `total_ms`. **A caller with a short `read_ms` and a long `total_ms` will see
@@ -25,9 +28,10 @@ Post-fold, none of this reaches a consumer until a cyrius release re-vendors `li
 - **An HTTPS connection the server closed or reset is `SANDHI_ERR_CONNECT` however long the call had lasted.** Without
   `total_ms` it read `SANDHI_ERR_TIMEOUT` once `read_ms` or `write_ms` had gone by. The `_retry` verbs retry both.
 - **`sandhi_server_run_async` serves its connections side by side.** One client that sent half a request held the whole
-  server, a stop included, for up to `request_ms` (60 s by default); it holds its own connection now. `max_conns` is the
+  server for up to `request_ms` (60 s by default); it holds its own connection now. `max_conns` is the
   connections served at once and `max_conns_per_peer` counts the ones in flight; both were per accepted batch. A handler
-  still runs to completion on the one thread. On agnos connections are served one at a time.
+  still runs to completion on the one thread, and a stop still waits for the connections already accepted. On agnos
+  connections are served one at a time.
 - **A `POST` or `PATCH` on a pooled h2 connection the server closed while it sat idle is sent on another one** (it
   failed `SANDHI_ERR_CONNECT`), and the pool's idle timeout now closes h2 connections too.
 - **A `HEAD` that follows a `303` stays a `HEAD`.** It became a `GET`, whose body the caller had not asked for.
@@ -38,7 +42,8 @@ Post-fold, none of this reaches a consumer until a cyrius release re-vendors `li
 - **`sandhi_server_peer_ip` / `_peer_port` / `_peer_sockaddr` answer 0 for a socket that is not IPv4**, as documented.
 - **The routers answer `500`, not `404`, when the request arena cannot hold the target.**
 - **On Windows** `total_ms` bounds the DNS lookup, and the default mDNS lookup is the one-shot query of the other targets.
-- **Struct sizes:** `SANDHI_H2_CONN_STRUCT_SIZE` 200 → 208; `SANDHI_POOL_REC_SLOTS` 16 → 24.
+- **Struct sizes:** `SANDHI_H2_CONN_STRUCT_SIZE` 200 → 208; `SANDHI_HPACK_TABLE_STRUCT_SIZE` 40 → 48;
+  `SANDHI_POOL_REC_SLOTS` 16 → 24.
 
 ### Changed
 
@@ -63,6 +68,12 @@ Post-fold, none of this reaches a consumer until a cyrius release re-vendors `li
   `alloc_reset()` or a dropped `alloc_push` scope re-issued them. They are freelist blocks now; once a thread has
   started the arenas are global heap memory, and the lists are forgotten when a reset has run. One limit: inside
   sixteen nested scopes `alloc_push` refuses, and a new arena is still the scope's.
+- **http: a pool and an HPACK table grow where they were made.** Inside an `alloc_push` scope a pool's maps grew, and its
+  h2 connections, their locks and their tables were made, in the scope, whatever allocator the pool had, and the
+  requests after the scope's reset read the program's memory. They come from the pool's allocator now (an h2 connection
+  from the global heap when that is full), and a pool on the default allocator made outside any scope stays on the
+  global heap. Found by the independent check of this release, as were the two arena-list and session-cache cases its
+  rows hold.
 - **http: `read_ms` bounds a TLS peer's silence under `total_ms`**, in the handshake too (`tls_set_idle_timeout`, ask 6).
   With no `total_ms` it replaces SO_RCVTIMEO there, which signals faster than `read_ms` could stretch.
 - **http: a native TLS failure is named by the TLS layer, never by elapsed time** (ask 9). With no deadline sandhi
@@ -83,7 +94,9 @@ Post-fold, none of this reaches a consumer until a cyrius release re-vendors `li
 - **http/conn: signals no longer stretch `sandhi_conn_recv_all` / `sandhi_conn_send_all`** (ask 9): an interrupted call
   is made again with what is left of the socket's timeout, not the whole of it.
 - **server: `run_async` parks** each connection's request read and refusal drain with its own `idle_ms` and `request_ms`
-  (`async_wait_fd_ms`, ask 13; audit S2-06).
+  (`async_wait_fd_ms`, ask 13; audit S2-06). An accept that fails for want of a descriptor while connections are in
+  flight is tried again after the usual back-off, which holds none of them up and does not count towards
+  `SANDHI_ACCEPT_GIVEUP`: they hold what it lacks.
 - **server: a pooled start frees its handoff channel** (`chan_free`, ask 15): 1,120 B a start at the default backlog.
   A start keeps nothing now.
 - **server: `idle_ms` drops a peer that stops inside a TLS record or the handshake** (ask 6); it held its worker, or all
@@ -104,6 +117,10 @@ Post-fold, none of this reaches a consumer until a cyrius release re-vendors `li
 - **`write_ms` over TLS under `total_ms`** still does nothing: a peer that stops reading holds an upload until
   `total_ms`. On cyrius 6.8.0 the TLS idle timeout ends a write whose peer is reading (its wait for POLLOUT needs a third
   of the send buffer free), so writes do not have it. Reported to cyrius with a repro; roadmap, *Blocked on another repo*.
+- **`alloc_reset()` in a program that has started a thread.** `lib/tls` keeps the parsed system roots in `alloc()` memory,
+  so the next `https://` request under the default trust crashes after one (reported to cyrius with a repro; without
+  threads sandhi keeps them out of its reach, and a trust-store policy does not use them). And it takes every TLS
+  connection still open or pooled: close the pool first.
 - **The daimon registry's route** (`/services/{name}` or `/v1/services/{name}`) is still the maintainer's decision.
 
 ### Docs
@@ -116,15 +133,15 @@ Post-fold, none of this reaches a consumer until a cyrius release re-vendors `li
 
 ### Verification
 
-- **5,692 assertions** on Linux, all passing: sandhi 1,137, h2 1,798, alloc 639, rpc 500, server 305, client 710,
-  h2_live 260, stream 265, discovery 77, raw include 1. Each fix's rows were run on the unfixed source and fail there; the
-  new rows name their mutations. Real hosts, cross-built with 6.8.0: macOS arm64 and Intel 5,643 each, aarch64 Linux
-  (Raspberry Pi) 5,691; Windows 11 alloc, server, client, h2_live, stream and discovery; under wine 5,573. All passing.
+- **5,715 assertions** on Linux, all passing: sandhi 1,137, h2 1,798, alloc 643, rpc 500, server 309, client 710,
+  h2_live 275, stream 265, discovery 77, raw include 1. Each fix's rows were run on the unfixed source and fail there; the
+  new rows name their mutations. Real hosts, cross-built with 6.8.0: macOS arm64 and Intel 5,664 each, aarch64 Linux
+  (Raspberry Pi) 5,714, Windows 11 5,588; under wine 5,592. All passing.
 - The SSE watch was compared with the one it replaces over 60,000 random bodies (6.4 M reads): the same answers.
   2,100 requests to `run_async` with 8 clients stalled: all 200, no heap, freelist or descriptor growth, plain and with the
   poisoning allocators.
 - `cyrius fuzz` 15/15, plain and `--poison=ab`; `programs-compile-check` (36 programs), `surface-link-check`
-  (1,364 fns), lint (CI's allowlist), fmt and vet clean; the smoke builds (DCE, libssl, aarch64, Windows, agnos) pass.
+  (1,373 fns), lint (CI's allowlist), fmt and vet clean; the smoke builds (DCE, libssl, aarch64, Windows, agnos) pass.
 - All five dist bundles regenerated with `cyrius distlib --all` (a second run changes nothing). `.deps`: `io` leaves the
   `rpc` and `discovery` profiles; the others list the same leaves in another order.
 

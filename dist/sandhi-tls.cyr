@@ -521,7 +521,9 @@ fn _sandhi_session_cache_store_locked(key, session): i64 {
         _sandhi_session_cache_release(session);
         return 0;
     }
-    if (map_set_a(default_alloc(), _sandhi_session_cache_map, _sandhi_session_entry_key(entry), entry) != 0) {
+    # Grown from the allocator that made it, or its table is the program's again
+    # after an alloc_reset() (1.14.11).
+    if (map_set_a(fl_allocator(), _sandhi_session_cache_map, _sandhi_session_entry_key(entry), entry) != 0) {
         # The map could not grow: release what this store took.
         _sandhi_session_entry_drop(entry);
     }
@@ -710,6 +712,72 @@ fn _sandhi_kept_mutex(slot): i64 {
     return atomic_load(slot);
 }
 
+# A mutex in `a`'s memory, so that it lives as long as what it guards (an
+# unlocked one is MUTEX_SIZE zero bytes), or 0 on OOM. lib/sync's mutex_new
+# takes the global heap, or an open alloc_push scope. 1.14.11
+fn _sandhi_mutex_new_a(a): i64 {
+    var m = alloc_via(a, MUTEX_SIZE);
+    if (m != 0) { memset(m, 0, MUTEX_SIZE); }
+    return m;
+}
+
+# --- Objects that grow (1.14.11) ---
+#
+# What default_alloc() serves inside an alloc_push scope is the scope's, so an
+# object made on the global heap before the scope and grown inside it had its
+# new part re-issued at the scope's reset. A pool, and an HPACK table, records
+# the allocator it is to grow from (`_sandhi_grow_alloc`).
+
+# The global heap whatever scope is open: alloc() under a scope over
+# default_alloc(). Not the heap once sixteen scopes are open.
+var _sandhi_heap_vt: i64[5];
+
+fn _sandhi_heap_alloc(state, size): i64 {
+    var entered = alloc_push(default_alloc());
+    var p = alloc(size);
+    _sandhi_kept_leave(entered);
+    return p;
+}
+
+fn _sandhi_heap_realloc(state, old_ptr, old_size, new_size): i64 {
+    var p = _sandhi_heap_alloc(state, new_size);
+    if (p == 0) { return 0; }
+    var n = old_size;
+    if (new_size < n) { n = new_size; }
+    if (old_ptr != 0 && n > 0) { memcpy(p, old_ptr, n); }
+    return p;
+}
+
+fn _sandhi_heap_keep(state, ptr): i64 { return 0; }
+
+fn _sandhi_heap_reset(state): i64 { return 0; }
+
+# Its Allocator, in static storage: every call writes the same words.
+fn _sandhi_heap_allocator(): i64 {
+    store64(&_sandhi_heap_vt, &_sandhi_heap_alloc);
+    store64(&_sandhi_heap_vt + 8, &_sandhi_heap_realloc);
+    store64(&_sandhi_heap_vt + 16, &_sandhi_heap_keep);
+    store64(&_sandhi_heap_vt + 24, &_sandhi_heap_reset);
+    store64(&_sandhi_heap_vt + 32, 0);
+    return &_sandhi_heap_vt;
+}
+
+# The allocator an object whose first block was just taken from `a` grows from:
+# `a`, but for one default_alloc() took from the global heap, the heap. `used` is
+# alloc_scope_used() before that block: it moves when an open scope served it.
+fn _sandhi_grow_alloc(a, used): i64 {
+    if (a != default_alloc() || alloc_scope_used() != used) { return a; }
+    return _sandhi_heap_allocator();
+}
+
+# Make default_alloc() draw from `a`, an object's `_sandhi_grow_alloc`, until
+# `_sandhi_kept_leave` is given what this returned. Once a thread has started no
+# scope routes, and it is the global heap, which has a lock where `a` may not.
+fn _sandhi_grow_enter(a): i64 {
+    if (a == default_alloc()) { return 0 - 1; }
+    return alloc_push(a);
+}
+
 # The vtable of a kept arena: lib/alloc.cyr's arena, whose new chunks come from
 # `_sandhi_kept_enter`'s heap. A request the current chunk holds takes no chunk
 # (but a block of its own under CYRIUS_POISON).
@@ -753,7 +821,8 @@ const _SANDHI_KEPT_MAGIC = 0x4B455054484D4152;
 # 1 when a list of kept arenas is to be forgotten, its arenas unread: threads
 # have started and an alloc_reset() has run since this was last asked. `mark` is
 # the list's own cell, 0 at first; the caller holds the list's mutex. The mark is
-# a global-heap block holding a word tied to its address, which a reset zeroes.
+# a global-heap block holding a word tied to its address and to the list, which a
+# reset zeroes (another list's mark can come to the same address after it).
 # (One made past the heap's first chunk is not zeroed, nor is that memory given
 # out again.) Without a mark, on OOM, the answer is 1.
 fn _sandhi_kept_forget(mark): bool {
@@ -763,9 +832,9 @@ fn _sandhi_kept_forget(mark): bool {
         return false;
     }
     var p = load64(mark);
-    if (p != 0 && load64(p) == (p ^ _SANDHI_KEPT_MAGIC)) { return false; }
+    if (p != 0 && load64(p) == (p ^ mark ^ _SANDHI_KEPT_MAGIC)) { return false; }
     var q = alloc(8);
-    if (q != 0) { store64(q, q ^ _SANDHI_KEPT_MAGIC); }
+    if (q != 0) { store64(q, q ^ mark ^ _SANDHI_KEPT_MAGIC); }
     store64(mark, q);
     if (p == 0 && q != 0) { return false; }
     return true;

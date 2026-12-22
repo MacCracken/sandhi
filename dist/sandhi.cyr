@@ -1831,7 +1831,9 @@ fn _sandhi_session_cache_store_locked(key, session): i64 {
         _sandhi_session_cache_release(session);
         return 0;
     }
-    if (map_set_a(default_alloc(), _sandhi_session_cache_map, _sandhi_session_entry_key(entry), entry) != 0) {
+    # Grown from the allocator that made it, or its table is the program's again
+    # after an alloc_reset() (1.14.11).
+    if (map_set_a(fl_allocator(), _sandhi_session_cache_map, _sandhi_session_entry_key(entry), entry) != 0) {
         # The map could not grow: release what this store took.
         _sandhi_session_entry_drop(entry);
     }
@@ -2020,6 +2022,72 @@ fn _sandhi_kept_mutex(slot): i64 {
     return atomic_load(slot);
 }
 
+# A mutex in `a`'s memory, so that it lives as long as what it guards (an
+# unlocked one is MUTEX_SIZE zero bytes), or 0 on OOM. lib/sync's mutex_new
+# takes the global heap, or an open alloc_push scope. 1.14.11
+fn _sandhi_mutex_new_a(a): i64 {
+    var m = alloc_via(a, MUTEX_SIZE);
+    if (m != 0) { memset(m, 0, MUTEX_SIZE); }
+    return m;
+}
+
+# --- Objects that grow (1.14.11) ---
+#
+# What default_alloc() serves inside an alloc_push scope is the scope's, so an
+# object made on the global heap before the scope and grown inside it had its
+# new part re-issued at the scope's reset. A pool, and an HPACK table, records
+# the allocator it is to grow from (`_sandhi_grow_alloc`).
+
+# The global heap whatever scope is open: alloc() under a scope over
+# default_alloc(). Not the heap once sixteen scopes are open.
+var _sandhi_heap_vt: i64[5];
+
+fn _sandhi_heap_alloc(state, size): i64 {
+    var entered = alloc_push(default_alloc());
+    var p = alloc(size);
+    _sandhi_kept_leave(entered);
+    return p;
+}
+
+fn _sandhi_heap_realloc(state, old_ptr, old_size, new_size): i64 {
+    var p = _sandhi_heap_alloc(state, new_size);
+    if (p == 0) { return 0; }
+    var n = old_size;
+    if (new_size < n) { n = new_size; }
+    if (old_ptr != 0 && n > 0) { memcpy(p, old_ptr, n); }
+    return p;
+}
+
+fn _sandhi_heap_keep(state, ptr): i64 { return 0; }
+
+fn _sandhi_heap_reset(state): i64 { return 0; }
+
+# Its Allocator, in static storage: every call writes the same words.
+fn _sandhi_heap_allocator(): i64 {
+    store64(&_sandhi_heap_vt, &_sandhi_heap_alloc);
+    store64(&_sandhi_heap_vt + 8, &_sandhi_heap_realloc);
+    store64(&_sandhi_heap_vt + 16, &_sandhi_heap_keep);
+    store64(&_sandhi_heap_vt + 24, &_sandhi_heap_reset);
+    store64(&_sandhi_heap_vt + 32, 0);
+    return &_sandhi_heap_vt;
+}
+
+# The allocator an object whose first block was just taken from `a` grows from:
+# `a`, but for one default_alloc() took from the global heap, the heap. `used` is
+# alloc_scope_used() before that block: it moves when an open scope served it.
+fn _sandhi_grow_alloc(a, used): i64 {
+    if (a != default_alloc() || alloc_scope_used() != used) { return a; }
+    return _sandhi_heap_allocator();
+}
+
+# Make default_alloc() draw from `a`, an object's `_sandhi_grow_alloc`, until
+# `_sandhi_kept_leave` is given what this returned. Once a thread has started no
+# scope routes, and it is the global heap, which has a lock where `a` may not.
+fn _sandhi_grow_enter(a): i64 {
+    if (a == default_alloc()) { return 0 - 1; }
+    return alloc_push(a);
+}
+
 # The vtable of a kept arena: lib/alloc.cyr's arena, whose new chunks come from
 # `_sandhi_kept_enter`'s heap. A request the current chunk holds takes no chunk
 # (but a block of its own under CYRIUS_POISON).
@@ -2063,7 +2131,8 @@ const _SANDHI_KEPT_MAGIC = 0x4B455054484D4152;
 # 1 when a list of kept arenas is to be forgotten, its arenas unread: threads
 # have started and an alloc_reset() has run since this was last asked. `mark` is
 # the list's own cell, 0 at first; the caller holds the list's mutex. The mark is
-# a global-heap block holding a word tied to its address, which a reset zeroes.
+# a global-heap block holding a word tied to its address and to the list, which a
+# reset zeroes (another list's mark can come to the same address after it).
 # (One made past the heap's first chunk is not zeroed, nor is that memory given
 # out again.) Without a mark, on OOM, the answer is 1.
 fn _sandhi_kept_forget(mark): bool {
@@ -2073,9 +2142,9 @@ fn _sandhi_kept_forget(mark): bool {
         return false;
     }
     var p = load64(mark);
-    if (p != 0 && load64(p) == (p ^ _SANDHI_KEPT_MAGIC)) { return false; }
+    if (p != 0 && load64(p) == (p ^ mark ^ _SANDHI_KEPT_MAGIC)) { return false; }
     var q = alloc(8);
-    if (q != 0) { store64(q, q ^ _SANDHI_KEPT_MAGIC); }
+    if (q != 0) { store64(q, q ^ mark ^ _SANDHI_KEPT_MAGIC); }
     store64(mark, q);
     if (p == 0 && q != 0) { return false; }
     return true;
@@ -8319,7 +8388,16 @@ var SANDHI_POOL_DEFAULT_IDLE_TIMEOUT_MS  = 90000;  # 90 s — Go default
 #
 # 1.14.1 — this said `a` held an idle-conn wrapper per put (gone in 1.14.0)
 # and suggested an arena reset periodically, which corrupts the pool (S3-18).
+#
+# 1.14.11 — the maps grow in `a` too, and the lock and the h2 conns a promotion
+# builds are in it. All of these were plain alloc(): a pool used inside an
+# alloc_push scope had them in the scope whatever `a` was, and the next request
+# after the scope's reset read the program's memory for them. A pool on
+# default_alloc() made outside any scope stays on the global heap
+# (`_sandhi_grow_alloc`). When `a` is out of room a new route is not kept (its
+# conn is closed after the response).
 fn sandhi_http_pool_new_a(a, max_per_host, idle_timeout_ms): i64 {
+    var used = alloc_scope_used();
     var p = alloc_via(a, SANDHI_POOL_STRUCT_SIZE);
     if (p == 0) { return 0; }
     # 1.9.13 P1 — both maps must land, or there is no pool.
@@ -8335,7 +8413,7 @@ fn sandhi_http_pool_new_a(a, max_per_host, idle_timeout_ms): i64 {
     var mh2 = map_new_a(a);
     if (mh2 == 0) { return 0; }
     # 1.13.0 — the pool's lock. Same fail-closed rule as the maps.
-    var mx = mutex_new();
+    var mx = _sandhi_mutex_new_a(a);
     if (mx == 0) { return 0; }
     store64(p + SANDHI_POOL_OFF_MUTEX, mx);
     store64(p + SANDHI_POOL_OFF_MAP, m11);
@@ -8351,7 +8429,7 @@ fn sandhi_http_pool_new_a(a, max_per_host, idle_timeout_ms): i64 {
     # sandhi_h2_conn ptrs, not idle conn vecs: the pool keeps a conn while
     # requests use it, and it holds the time of its last use (1.14.11).
     store64(p + SANDHI_POOL_OFF_H2_MAP, mh2);
-    store64(p + SANDHI_POOL_OFF_ALLOC, a);
+    store64(p + SANDHI_POOL_OFF_ALLOC, _sandhi_grow_alloc(a, used));
     store64(p + SANDHI_POOL_OFF_SWEPT, clock_now_ms());
     return p;
 }
@@ -8792,8 +8870,9 @@ fn _sandhi_pool_put(pool, host, port, tls, conn): i64 {
         if (key != 0) { v = _sandhi_pool_route_list_new(room); }
         if (v == 0) {
             _sandhi_pool_route_free(key, 0);
-        } else {
-            map_set(m, key, v);
+        } elif (map_set_a(_sandhi_pool_alloc(pool), m, key, v) != 0) {
+            _sandhi_pool_route_free(key, v);
+            v = 0;
         }
     }
     if (v != 0) {
@@ -10343,13 +10422,14 @@ fn sandhi_hpack_static_value(idx): i64 {
 # `fl_alloc` block holding "name\0value\0", freed when the entry is
 # evicted; entries are held oldest first, so an add appends and an
 # eviction removes from the front, and neither rebuilds the vecs. The
-# vecs grow on the global heap only up to the table's largest entry
-# count. Through 1.13.5 the table held the caller's pointers (a decoded
+# vecs grow only up to the table's largest entry count, where the table is
+# (1.14.11, `_sandhi_grow_enter`: it was the global heap, or the alloc_push
+# scope a request ran in). Through 1.13.5 the table held the caller's pointers (a decoded
 # field's, in the request's arena), and every add rebuilt both vecs
 # through the caller's allocator: after a per-request arena was reset,
 # the conn's decode table pointed into reused memory.
 #
-# Struct layout (40 bytes):
+# Struct layout (48 bytes; 40 through 1.14.10):
 #   +0   names    (vec<cstr>: oldest at vec[0]; each entry's block)
 #   +8   values   (vec<cstr>: parallel; inside the same blocks)
 #   +16  cur_size (int: bytes used)
@@ -10357,6 +10437,7 @@ fn sandhi_hpack_static_value(idx): i64 {
 #   +32  limit    (int: the size the table was built with — for a decode
 #                  table, the SETTINGS_HEADER_TABLE_SIZE its endpoint
 #                  advertised; a peer's size update may not exceed it)
+#   +40  alloc    (what the vecs grow from, `_sandhi_grow_alloc`; 1.14.11)
 
 enum SandhiHpackTableOff {
     SANDHI_HPACK_TBL_OFF_NAMES    = 0;
@@ -10366,7 +10447,10 @@ enum SandhiHpackTableOff {
     SANDHI_HPACK_TBL_OFF_LIMIT    = 32;
 }
 
-var SANDHI_HPACK_TABLE_STRUCT_SIZE = 40;
+# What a table's vecs grow from.
+const _SANDHI_HPACK_TBL_OFF_ALLOC = 40;
+
+var SANDHI_HPACK_TABLE_STRUCT_SIZE = 48;
 var SANDHI_HPACK_ENTRY_OVERHEAD    = 32;
 
 # Build a dynamic table from `a`. The struct + parallel name/value
@@ -10374,8 +10458,10 @@ var SANDHI_HPACK_ENTRY_OVERHEAD    = 32;
 # tables live as long as the conn). Entries are the table's own copies
 # (see Storage above). Returns 0 on OOM.
 fn sandhi_hpack_table_new_a(a, max_size): i64 {
+    var used = alloc_scope_used();
     var t = alloc_via(a, SANDHI_HPACK_TABLE_STRUCT_SIZE);
     if (t == 0) { return 0; }
+    store64(t + _SANDHI_HPACK_TBL_OFF_ALLOC, _sandhi_grow_alloc(a, used));
     # 1.13.3 — both vecs must land, or there is no table (they were stored
     # unchecked, and the first entry added pushed onto a null vec).
     var names = vec_new_a(a);
@@ -10471,12 +10557,13 @@ fn sandhi_hpack_table_add_a(a, t, name, value): i64 {
     store8(blk + nlen + 1 + vlen, 0);
     var names = load64(t + SANDHI_HPACK_TBL_OFF_NAMES);
     var values = load64(t + SANDHI_HPACK_TBL_OFF_VALUES);
-    if (vec_push_a(default_alloc(), names, blk) != 0) {
-        fl_free(blk);
-        return 0 - 1;
-    }
-    if (vec_push_a(default_alloc(), values, blk + nlen + 1) != 0) {
-        vec_pop(names);
+    var entered = _sandhi_grow_enter(load64(t + _SANDHI_HPACK_TBL_OFF_ALLOC));
+    var rn = vec_push_a(default_alloc(), names, blk);
+    var rv = 0;
+    if (rn == 0) { rv = vec_push_a(default_alloc(), values, blk + nlen + 1); }
+    _sandhi_kept_leave(entered);
+    if (rn != 0 || rv != 0) {
+        if (rn == 0) { vec_pop(names); }
         fl_free(blk);
         return 0 - 1;
     }
@@ -11376,7 +11463,7 @@ fn sandhi_h2_conn_new_a(a, sandhi_conn_ptr): i64 {
     if (enc == 0) { return 0; }
     var dec = sandhi_hpack_table_new_a(a, 0);
     if (dec == 0) { return 0; }
-    var mx = mutex_new();
+    var mx = _sandhi_mutex_new_a(a);
     if (mx == 0) { return 0; }
     store64(c + SANDHI_H2_CONN_OFF_CONN, sandhi_conn_ptr);
     store64(c + SANDHI_H2_CONN_OFF_HPACK_ENC, enc);
@@ -11412,11 +11499,14 @@ fn sandhi_h2_conn_new(sandhi_conn_ptr): i64 {
     return sandhi_h2_conn_new_a(default_alloc(), sandhi_conn_ptr);
 }
 
-# A conn for the h2 promotion: built on the global heap, unattached, and
-# marked as the promotion's own, so a later promotion of its route may revive
-# it once it is retired (`_sandhi_h2_pool_install`). 0 on OOM. 1.14.1
-fn _h2_conn_new_owned(): i64 {
-    var c = sandhi_h2_conn_new_a(default_alloc(), 0);
+# A conn for the h2 promotion: built from the pool's allocator `a` (since
+# 1.14.11, or from the global heap when `a` is out of room, as it was through
+# 1.14.10), unattached, and marked as the promotion's own, so a later promotion
+# of its route may revive it once it is retired (`_sandhi_h2_pool_install`). 0
+# on OOM. The caller holds the pool's lock. 1.14.1
+fn _h2_conn_new_owned(a): i64 {
+    var c = sandhi_h2_conn_new_a(a, 0);
+    if (c == 0 && a != default_alloc()) { c = sandhi_h2_conn_new_a(default_alloc(), 0); }
     if (c == 0) { return 0; }
     store64(c + SANDHI_H2_CONN_OFF_DEAD, 1);
     store64(c + SANDHI_H2_CONN_OFF_MAGIC, _SANDHI_H2_CONN_MAGIC_OWNED);
@@ -13822,13 +13912,19 @@ fn _h2_conn_home(c, key): bool {
 # +0 the route's spare conns (`_h2_route_keep_spare`; a vec, 0 until a conn
 # the route's promotion built is first stored, `_h2_route_spares_room`),
 # and the key's characters from +8. The key is the record + 8, so its spares
-# are at key - 8. 0 on OOM. 1.14.1
+# are at key - 8. The route is in the map without a conn from here on, so
+# storing one does not grow the map. 0 on OOM. 1.14.1
 fn _h2_route_key_new(pool, kb): i64 {
+    var a = _sandhi_pool_alloc(pool);
     var n = strlen(kb);
-    var rec = alloc_via(_sandhi_pool_alloc(pool), 8 + n + 1);
+    var rec = alloc_via(a, 8 + n + 1);
     if (rec == 0) { return 0; }
     store64(rec, 0);
     memcpy(rec + 8, kb, n + 1);
+    if (map_set_a(a, load64(pool + SANDHI_POOL_OFF_H2_MAP), rec + 8, 0) != 0) {
+        free_via(a, rec);
+        return 0;
+    }
     return rec + 8;
 }
 
@@ -13998,7 +14094,7 @@ fn _sandhi_h2_pool_install(pool, host, port, tls, hs, conn): i64 {
             got = e;
         } elif (key != 0) {
             var c = _h2_route_take_spare(key, e);
-            if (c == 0) { c = _h2_conn_new_owned(); }
+            if (c == 0) { c = _h2_conn_new_owned(_sandhi_pool_alloc(pool)); }
             if (c != 0) {
                 _sandhi_h2_conn_lock(c);
                 _h2_conn_adopt_locked(c, hs, conn);
@@ -24901,8 +24997,9 @@ fn sandhi_server_run_opts(addr, port, handler_fp, ctx, opts): i64 {
 # (`async_wait_fd_ms`, cyrius 6.7.21; stdlib ask 13), and the others run. So a
 # slow client holds its own slot. Through 1.14.10 each accepted batch ran to
 # its end before the next accept and every read and drain in it blocked: one
-# client that sent half a request held the server, every other connection and
-# a stop included, for up to request_ms (60 s by default). A handler, and the
+# client that sent half a request held the server, and every other connection,
+# for up to request_ms (60 s by default). A stop still waits for the connections
+# already accepted, each up to its own idle_ms and request_ms. A handler, and the
 # write of its response, still run to completion on the loop.
 #
 # An epoch is the time from a connection arriving at an idle server to the
@@ -25035,6 +25132,20 @@ fn _sandhi_async_await_conn(srv, sl): i64 {
     return 1;
 }
 
+# An accept that failed for want of a descriptor or memory, with connections in
+# flight: try again in `ms`, and let them run meanwhile. They hold what it
+# lacked, so the server neither sleeps on them nor counts the failure towards
+# SANDHI_ACCEPT_GIVEUP: enough slow clients to use up the descriptors would end
+# it. The park is a timer: the listener stays readable, and never polls
+# writable.
+fn _sandhi_async_back_off(srv, sl, ms): i64 {
+    store64(sl + _SANDHI_ASLOT_STATE, _SANDHI_ASTATE_WAIT);
+    store64(srv + _SANDHI_ASRV_WAITING, load64(srv + _SANDHI_ASRV_WAITING) + 1);
+    if (async_wait_writable_ms(load64(srv + _SANDHI_ASRV_RT), load64(srv + _SANDHI_ASRV_SFD), ms) == 0) { return 0; }
+    sleep_ms(ms);
+    return 1;
+}
+
 # Take the next connection, unless the server is stopping or its listener is
 # dead (the slot then ends).
 fn _sandhi_async_accept(srv, sl): i64 {
@@ -25054,12 +25165,17 @@ fn _sandhi_async_accept(srv, sl): i64 {
         if (cfd == _SANDHI_EAGAIN) {
             _sandhi_accept_state_reset(ast);
         } else {
+            var live = load64(srv + _SANDHI_ASRV_ACTIVE);
+            if (live > 0) { store64(ast + SANDHI_ACCEPT_ST_COUNT, 0); }
             var act = _sandhi_accept_step(ast, cfd);
             if (act == SANDHI_ACCEPT_FATAL) {
                 store64(srv + _SANDHI_ASRV_FAIL, cfd);
                 return 0;
             }
-            if (act == SANDHI_ACCEPT_BACKOFF) { sleep_ms(_sandhi_accept_state_delay(ast)); }
+            if (act == SANDHI_ACCEPT_BACKOFF) {
+                if (live > 0) { return _sandhi_async_back_off(srv, sl, _sandhi_accept_state_delay(ast)); }
+                sleep_ms(_sandhi_accept_state_delay(ast));
+            }
         }
         return _sandhi_async_await_conn(srv, sl);
     }

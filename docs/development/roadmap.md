@@ -162,6 +162,11 @@ move a sandhi pin.
   upload holds it until `total_ms`. Takes a patch once a cyrius release tries the write again
   at the bound (reported to cyrius 2026-12-22, with a repro); the row
   `client/1141/tls_upload_write_ms` holds the slow but live upload.
+- **An `https://` request after `alloc_reset()`, once a thread has started** (`lib/tls`, reported to
+  cyrius 2026-12-22 with a repro). The parsed system roots are `alloc()` memory held by a global, so
+  the next request under the default trust crashes. Without threads sandhi's handshake runs over the
+  freelist and they survive; a trust-store policy does not use them. No sandhi change is needed once
+  cyrius keeps them elsewhere.
 - **Daimon resolver context: auth token + timeouts** (`src/discovery/daimon.cyr`).
   The resolver ctx reserves a +8 slot (held 0) for an auth token / per-request
   timeouts, but daimon's registry contract defines no auth surface, and its

@@ -1829,7 +1829,9 @@ fn _sandhi_session_cache_store_locked(key, session): i64 {
         _sandhi_session_cache_release(session);
         return 0;
     }
-    if (map_set_a(default_alloc(), _sandhi_session_cache_map, _sandhi_session_entry_key(entry), entry) != 0) {
+    # Grown from the allocator that made it, or its table is the program's again
+    # after an alloc_reset() (1.14.11).
+    if (map_set_a(fl_allocator(), _sandhi_session_cache_map, _sandhi_session_entry_key(entry), entry) != 0) {
         # The map could not grow: release what this store took.
         _sandhi_session_entry_drop(entry);
     }
@@ -2018,6 +2020,72 @@ fn _sandhi_kept_mutex(slot): i64 {
     return atomic_load(slot);
 }
 
+# A mutex in `a`'s memory, so that it lives as long as what it guards (an
+# unlocked one is MUTEX_SIZE zero bytes), or 0 on OOM. lib/sync's mutex_new
+# takes the global heap, or an open alloc_push scope. 1.14.11
+fn _sandhi_mutex_new_a(a): i64 {
+    var m = alloc_via(a, MUTEX_SIZE);
+    if (m != 0) { memset(m, 0, MUTEX_SIZE); }
+    return m;
+}
+
+# --- Objects that grow (1.14.11) ---
+#
+# What default_alloc() serves inside an alloc_push scope is the scope's, so an
+# object made on the global heap before the scope and grown inside it had its
+# new part re-issued at the scope's reset. A pool, and an HPACK table, records
+# the allocator it is to grow from (`_sandhi_grow_alloc`).
+
+# The global heap whatever scope is open: alloc() under a scope over
+# default_alloc(). Not the heap once sixteen scopes are open.
+var _sandhi_heap_vt: i64[5];
+
+fn _sandhi_heap_alloc(state, size): i64 {
+    var entered = alloc_push(default_alloc());
+    var p = alloc(size);
+    _sandhi_kept_leave(entered);
+    return p;
+}
+
+fn _sandhi_heap_realloc(state, old_ptr, old_size, new_size): i64 {
+    var p = _sandhi_heap_alloc(state, new_size);
+    if (p == 0) { return 0; }
+    var n = old_size;
+    if (new_size < n) { n = new_size; }
+    if (old_ptr != 0 && n > 0) { memcpy(p, old_ptr, n); }
+    return p;
+}
+
+fn _sandhi_heap_keep(state, ptr): i64 { return 0; }
+
+fn _sandhi_heap_reset(state): i64 { return 0; }
+
+# Its Allocator, in static storage: every call writes the same words.
+fn _sandhi_heap_allocator(): i64 {
+    store64(&_sandhi_heap_vt, &_sandhi_heap_alloc);
+    store64(&_sandhi_heap_vt + 8, &_sandhi_heap_realloc);
+    store64(&_sandhi_heap_vt + 16, &_sandhi_heap_keep);
+    store64(&_sandhi_heap_vt + 24, &_sandhi_heap_reset);
+    store64(&_sandhi_heap_vt + 32, 0);
+    return &_sandhi_heap_vt;
+}
+
+# The allocator an object whose first block was just taken from `a` grows from:
+# `a`, but for one default_alloc() took from the global heap, the heap. `used` is
+# alloc_scope_used() before that block: it moves when an open scope served it.
+fn _sandhi_grow_alloc(a, used): i64 {
+    if (a != default_alloc() || alloc_scope_used() != used) { return a; }
+    return _sandhi_heap_allocator();
+}
+
+# Make default_alloc() draw from `a`, an object's `_sandhi_grow_alloc`, until
+# `_sandhi_kept_leave` is given what this returned. Once a thread has started no
+# scope routes, and it is the global heap, which has a lock where `a` may not.
+fn _sandhi_grow_enter(a): i64 {
+    if (a == default_alloc()) { return 0 - 1; }
+    return alloc_push(a);
+}
+
 # The vtable of a kept arena: lib/alloc.cyr's arena, whose new chunks come from
 # `_sandhi_kept_enter`'s heap. A request the current chunk holds takes no chunk
 # (but a block of its own under CYRIUS_POISON).
@@ -2061,7 +2129,8 @@ const _SANDHI_KEPT_MAGIC = 0x4B455054484D4152;
 # 1 when a list of kept arenas is to be forgotten, its arenas unread: threads
 # have started and an alloc_reset() has run since this was last asked. `mark` is
 # the list's own cell, 0 at first; the caller holds the list's mutex. The mark is
-# a global-heap block holding a word tied to its address, which a reset zeroes.
+# a global-heap block holding a word tied to its address and to the list, which a
+# reset zeroes (another list's mark can come to the same address after it).
 # (One made past the heap's first chunk is not zeroed, nor is that memory given
 # out again.) Without a mark, on OOM, the answer is 1.
 fn _sandhi_kept_forget(mark): bool {
@@ -2071,9 +2140,9 @@ fn _sandhi_kept_forget(mark): bool {
         return false;
     }
     var p = load64(mark);
-    if (p != 0 && load64(p) == (p ^ _SANDHI_KEPT_MAGIC)) { return false; }
+    if (p != 0 && load64(p) == (p ^ mark ^ _SANDHI_KEPT_MAGIC)) { return false; }
     var q = alloc(8);
-    if (q != 0) { store64(q, q ^ _SANDHI_KEPT_MAGIC); }
+    if (q != 0) { store64(q, q ^ mark ^ _SANDHI_KEPT_MAGIC); }
     store64(mark, q);
     if (p == 0 && q != 0) { return false; }
     return true;
@@ -8317,7 +8386,16 @@ var SANDHI_POOL_DEFAULT_IDLE_TIMEOUT_MS  = 90000;  # 90 s — Go default
 #
 # 1.14.1 — this said `a` held an idle-conn wrapper per put (gone in 1.14.0)
 # and suggested an arena reset periodically, which corrupts the pool (S3-18).
+#
+# 1.14.11 — the maps grow in `a` too, and the lock and the h2 conns a promotion
+# builds are in it. All of these were plain alloc(): a pool used inside an
+# alloc_push scope had them in the scope whatever `a` was, and the next request
+# after the scope's reset read the program's memory for them. A pool on
+# default_alloc() made outside any scope stays on the global heap
+# (`_sandhi_grow_alloc`). When `a` is out of room a new route is not kept (its
+# conn is closed after the response).
 fn sandhi_http_pool_new_a(a, max_per_host, idle_timeout_ms): i64 {
+    var used = alloc_scope_used();
     var p = alloc_via(a, SANDHI_POOL_STRUCT_SIZE);
     if (p == 0) { return 0; }
     # 1.9.13 P1 — both maps must land, or there is no pool.
@@ -8333,7 +8411,7 @@ fn sandhi_http_pool_new_a(a, max_per_host, idle_timeout_ms): i64 {
     var mh2 = map_new_a(a);
     if (mh2 == 0) { return 0; }
     # 1.13.0 — the pool's lock. Same fail-closed rule as the maps.
-    var mx = mutex_new();
+    var mx = _sandhi_mutex_new_a(a);
     if (mx == 0) { return 0; }
     store64(p + SANDHI_POOL_OFF_MUTEX, mx);
     store64(p + SANDHI_POOL_OFF_MAP, m11);
@@ -8349,7 +8427,7 @@ fn sandhi_http_pool_new_a(a, max_per_host, idle_timeout_ms): i64 {
     # sandhi_h2_conn ptrs, not idle conn vecs: the pool keeps a conn while
     # requests use it, and it holds the time of its last use (1.14.11).
     store64(p + SANDHI_POOL_OFF_H2_MAP, mh2);
-    store64(p + SANDHI_POOL_OFF_ALLOC, a);
+    store64(p + SANDHI_POOL_OFF_ALLOC, _sandhi_grow_alloc(a, used));
     store64(p + SANDHI_POOL_OFF_SWEPT, clock_now_ms());
     return p;
 }
@@ -8790,8 +8868,9 @@ fn _sandhi_pool_put(pool, host, port, tls, conn): i64 {
         if (key != 0) { v = _sandhi_pool_route_list_new(room); }
         if (v == 0) {
             _sandhi_pool_route_free(key, 0);
-        } else {
-            map_set(m, key, v);
+        } elif (map_set_a(_sandhi_pool_alloc(pool), m, key, v) != 0) {
+            _sandhi_pool_route_free(key, v);
+            v = 0;
         }
     }
     if (v != 0) {
