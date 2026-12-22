@@ -3461,6 +3461,10 @@ fn sandhi_router_dispatch(router, ctx, cfd, buf, blen, params): i64 {
     return sandhi_router_dispatch_a(default_alloc(), router, ctx, cfd, buf, blen, params);
 }
 
+# The routers' answer when the request arena is out of room: whole, so that
+# sending it allocates nothing.
+var _HSV_ROUTER_OOM = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
 # 1.9.7 — allocator-threaded dispatch. Every allocation the routing path makes
 # on behalf of a request lands in `a`: the method and path accessors, and the
 # 404/405 status writes. Pass a per-request arena and the whole dispatch becomes
@@ -3469,13 +3473,22 @@ fn sandhi_router_dispatch(router, ctx, cfd, buf, blen, params): i64 {
 # The route handler itself still allocates wherever it chooses — sandhi cannot
 # reach inside `fncall5` — but it can ask for the same arena via
 # `sandhi_server_request_arena`.
+#
+# 1.14.11 — a method, target or path that does not fit in `a` is answered 500.
+# The accessors answer 0 for it, which matched no route: 404 for a route that
+# exists (a `req_arena` smaller than the target), or 405.
 fn sandhi_router_dispatch_a(a, router, ctx, cfd, buf, blen, params): i64 {
     if (router == 0) { sandhi_server_send_status_a(a, cfd, 404, "Not Found"); return 1; }
     var method = sandhi_server_get_method_a(a, buf, blen);
     var target = sandhi_server_get_path_a(a, buf, blen);
     var at     = _hsv_route_target_at(target);
     if (at < 0) { sandhi_server_send_status_a(a, cfd, HTTP_BAD_REQUEST, "Bad Request"); return 1; }
-    var path   = sandhi_server_path_only_a(a, target + at);
+    var path   = 0;
+    if (target != 0) { path = sandhi_server_path_only_a(a, target + at); }
+    if (method == 0 || path == 0) {
+        sock_send_all(cfd, _HSV_ROUTER_OOM, strlen(_HSV_ROUTER_OOM));
+        return 1;
+    }
     var c      = load64(router + SANDHI_ROUTER_OFF_COUNT);
     var routes = load64(router + SANDHI_ROUTER_OFF_ROUTES);
     var path_match = 0;
@@ -4538,7 +4551,12 @@ fn sandhi_router_dispatch_c_a(a, router, ctx, conn, buf, blen, params): i64 {
     var target = sandhi_server_get_path_a(a, buf, blen);
     var at     = _hsv_route_target_at(target);       # 1.14.1, as sandhi_router_dispatch_a
     if (at < 0) { sandhi_server_send_status_c_a(a, conn, HTTP_BAD_REQUEST, "Bad Request"); return 1; }
-    var path   = sandhi_server_path_only_a(a, target + at);
+    var path   = 0;
+    if (target != 0) { path = sandhi_server_path_only_a(a, target + at); }
+    if (method == 0 || path == 0) {                                  # 1.14.11, likewise
+        sandhi_server_conn_write(conn, _HSV_ROUTER_OOM, strlen(_HSV_ROUTER_OOM));
+        return 1;
+    }
     var c      = load64(router + SANDHI_ROUTER_OFF_COUNT);
     var routes = load64(router + SANDHI_ROUTER_OFF_ROUTES);
     var path_match = 0;
