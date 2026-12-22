@@ -3453,8 +3453,44 @@ fn test_tls_eintr_total_ms() {
     assert_eq(_tc_body_is(r, "ok"), 1, "tls eintr: a read under total_ms survives a stop and continue");
     return 0;
 }
+
+# 1.14.11: signals do not stretch read_ms over TLS. A GET with read_ms 300 and
+# no total_ms waits on a peer that says nothing after the request, while the
+# process is stopped and continued 20 times, 130 ms apart (2.6 s). The TLS
+# layer makes an interrupted read again with the socket's whole timeout
+# (cyrius 6.7.19), so without its idle timeout the request ended with the
+# signals. Mutation: no idle timeout with no deadline in
+# `_sandhi_conn_tls_bound` fails the time row.
+fn test_tls_eintr_read_ms_not_stretched() {
+    if (_tc_tls_ready() == 0) { assert_eq(1, 1, "tls eintr read_ms: TLS or threads unavailable — skipped"); return 0; }
+    var pid = _tc_stopper_start(20);
+    if (pid < 0) { assert_eq(1, 1, "tls eintr read_ms: pipes or fork unavailable — skipped"); return 0; }
+    var th = _tc_tls_start(24641, 2);
+    if (th == 0) {
+        _tc_stopper_end(pid);
+        assert_eq(1, 1, "tls eintr read_ms: loopback unavailable — skipped");
+        return 0;
+    }
+    _tc_stopper_go();
+    var t0 = clock_now_ms();
+    var r = sandhi_http_get_opts(_tc_https(24641), 0, _tc_tls_opts(300, 0, 0));
+    var ms = clock_now_ms() - t0;
+    atomic_store(&_tc_tls_release, 1);
+    thread_join(th);
+    sock_close(_tc_tls_lfd);
+    _tc_stopper_wait();
+    _tc_stopper_end(pid);
+    assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_TIMEOUT, "tls eintr read_ms: a silent peer under signals is a TIMEOUT");
+    assert_lt(ms, 1800, "tls eintr read_ms: at read_ms, not after the signals stop");
+    return 0;
+}
 #endif
 #ifndef CYRIUS_TARGET_LINUX
+fn test_tls_eintr_read_ms_not_stretched() {
+    assert_eq(1, 1, "tls eintr read_ms: the stop-and-continue trigger is Linux's — skipped");
+    return 0;
+}
+
 fn test_eintr_retried() {
     assert_eq(1, 1, "eintr: the stop-and-continue trigger is Linux's — skipped");
     return 0;
@@ -5401,6 +5437,7 @@ fn main() {
     test_eintr_deadline_not_stretched();
     test_eintr_timeout_not_stretched();
     test_tls_eintr_total_ms();
+    test_tls_eintr_read_ms_not_stretched();
 
     test_group("client/1141/resolv_conf_ipv6_nameserver");
     test_resolv_conf_ipv6_nameserver();
