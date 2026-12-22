@@ -1025,9 +1025,9 @@ fn _sandhi_conn_recv_err_kind(n): i64 {
 # ---- Ending a 2xx event stream at the answer (1.14.5) ----------------------
 # A request whose context carries an SSE stop (`_sandhi_reqctx_sse_stop`: the
 # unary MCP call) and that is answered 2xx with `text/event-stream` has its
-# body watched as it is read: the complete events received so far are handed,
-# one data string each, to the stop's `fn(ctx, data, len)`, and the first one
-# it answers 1 to ends the read there. The server may keep the stream open
+# body watched as it is read: each complete event is handed, as one data
+# string, to the stop's `fn(ctx, data, len)`, and the first one it answers 1 to
+# ends the read there. The server may keep the stream open
 # after its answer (MCP asks it to close, SHOULD); through 1.14.4 such a call
 # held the request until the server closed or a registered `total_ms` ended
 # it. A chunked body is cut after the last complete chunk and given the
@@ -1061,108 +1061,201 @@ fn _sandhi_sse_hexval(c): i64 {
     return 0 - 1;
 }
 
-# The data of the complete chunks at the start of the chunked body `src[0, n)`
-# into `out` (room for n bytes): its length, with the raw offset just past
-# the last complete chunk at `rawend_cell`. A chunk is complete once its size
-# line, its data and the line end after the data are all in; the last chunk
-# (size 0) ends the walk. The framing reader has already refused malformed
-# framing, so a line that does not parse ends the walk too.
-fn _sandhi_sse_dechunk(src, n, out, rawend_cell): i64 {
-    var p = 0;
-    var w = 0;
-    store64(rawend_cell, 0);
-    loop {
-        var sz = 0;
-        var q = p;
-        var dig = 0;
-        while (q < n && _sandhi_sse_hexval(load8(src + q)) >= 0) {
-            sz = sz * 16 + _sandhi_sse_hexval(load8(src + q));
-            dig = 1;
-            q = q + 1;
-            if (sz > n) { return w; }
-        }
-        if (dig == 0 || sz == 0) { return w; }
-        while (q < n && load8(src + q) != 10) { q = q + 1; }
-        if (q >= n) { return w; }
-        q = q + 1;
-        if (q + sz >= n) { return w; }
-        var r = q + sz;
-        if (load8(src + r) == 13) { r = r + 1; }
-        if (r >= n || load8(src + r) != 10) { return w; }
-        memcpy(out + w, src + q, sz);
-        w = w + sz;
-        p = r + 1;
-        store64(rawend_cell, p);
-    }
-    return w;
+# The watch's state, kept across the read's steps, so each byte of the body is
+# looked at once and each event asked about once.
+#
+# 1.14.11 — every read copied, de-chunked and scanned the whole body from its
+# first byte and asked the stop about every earlier event again: a server that
+# sent many small progress events cost the client time quadratic in them (6.3 s
+# of CPU for 8,000 events, 0.8 MB). It was the class 1.14.1 fixed for the header
+# search and the chunked scan (S3-05, S3-06).
+enum SandhiSseWatchOff {
+    _SANDHI_SSEW_POS  = 0;     # raw offset past the last whole chunk (the body read, when not chunked)
+    _SANDHI_SSEW_Q    = 8;     # how far the next chunk's size line is read
+    _SANDHI_SSEW_NUM  = 16;    # its size so far
+    _SANDHI_SSEW_SEEN = 24;    # 1 once it has a hex digit
+    _SANDHI_SSEW_PH   = 32;    # 0 in its digits, 1 in the rest of its line, 2 its data
+    _SANDHI_SSEW_LEN  = 40;    # bytes of the current SSE line matched against "data:" (-1: no match)
+    _SANDHI_SSEW_DATA = 48;    # the event's data so far, or -1 when it has none
+    _SANDHI_SSEW_SC   = 56;    # the freelist block that holds it, or 0
+    _SANDHI_SSEW_CAP  = 64;    # that block's room, NUL excluded
+    _SANDHI_SSEW_FLAG = 72;    # _SANDHI_SSEW_F_*
+}
+const _SANDHI_SSEW_SIZE = 80;
+
+# The last byte was a CR: an LF now belongs to it.
+const _SANDHI_SSEW_F_CR    = 1;
+# The stream's first bytes may be a BOM; its matched bytes are in LEN.
+const _SANDHI_SSEW_F_BOM   = 2;
+# The next byte is the first of a `data:` value: one space is dropped.
+const _SANDHI_SSEW_F_VALUE = 4;
+
+# Start the watch `w` on the body at the raw offset `bs`.
+fn _sandhi_sse_watch_init(w, bs): i64 {
+    var i = 0;
+    while (i < _SANDHI_SSEW_SIZE) { store64(w + i, 0); i = i + 8; }
+    store64(w + _SANDHI_SSEW_POS, bs);
+    store64(w + _SANDHI_SSEW_Q, bs);
+    store64(w + _SANDHI_SSEW_DATA, 0 - 1);
+    store64(w + _SANDHI_SSEW_FLAG, _SANDHI_SSEW_F_BOM);
+    return 0;
 }
 
-# Walk the complete SSE events in `d[0, n)` (lines end with CRLF, LF or CR;
-# a blank line ends an event) and ask the stop cell `stop` about each one's
-# data (its `data` lines joined with LF, NUL-terminated, in `buf`, room for n
-# bytes). The offset just past the first event it answers 1 to, or -1.
-fn _sandhi_sse_scan(d, n, stop, buf): i64 {
-    var p = 0;
-    if (n >= 3 && load8(d) == 0xEF && load8(d + 1) == 0xBB && load8(d + 2) == 0xBF) { p = 3; }
-    var dl = 0 - 1;
-    while (p < n) {
-        var e = p;
-        while (e < n && load8(d + e) != 10 && load8(d + e) != 13) { e = e + 1; }
-        if (e >= n) { return 0 - 1; }
-        var nx = e + 1;
-        if (load8(d + e) == 13 && nx < n && load8(d + nx) == 10) { nx = nx + 1; }
-        if (e == p) {
-            if (dl >= 0) {
-                store8(buf + dl, 0);
-                if (fncall3(load64(stop), load64(stop + 8), buf, dl) == 1) { return nx; }
-            }
-            dl = 0 - 1;
-        } elif (e - p >= 5 && memeq(d + p, "data:", 5) == 1) {
-            var v = p + 5;
-            if (v < e && load8(d + v) == 32) { v = v + 1; }
-            if (dl < 0) {
-                dl = 0;
-            } else {
-                store8(buf + dl, 10);
-                dl = dl + 1;
-            }
-            memcpy(buf + dl, d + v, e - v);
-            dl = dl + e - v;
+# Append `n` bytes at `p` to the data of the event in `w` (NUL-terminated at
+# its dispatch). 0, or -1 when memory ran out.
+fn _sandhi_sse_watch_put(w, p, n): i64 {
+    var len = load64(w + _SANDHI_SSEW_DATA);
+    var cap = load64(w + _SANDHI_SSEW_CAP);
+    if (len + n > cap || load64(w + _SANDHI_SSEW_SC) == 0) {
+        var nc = cap * 2;
+        if (nc < 256) { nc = 256; }
+        if (nc < len + n) { nc = len + n; }
+        var nb = fl_alloc(nc + 1);
+        if (nb == 0) { return 0 - 1; }
+        if (load64(w + _SANDHI_SSEW_SC) != 0) {
+            memcpy(nb, load64(w + _SANDHI_SSEW_SC), len);
+            fl_free(load64(w + _SANDHI_SSEW_SC));
         }
-        p = nx;
+        store64(w + _SANDHI_SSEW_SC, nb);
+        store64(w + _SANDHI_SSEW_CAP, nc);
+    }
+    memcpy(load64(w + _SANDHI_SSEW_SC) + len, p, n);
+    store64(w + _SANDHI_SSEW_DATA, len + n);
+    return 0;
+}
+
+# The current line of `w` ended: on a blank one, ask the stop cell `stop` about
+# the event's data (its `data` lines joined with LF, NUL-terminated). 1 when
+# it answered 1, else 0.
+fn _sandhi_sse_watch_eol(w, stop): i64 {
+    var blank = 0;
+    if (load64(w + _SANDHI_SSEW_LEN) == 0) { blank = 1; }
+    store64(w + _SANDHI_SSEW_LEN, 0);
+    if (blank == 0 || load64(w + _SANDHI_SSEW_DATA) < 0) { return 0; }
+    var d = load64(w + _SANDHI_SSEW_SC);
+    var n = load64(w + _SANDHI_SSEW_DATA);
+    store64(w + _SANDHI_SSEW_DATA, 0 - 1);
+    store8(d + n, 0);
+    if (fncall3(load64(stop), load64(stop + 8), d, n) == 1) { return 1; }
+    return 0;
+}
+
+# Feed the decoded body bytes `d[0, n)` to `w`'s SSE lines (they end with CRLF,
+# LF or CR; a blank line ends an event). The offset just past the first event
+# the stop answers 1 to, -1 when there is none, -2 when memory ran out.
+fn _sandhi_sse_watch_feed(w, d, n, stop): i64 {
+    var i = 0;
+    while (i < n) {
+        var c = load8(d + i);
+        var fl = load64(w + _SANDHI_SSEW_FLAG);
+        var len = load64(w + _SANDHI_SSEW_LEN);
+        if ((fl & _SANDHI_SSEW_F_CR) != 0) {
+            store64(w + _SANDHI_SSEW_FLAG, fl - _SANDHI_SSEW_F_CR);
+            if (c == 10) { i = i + 1; }
+        } elif ((fl & _SANDHI_SSEW_F_BOM) != 0) {
+            # EF BB BF, or an ordinary first line whose bytes so far were not one.
+            if (c == load8("\xEF\xBB\xBF" + len)) {
+                i = i + 1;
+                store64(w + _SANDHI_SSEW_LEN, len + 1);
+                if (len == 2) {
+                    store64(w + _SANDHI_SSEW_LEN, 0);
+                    store64(w + _SANDHI_SSEW_FLAG, 0);
+                }
+            } else {
+                if (len > 0) { store64(w + _SANDHI_SSEW_LEN, 0 - 1); }
+                store64(w + _SANDHI_SSEW_FLAG, 0);
+            }
+        } elif (c == 10 || c == 13) {
+            i = i + 1;
+            store64(w + _SANDHI_SSEW_FLAG, 0);
+            if (c == 13) {
+                if (i >= n) { store64(w + _SANDHI_SSEW_FLAG, _SANDHI_SSEW_F_CR); }
+                elif (load8(d + i) == 10) { i = i + 1; }
+            }
+            if (_sandhi_sse_watch_eol(w, stop) == 1) { return i; }
+        } elif (len >= 0 && len < 5) {
+            if (c != load8("data:" + len)) {
+                store64(w + _SANDHI_SSEW_LEN, 0 - 1);
+            } else {
+                i = i + 1;
+                store64(w + _SANDHI_SSEW_LEN, len + 1);
+                if (len == 4) {
+                    store64(w + _SANDHI_SSEW_FLAG, _SANDHI_SSEW_F_VALUE);
+                    if (load64(w + _SANDHI_SSEW_DATA) < 0) { store64(w + _SANDHI_SSEW_DATA, 0); }
+                    elif (_sandhi_sse_watch_put(w, "\n", 1) < 0) { return 0 - 2; }
+                    if (_sandhi_sse_watch_put(w, "", 0) < 0) { return 0 - 2; }
+                }
+            }
+        } elif ((fl & _SANDHI_SSEW_F_VALUE) != 0) {
+            store64(w + _SANDHI_SSEW_FLAG, 0);
+            if (c == 32) { i = i + 1; }
+        } else {
+            var e = i;
+            while (e < n && load8(d + e) != 10 && load8(d + e) != 13) { e = e + 1; }
+            if (len == 5 && _sandhi_sse_watch_put(w, d + i, e - i) < 0) { return 0 - 2; }
+            i = e;
+        }
     }
     return 0 - 1;
 }
 
-# Look for the stop event (`stop`, the request's cell) in the body read so far,
-# `buf[bs, have)` (chunked when `chunked` is 1): the raw offset the body can
-# end at once an event satisfied it, else -1. The decoded copy and the data
-# scratch are freelist blocks, given back before it returns; out of memory it
-# answers -1 and the read goes on as before.
-fn _sandhi_sse_watch(buf, bs, have, chunked, stop): i64 {
-    var n = have - bs;
-    if (n <= 0) { return 0 - 1; }
-    var d = fl_alloc(n + 1);
-    var sc = fl_alloc(n + 1);
-    if (d == 0 || sc == 0) {
-        if (d != 0) { fl_free(d); }
-        if (sc != 0) { fl_free(sc); }
-        return 0 - 1;
+# 1 when the next chunk of the chunked body in `buf[.., have)` is whole: its
+# size line, its data and the line end after the data are all in. Its data is
+# then `NUM` bytes at `Q`. The last chunk (size 0) never is. The framing
+# reader has already refused malformed framing.
+fn _sandhi_sse_watch_chunk(w, buf, have): i64 {
+    var q = load64(w + _SANDHI_SSEW_Q);
+    var ph = load64(w + _SANDHI_SSEW_PH);
+    while (q < have && ph < 2) {
+        var c = load8(buf + q);
+        var v = 0 - 1;
+        if (ph == 0) { v = _sandhi_sse_hexval(c); }
+        if (v >= 0) {
+            store64(w + _SANDHI_SSEW_NUM, load64(w + _SANDHI_SSEW_NUM) * 16 + v);
+            store64(w + _SANDHI_SSEW_SEEN, 1);
+        } else {
+            ph = 1;
+            if (c == 10) { ph = 2; }
+        }
+        q = q + 1;
     }
-    var rawend[8];
-    var dn = n;
-    if (chunked == 1) {
-        dn = _sandhi_sse_dechunk(buf + bs, n, d, &rawend);
-    } else {
-        memcpy(d, buf + bs, n);
-        store64(&rawend, n);
+    store64(w + _SANDHI_SSEW_Q, q);
+    store64(w + _SANDHI_SSEW_PH, ph);
+    var sz = load64(w + _SANDHI_SSEW_NUM);
+    if (ph < 2 || load64(w + _SANDHI_SSEW_SEEN) == 0 || sz == 0) { return 0; }
+    var r = q + sz;
+    if (r >= have) { return 0; }
+    if (load8(buf + r) == 13) { r = r + 1; }
+    if (r >= have || load8(buf + r) != 10) { return 0; }
+    store64(w + _SANDHI_SSEW_POS, r + 1);
+    return 1;
+}
+
+# Look for the stop event (`stop`, the request's cell) in what the body gained
+# since the last look, up to `buf[.., have)` (chunked when `chunked` is 1): the
+# raw offset the body can end at once an event satisfied it, -1 when none has,
+# -2 when memory ran out (the watch is over, and the read goes on).
+fn _sandhi_sse_watch(w, buf, have, chunked, stop): i64 {
+    if (chunked != 1) {
+        var from = load64(w + _SANDHI_SSEW_POS);
+        store64(w + _SANDHI_SSEW_POS, have);
+        var h = _sandhi_sse_watch_feed(w, buf + from, have - from, stop);
+        if (h < 0) { return h; }
+        return from + h;
     }
-    var hit = _sandhi_sse_scan(d, dn, stop, sc);
-    fl_free(d);
-    fl_free(sc);
-    if (hit < 0) { return 0 - 1; }
-    if (chunked == 1) { return bs + load64(&rawend); }
-    return bs + hit;
+    var hit = 0 - 1;
+    while (_sandhi_sse_watch_chunk(w, buf, have) == 1) {
+        if (hit < 0) {
+            hit = _sandhi_sse_watch_feed(w, buf + load64(w + _SANDHI_SSEW_Q), load64(w + _SANDHI_SSEW_NUM), stop);
+            if (hit == 0 - 2) { return hit; }
+        }
+        store64(w + _SANDHI_SSEW_Q, load64(w + _SANDHI_SSEW_POS));
+        store64(w + _SANDHI_SSEW_NUM, 0);
+        store64(w + _SANDHI_SSEW_SEEN, 0);
+        store64(w + _SANDHI_SSEW_PH, 0);
+    }
+    if (hit < 0) { return hit; }
+    return load64(w + _SANDHI_SSEW_POS);
 }
 
 # End the response in the exchange buffer `x` at the raw offset `cut` the watch
@@ -1218,6 +1311,15 @@ fn _sandhi_recv_must_grow(conn, cap, have, max): bool {
 }
 
 fn _sandhi_http_recv_framed_a(a, conn, x, max, read_ms, deadline_ms, no_body): i64 {
+    var w[80];                   # the SSE watch (_SANDHI_SSEW_SIZE)
+    store64(&w + _SANDHI_SSEW_SC, 0);
+    var n = _sandhi_http_recv_framed_w_a(a, conn, x, max, read_ms, deadline_ms, no_body, &w);
+    if (load64(&w + _SANDHI_SSEW_SC) != 0) { fl_free(load64(&w + _SANDHI_SSEW_SC)); }
+    return n;
+}
+
+# The same with the SSE watch's state at `w`, whose block the caller frees.
+fn _sandhi_http_recv_framed_w_a(a, conn, x, max, read_ms, deadline_ms, no_body, w): i64 {
     var close_cell = x + _SANDHI_XCHG_OFF_CLOSE;
     store64(close_cell, 0);
     store64(x + _SANDHI_XCHG_OFF_WATCH, 0);
@@ -1367,6 +1469,7 @@ fn _sandhi_http_recv_framed_a(a, conn, x, max, read_ms, deadline_ms, no_body): i
                 if (load64(x + _SANDHI_XCHG_OFF_STOP) != 0 && body_none == 0 && content_length < 0
                   && status >= 200 && status < 300 && _sandhi_hdr_is_event_stream(headers) == 1) {
                     store64(x + _SANDHI_XCHG_OFF_WATCH, 1);
+                    _sandhi_sse_watch_init(w, body_start);
                 }
                 scratch_done = 1;
             }
@@ -1396,8 +1499,10 @@ fn _sandhi_http_recv_framed_a(a, conn, x, max, read_ms, deadline_ms, no_body): i
                 must_close = 1;
             }
             if (load64(x + _SANDHI_XCHG_OFF_WATCH) == 1) {
-                var cut = _sandhi_sse_watch(buf, body_start, have, is_chunked, load64(x + _SANDHI_XCHG_OFF_STOP));
-                if (cut >= 0) {
+                var cut = _sandhi_sse_watch(w, buf, have, is_chunked, load64(x + _SANDHI_XCHG_OFF_STOP));
+                if (cut == 0 - 2) {
+                    store64(x + _SANDHI_XCHG_OFF_WATCH, 0);
+                } elif (cut >= 0) {
                     have = _sandhi_sse_cut_a(a, x, cut, is_chunked);
                     if (have < 0) { return 0 - _SANDHI_RECV_OOM; }
                     must_close = 1;

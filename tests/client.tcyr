@@ -5101,6 +5101,71 @@ fn test_tls_silence_under_total_ms() {
     return 0;
 }
 
+# The events the watch asked about.
+var _tc_sw_asked = 0;
+
+fn _tc_sw_stop(ctx, d, n): i64 {
+    _tc_sw_asked = _tc_sw_asked + 1;
+    return streq(d, "stop");
+}
+
+# Send on fd `arg` a chunked 2xx event stream: 60 events, a chunk and a
+# segment each, 2 ms apart, then the one the stop takes; then hold the conn
+# until the client closes it (3 s at most).
+fn _tc_sw_server(arg) {
+    sock_set_nodelay(arg, 1);
+    _tc_send(arg, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n");
+    var i = 0;
+    while (i < 60) {
+        _tc_send(arg, "8\r\ndata:x\n\n\r\n");
+        sleep_ms(2);
+        i = i + 1;
+    }
+    _tc_send(arg, "c\r\ndata: stop\n\n\r\n");
+    fd_wait_ready(arg, 0, 3000);
+    return 0;
+}
+
+# 1.14.11: the read of a unary MCP call's event stream asks its stop about each
+# event once, however many reads bring them, and ends at the one it takes with
+# the server still holding the stream. Through 1.14.10 every read asked about
+# every event so far again, over a fresh copy of the whole body: 1,891 times
+# here, and 6.3 s of CPU for 8,000 progress events. Mutation: starting the
+# watch over at each read (`_sandhi_sse_watch_init` before it) fails the row.
+fn test_sse_watch_asks_once() {
+    if (THREADS_CONCURRENT != 1) { assert_eq(1, 1, "sse watch: threads unavailable — skipped"); return 0; }
+    var peer[8];
+    var c = _tc_pair(24639, &peer, 0);
+    if (c < 0) { assert_eq(1, 1, "sse watch: loopback unavailable — skipped"); return 0; }
+    var th = thread_create(&_tc_sw_server, load64(&peer));
+    if (th == 0) {
+        sock_close(c);
+        sock_close(load64(&peer));
+        return 0;
+    }
+    var x[64];
+    memset(&x, 0, 64);
+    var stop[16];
+    store64(&stop, &_tc_sw_stop);
+    store64(&stop + 8, 0);
+    store64(&x + _SANDHI_XCHG_OFF_BUF, alloc(4097));
+    store64(&x + _SANDHI_XCHG_OFF_CAP, 4096);
+    store64(&x + _SANDHI_XCHG_OFF_STOP, &stop);
+    _tc_sw_asked = 0;
+    var t0 = clock_now_ms();
+    var n = _sandhi_http_recv_framed_a(default_alloc(), _tc_plain_conn(c, 0), &x, 65536, 3000, 0, 0);
+    var ms = clock_now_ms() - t0;
+    sock_close(c);
+    thread_join(th);
+    sock_close(load64(&peer));
+    assert_eq(_tc_sw_asked, 61, "sse watch: each event is asked about once");
+    assert_lt(ms, 2500, "sse watch: and the read ends at the one the stop takes");
+    var buf = load64(&x + _SANDHI_XCHG_OFF_BUF);
+    assert(n > 17 && memeq(buf + n - 17, "ta: stop\n\n\r\n0\r\n\r\n", 17) == 1,
+      "sse watch: cut after its chunk, with the terminating one");
+    return 0;
+}
+
 fn main() {
     # Forked rows first, while no other thread exists.
     test_group("client/1141/location_oom_no_crash");
@@ -5305,6 +5370,8 @@ fn main() {
     test_tls_closed_late_is_connect();
     test_group("client/11411/tls_refusal_behind_reset");
     test_tls_refusal_behind_reset();
+    test_group("client/11411/sse_watch_asks_once");
+    test_sse_watch_asks_once();
     test_group("client/11411/tls_silence_under_total_ms");
     test_tls_silence_under_total_ms();
 
