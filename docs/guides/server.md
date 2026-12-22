@@ -280,9 +280,13 @@ Since 1.14.1:
   what the client is still sending, so the client can read the answer. That drain now
   ends after 1 s in total (and 1 MiB); a peer dribbling a byte every 90 ms held it for
   hours. HTTPS refusals are drained too.
-- **`run_async` starts each connection's budget at accept,** so a batch of slow clients
-  costs about one `request_ms` rather than one each. Its reads still block inside the
-  batch, and each refused client's drain takes up to its own 1 s of it (roadmap 1.14.5).
+- **`run_async` starts each connection's budget at accept,** and since 1.14.11 a slow
+  client holds its own connection only: up to `max_conns` connections are read, and
+  drained when refused, side by side, each under its own `idle_ms` and `request_ms`.
+  Through 1.14.10 one client that sent half a request held the server, a stop included,
+  for up to `request_ms`. A handler, and the write of its response, still run to
+  completion on the one thread. (On agnos, where a task cannot wait on a socket,
+  connections are served one at a time.)
 - **Each server keeps its own settings.** One process may run several servers (an HTTP
   redirect port beside `run_tls`, say): `max_request`, `request_ms`, the request-arena
   size and the request buffers are each server's own. Through 1.14.0 they were process
@@ -332,7 +336,8 @@ coding the server cannot decode beneath it (`gzip, chunked`) is answered
   and arenas only once it is listening and gives them back when it returns, so a start
   that fails to bind keeps nothing and a restart with the same options reuses them.
 - `sandhi_server_options_max_conns(opts, n)` — worker threads for `_run_pooled` /
-  `_run_pooled_tls`, per-drain cap for `_run_async` (default 128). The workers are
+  `_run_pooled_tls`, connections served at once by `_run_async` (default 128; more wait
+  in the listen backlog). The workers are
   real threads on Linux, macOS and Windows (macOS and Windows since 1.10.9). On
   agnos, whose stdlib channel cannot hand a connection to another thread, the
   pooled loops serve each connection on the accept thread instead.

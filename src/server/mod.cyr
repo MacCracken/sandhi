@@ -1983,7 +1983,7 @@ fn sandhi_server_options_get_max_conns(opts): i64 {
 
 # 1.14.0 — the most connections one peer address may hold at once in the
 # pooled loops (`run_pooled`, `run_pooled_tls`, where a connection holds a
-# worker) and in each batch of `run_async`. A connection past it is refused at
+# worker) and in `run_async` (in flight; per batch through 1.14.10). A connection past it is refused at
 # accept: a plaintext loop answers 503 Service Unavailable and closes it, a TLS
 # loop closes it. 0 (the default) is no cap. Without one, as many idle
 # connections as there are workers delay every other client by up to `idle_ms`
@@ -2335,13 +2335,6 @@ fn _sandhi_peer_release(t, cfd): i64 {
         i = i + 1;
     }
     mutex_unlock(m);
-    return 0;
-}
-
-# Forget every connection (run_async, between batches).
-fn _sandhi_peer_clear(t): i64 {
-    if (t == 0) { return 0; }
-    memset(t + 16, 0, load64(t + 8) * 16);
     return 0;
 }
 
@@ -2705,13 +2698,57 @@ fn _sandhi_server_worker_give_back(reqbuf, a1, harena): i64 {
     return _sandhi_server_give_back(reqbuf, a1, harena);
 }
 
+# Answer what reading a plaintext request returned, `n`, on `cfd`: dispatch the
+# request in `reqbuf` to `fp`, or refuse it with a status built on `rarena`. 1
+# when the peer may still be sending what was refused, so the connection is to
+# be drained before it is closed; else 0. 1.14.11, from
+# `_sandhi_server_serve_plain`: run_async drains without holding its loop.
+fn _sandhi_server_answer_plain(fp, ctx, cfd, reqbuf, rarena, n): i64 {
+    # 1.9.4 — answer the "not a whole request" outcomes instead of dispatching
+    # them. 1.9.6 — build every refusal on the reject arena.
+    if (n == SANDHI_SERVER_ERR_TOO_LARGE) {
+        sandhi_server_send_status_a(rarena, cfd, HTTP_PAYLOAD_TOO_LARGE, "Payload Too Large");
+        return 1;
+    }
+    if (n == SANDHI_SERVER_ERR_INCOMPLETE) {
+        # Peer already hung up — nothing left in flight to drain.
+        sandhi_server_send_status_a(rarena, cfd, HTTP_BAD_REQUEST, "Bad Request");
+        return 0;
+    }
+    if (n == SANDHI_SERVER_ERR_MALFORMED) {
+        sandhi_server_send_status_a(rarena, cfd, HTTP_BAD_REQUEST, "Bad Request");
+        return 1;
+    }
+    if (n == SANDHI_SERVER_ERR_TIMEOUT) {
+        sandhi_server_send_status_a(rarena, cfd, HTTP_REQUEST_TIMEOUT, "Request Timeout");
+        return 0;
+    }
+    if (n <= 0) { return 0; }
+    # 0.9.0 P0 #2 — reject CL+TE coexistence with 400 (smuggling vector,
+    # RFC 7230 §3.3.3). 0.9.1 P1 — also reject Host.Host / CL.CL / TE.TE
+    # duplicates (smuggling vector, RFC 7230 §3.3.2 + §5.4). 1.14.1 — and a
+    # chunked that is not the last coding.
+    if (sandhi_server_request_has_cl_te_conflict(reqbuf, n) == 1
+      || sandhi_server_request_has_dup_smuggling_header(reqbuf, n) == 1
+      || _hsv_te_chunked_not_last(reqbuf, n) == 1) {
+        sandhi_server_send_status_a(rarena, cfd, HTTP_BAD_REQUEST, "Bad Request");
+        return 1;
+    }
+    if (sandhi_server_request_has_unsupported_te(reqbuf, n) == 1) {
+        sandhi_server_send_status_a(rarena, cfd, HTTP_NOT_IMPLEMENTED, "Not Implemented");  #skip-lint: HTTP 501 status code — a transfer coding other than chunked, see CHANGELOG 1.14.0
+        return 1;
+    }
+    fncall4(fp, ctx, cfd, reqbuf, n);
+    return 0;
+}
+
 # Serve one accepted plaintext connection: rewind the reject arena `rarena`
 # (and the request arena `harena`, 0 = none), arm `idle_ms`, read the request
 # into `reqbuf` (the buffer for a cap of `max_req`, `max_req + 1` bytes: at
 # most `max_req` read, then the NUL) by `deadline_ms` (0 = no budget), refuse
 # it or dispatch it to `fp`, release it from the peer table `peers` (0 = none)
-# and close it. Every plaintext loop serves through this: run_opts, a run_async
-# task, a pooled worker and the inline pool. 1.14.1, from the 1.10.7 pool body:
+# and close it. Every plaintext loop but run_async (whose slots park where this
+# waits) serves through this: run_opts, a pooled worker and the inline pool. 1.14.1, from the 1.10.7 pool body:
 # the cap, the budget and the buffer are the caller's own, never read from a
 # process global. And a request of exactly `max_req` bytes is served: the read
 # stopped one byte short of the cap, so it was answered 413.
@@ -2723,38 +2760,8 @@ fn _sandhi_server_serve_plain(fp, ctx, idle_ms, cfd, reqbuf, max_req, rarena, ha
     if (harena != 0) { reset_via(harena); }
     _sandhi_server_arm_idle(cfd, idle_ms);           # 1.14.0: and the send
     var n = _sandhi_server_recv_request_dli(cfd, reqbuf, max_req, deadline_ms, idle_ms);
-    # 1.9.4 — answer the "not a whole request" outcomes instead of dispatching
-    # them. 1.9.6 — build every refusal on the reject arena.
-    if (n == SANDHI_SERVER_ERR_TOO_LARGE) {
-        sandhi_server_send_status_a(rarena, cfd, HTTP_PAYLOAD_TOO_LARGE, "Payload Too Large");
+    if (_sandhi_server_answer_plain(fp, ctx, cfd, reqbuf, rarena, n) == 1) {
         _sandhi_server_drain_refused(cfd, reqbuf, max_req);
-    } elif (n == SANDHI_SERVER_ERR_INCOMPLETE) {
-        # Peer already hung up — nothing left in flight to drain.
-        sandhi_server_send_status_a(rarena, cfd, HTTP_BAD_REQUEST, "Bad Request");
-    } elif (n == SANDHI_SERVER_ERR_MALFORMED) {
-        sandhi_server_send_status_a(rarena, cfd, HTTP_BAD_REQUEST, "Bad Request");
-        _sandhi_server_drain_refused(cfd, reqbuf, max_req);
-    } elif (n == SANDHI_SERVER_ERR_TIMEOUT) {
-        sandhi_server_send_status_a(rarena, cfd, HTTP_REQUEST_TIMEOUT, "Request Timeout");
-    } elif (n > 0) {
-        # 0.9.0 P0 #2 — reject CL+TE coexistence with 400 (smuggling vector,
-        # RFC 7230 §3.3.3). 0.9.1 P1 — also reject Host.Host / CL.CL / TE.TE
-        # duplicates (smuggling vector, RFC 7230 §3.3.2 + §5.4).
-        if (sandhi_server_request_has_cl_te_conflict(reqbuf, n) == 1) {
-            sandhi_server_send_status_a(rarena, cfd, 400, "Bad Request");
-            _sandhi_server_drain_refused(cfd, reqbuf, max_req);      # 1.14.11
-        } elif (sandhi_server_request_has_dup_smuggling_header(reqbuf, n) == 1) {
-            sandhi_server_send_status_a(rarena, cfd, 400, "Bad Request");
-            _sandhi_server_drain_refused(cfd, reqbuf, max_req);      # 1.14.11
-        } elif (_hsv_te_chunked_not_last(reqbuf, n) == 1) {   # 1.14.1
-            sandhi_server_send_status_a(rarena, cfd, HTTP_BAD_REQUEST, "Bad Request");
-            _sandhi_server_drain_refused(cfd, reqbuf, max_req);
-        } elif (sandhi_server_request_has_unsupported_te(reqbuf, n) == 1) {
-            sandhi_server_send_status_a(rarena, cfd, HTTP_NOT_IMPLEMENTED, "Not Implemented");  #skip-lint: HTTP 501 status code — a transfer coding other than chunked, see CHANGELOG 1.14.0
-            _sandhi_server_drain_refused(cfd, reqbuf, max_req);
-        } else {
-            fncall4(fp, ctx, cfd, reqbuf, n);
-        }
     }
     _sandhi_peer_release(peers, cfd);
     sock_close(cfd);
@@ -2871,8 +2878,8 @@ fn sandhi_server_run_opts(addr, port, handler_fp, ctx, opts): i64 {
 # ================================================================
 # Epoll-cooperative server (1.4.9) — sandhi_server_run_async
 # ================================================================
-# Honors `sandhi_server_options_max_conns` as the per-drain concurrency
-# cap, composing the stdlib cooperative runtime `lib/async.cyr`. The
+# Serves up to `sandhi_server_options_max_conns` connections at once on one
+# thread, composing the stdlib cooperative runtime `lib/async.cyr`. The
 # decided worker shape (roadmap 1.4.9): epoll-cooperative, not a thread
 # pool — the handler stays single-threaded/cooperative (no thread-safety
 # requirement) and must not block indefinitely. Absorbs daimon's
@@ -2882,9 +2889,25 @@ fn sandhi_server_run_opts(addr, port, handler_fp, ctx, opts): i64 {
 #
 # The sync single-flight `sandhi_server_run` / `sandhi_server_run_opts`
 # are unchanged — this is an opt-in concurrent variant.
+#
+# 1.14.11 (audit S2-06) — a connection parks while it waits for its peer. Each
+# of up to `max_conns` slots is a task that accepts a connection, reads its
+# request, answers it, drains it if it was refused and closes it, then accepts
+# the next; where it would wait (for the next bytes, for a refused peer to
+# finish, for a connection) it parks on the socket with a deadline of its own
+# (`async_wait_fd_ms`, cyrius 6.7.21; stdlib ask 13), and the others run. So a
+# slow client holds its own slot. Through 1.14.10 each accepted batch ran to
+# its end before the next accept and every read and drain in it blocked: one
+# client that sent half a request held the server, every other connection and
+# a stop included, for up to request_ms (60 s by default). A handler, and the
+# write of its response, still run to completion on the loop.
+#
+# An epoch is the time from a connection arriving at an idle server to the
+# last one in flight ending: the runtime, its tasks and the slots live in one
+# arena for it, and the arena is rewound after it. Between epochs the loop waits
+# on the listener as it did, so an idle server costs what it did.
 
-# Per-connection async handler argument (64 bytes), allocated from the
-# per-batch arena: { cfd, handler_fp, ctx, req_buf, idle_ms, max_req, deadline, reject arena }.
+# A slot, the argument of its task: its connection, then what serving one takes.
 enum SandhiAsyncArgOff {
     SANDHI_ASYNC_ARG_CFD    = 0;
     SANDHI_ASYNC_ARG_FP     = 8;
@@ -2895,44 +2918,279 @@ enum SandhiAsyncArgOff {
     SANDHI_ASYNC_ARG_DL     = 48;
     SANDHI_ASYNC_ARG_RARENA = 56;
 }
-# Bytes in an async handler argument (1.14.1).
-const _SANDHI_ASYNC_ARG_SIZE = 64;
+# The rest of a slot, private to the loop.
+const _SANDHI_ASLOT_SRV    = 64;    # the loop's state (_SANDHI_ASRV_*)
+const _SANDHI_ASLOT_STATE  = 72;    # what it does when it is run (_SANDHI_ASTATE_*)
+const _SANDHI_ASLOT_WAITED = 80;    # how its last wait went (_sandhi_async_wait)
+const _SANDHI_ASLOT_HAVE   = 88;    # request bytes read
+const _SANDHI_ASLOT_EXPECT = 96;    # 1 once an Expect has been dealt with
+const _SANDHI_ASLOT_UNTIL  = 104;   # when its drain ends (clock_now_ms)
+const _SANDHI_ASLOT_GOT    = 112;   # bytes its drain has discarded
+const _SANDHI_ASLOT_FR     = 120;   # the framing step's 32-byte cell
+# Bytes in a slot (1.14.1: in an async handler's argument).
+const _SANDHI_ASYNC_ARG_SIZE = 152;
 
-# One handler task per accepted connection: `_sandhi_server_serve_plain` over
-# the task's own request buffer, cap and deadline and its server's reject
-# arena. The recv buffer is PER-HANDLER (passed in `arg`) — the
-# no-interleave invariant sandhi owns under a concurrent server. The reject
-# arena is the server's, rewound per task: lib/async.cyr is run-to-completion,
-# and it is used only before the handler is reached.
-#
-# NOTE: we do NOT `async_await_readable(cfd)` first — `lib/async.cyr`'s
-# await is an `epoll_wait(..., -1)` with an INFINITE timeout, so a client
-# that connects and never sends would block the whole cooperative loop
-# forever (a trivial DoS). The runtime is run-to-completion (no
-# preemption), so the await buys no concurrency anyway; the SO_RCVTIMEO'd
-# recv (idle_ms, floored > 0 by the caller) is the bounded wait.
-#
-# 1.14.1 — every value comes from `arg`. The read was bounded by the process
-# global `_hsv_req_max` while `buf` was sized from this server's cap, so a
-# second server with a larger `max_request` made one request a heap overflow of
-# the batch arena (the running task's struct sits after `buf`); the reject
-# arena was process-wide (see sandhi_server_run_opts). And the request budget
-# started when the task started rather than at accept, so a batch of k slow
-# clients held the loop, and every connection in it, for k x request_ms. It is
-# taken at accept now: a batch holds the loop for about one request_ms, and a
-# request that arrived whole meanwhile is still read and served.
-fn _sandhi_server_async_handler(arg): i64 {
-    return _sandhi_server_serve_plain(load64(arg + SANDHI_ASYNC_ARG_FP),
-      load64(arg + SANDHI_ASYNC_ARG_CTX), load64(arg + SANDHI_ASYNC_ARG_IDLE),
-      load64(arg + SANDHI_ASYNC_ARG_CFD), load64(arg + SANDHI_ASYNC_ARG_BUF),
-      load64(arg + SANDHI_ASYNC_ARG_MAX), load64(arg + SANDHI_ASYNC_ARG_RARENA), 0, 0,
-      load64(arg + SANDHI_ASYNC_ARG_DL));
+const _SANDHI_ASTATE_ACCEPT = 0;
+const _SANDHI_ASTATE_WAIT   = 1;    # parked on the listener, counted in WAITING
+const _SANDHI_ASTATE_READ   = 2;
+const _SANDHI_ASTATE_DRAIN  = 3;
+
+# The loop's state, on run_async's stack: what every slot starts from, then
+# what they share.
+const _SANDHI_ASRV_ARG     = 0;     # a slot's first 64 bytes (SandhiAsyncArgOff)
+const _SANDHI_ASRV_RT      = 64;
+const _SANDHI_ASRV_ARENA   = 72;
+const _SANDHI_ASRV_SFD     = 80;
+const _SANDHI_ASRV_STOP    = 88;    # the stop flag, or 0
+const _SANDHI_ASRV_REQ_MS  = 96;
+const _SANDHI_ASRV_PEERS   = 104;
+const _SANDHI_ASRV_CAP     = 112;   # max_conns_per_peer
+const _SANDHI_ASRV_CONNS   = 120;   # max_conns
+const _SANDHI_ASRV_SLOTS   = 128;   # slots this epoch has
+const _SANDHI_ASRV_WAITING = 136;   # of them, parked on the listener
+const _SANDHI_ASRV_ACTIVE  = 144;   # of them, with a connection
+const _SANDHI_ASRV_FAIL    = 152;   # the errno of a fatal accept, or 0
+const _SANDHI_ASRV_AST     = 160;   # the accept-failure state, 16 bytes
+const _SANDHI_ASRV_SIZE    = 176;
+
+# What a slot's sockets may take from the runtime's allocator, at most: on
+# Windows the reactor keeps a 104-byte poll record per socket parked on.
+const _SANDHI_ASYNC_POLL_REC = 208;
+
+# A new slot of the loop `srv` on a task of its own, ready to accept. 1, or 0
+# when the arena is out of room.
+fn _sandhi_async_slot_new(srv): i64 {
+    var a = load64(srv + _SANDHI_ASRV_ARENA);
+    var sl = alloc_via(a, _SANDHI_ASYNC_ARG_SIZE);
+    var buf = alloc_via(a, load64(srv + _SANDHI_ASRV_ARG + SANDHI_ASYNC_ARG_MAX) + 1);    # the NUL after max_req
+    if (sl == 0 || buf == 0) { return 0; }
+    memset(sl, 0, _SANDHI_ASYNC_ARG_SIZE);
+    memcpy(sl, srv + _SANDHI_ASRV_ARG, 64);
+    store64(sl + SANDHI_ASYNC_ARG_BUF, buf);
+    store64(sl + _SANDHI_ASLOT_SRV, srv);
+    if (async_spawn(load64(srv + _SANDHI_ASRV_RT), &_sandhi_async_slot, sl) == 0) { return 0; }
+    store64(srv + _SANDHI_ASRV_SLOTS, load64(srv + _SANDHI_ASRV_SLOTS) + 1);
+    return 1;
 }
 
-# The bytes run_async's per-batch arena needs for `max_conns` connections with
-# a request cap of `max_req`: per connection its argument, its request buffer
-# (`max_req + 1` bytes, the NUL included) and its task struct, each rounded up
-# to the arena's 8 bytes, plus the runtime and some slack.
+# Wait for `fd` to be readable, `ms` at most. 1: the slot's task is parked, and
+# must return; it is run again when the wait ends. 0: the wait is over, made
+# here because the task cannot park (agnos and cx, whose loop has one slot; a
+# reactor that refused). `_sandhi_async_timed_out` then says how it ended.
+fn _sandhi_async_wait(srv, sl, fd, ms): i64 {
+    store64(sl + _SANDHI_ASLOT_WAITED, 1);
+    if (_sandhi_server_pool_inline() == 0
+      && async_wait_fd_ms(load64(srv + _SANDHI_ASRV_RT), fd, ms) == 0) {
+        return 1;
+    }
+    store64(sl + _SANDHI_ASLOT_WAITED, 0);
+    if (fd_wait_ready(fd, 0, ms) == 0) { store64(sl + _SANDHI_ASLOT_WAITED, 2); }
+    return 0;
+}
+
+# 1 when the slot's last wait ended at its time, not by its socket. Read once.
+fn _sandhi_async_timed_out(srv, sl): i64 {
+    var w = load64(sl + _SANDHI_ASLOT_WAITED);
+    store64(sl + _SANDHI_ASLOT_WAITED, 0);
+    if (w == 2) { return 1; }
+    if (w == 1) { return async_timed_out(load64(srv + _SANDHI_ASRV_RT)); }
+    return 0;
+}
+
+# A slot with a connection is about to wait: leave a slot on the listener, a
+# new one when none is and max_conns allows it.
+fn _sandhi_async_leave_acceptor(srv): i64 {
+    if (load64(srv + _SANDHI_ASRV_WAITING) > 0) { return 0; }
+    if (load64(srv + _SANDHI_ASRV_SLOTS) >= load64(srv + _SANDHI_ASRV_CONNS)) { return 0; }
+    if (_sandhi_server_pool_inline() == 1) { return 0; }
+    return _sandhi_async_slot_new(srv);
+}
+
+# A slot's task. Each step below answers 1 to go on with the slot's next state,
+# 0 to return: parked, or the slot's end.
+fn _sandhi_async_slot(sl): i64 {
+    var srv = load64(sl + _SANDHI_ASLOT_SRV);
+    var go = 1;
+    while (go == 1) {
+        var st = load64(sl + _SANDHI_ASLOT_STATE);
+        if (st == _SANDHI_ASTATE_READ) { go = _sandhi_async_read(srv, sl); }
+        elif (st == _SANDHI_ASTATE_DRAIN) { go = _sandhi_async_drain(srv, sl); }
+        else { go = _sandhi_async_accept(srv, sl); }
+    }
+    return 0;
+}
+
+# No connection to take now: wait for one while others are in flight, each
+# SANDHI_SERVER_STOP_POLL_MS looking whether they still are (and at the stop
+# flag); with none, the slot ends, and the epoch with its last slot. Every
+# waiting slot is woken by a connection; all but one find it taken.
+fn _sandhi_async_await_conn(srv, sl): i64 {
+    if (load64(srv + _SANDHI_ASRV_ACTIVE) == 0) { return 0; }
+    store64(sl + _SANDHI_ASLOT_STATE, _SANDHI_ASTATE_WAIT);
+    store64(srv + _SANDHI_ASRV_WAITING, load64(srv + _SANDHI_ASRV_WAITING) + 1);
+    if (_sandhi_async_wait(srv, sl, load64(srv + _SANDHI_ASRV_SFD), SANDHI_SERVER_STOP_POLL_MS) == 1) { return 0; }
+    return 1;
+}
+
+# Take the next connection, unless the server is stopping or its listener is
+# dead (the slot then ends).
+fn _sandhi_async_accept(srv, sl): i64 {
+    if (load64(sl + _SANDHI_ASLOT_STATE) == _SANDHI_ASTATE_WAIT) {
+        store64(srv + _SANDHI_ASRV_WAITING, load64(srv + _SANDHI_ASRV_WAITING) - 1);
+        store64(sl + _SANDHI_ASLOT_STATE, _SANDHI_ASTATE_ACCEPT);
+        store64(sl + _SANDHI_ASLOT_WAITED, 0);
+    }
+    if (_sandhi_server_stop_requested(load64(srv + _SANDHI_ASRV_STOP)) == 1) { return 0; }
+    if (load64(srv + _SANDHI_ASRV_FAIL) != 0) { return 0; }
+    var ast = srv + _SANDHI_ASRV_AST;
+    var cr_tag, cfd = sock_accept(load64(srv + _SANDHI_ASRV_SFD));
+    if (is_err_result(cr_tag) == 1) {
+        # 1.9.8 — only EAGAIN is an empty queue. Under EMFILE, say, the
+        # connection stays queued and the listener readable, so without the
+        # backoff the loop would spin.
+        if (cfd == _SANDHI_EAGAIN) {
+            _sandhi_accept_state_reset(ast);
+        } else {
+            var act = _sandhi_accept_step(ast, cfd);
+            if (act == SANDHI_ACCEPT_FATAL) {
+                store64(srv + _SANDHI_ASRV_FAIL, cfd);
+                return 0;
+            }
+            if (act == SANDHI_ACCEPT_BACKOFF) { sleep_ms(_sandhi_accept_state_delay(ast)); }
+        }
+        return _sandhi_async_await_conn(srv, sl);
+    }
+    _sandhi_accept_state_reset(ast);
+    if (_sandhi_peer_admit_fd(load64(srv + _SANDHI_ASRV_PEERS), cfd, load64(srv + _SANDHI_ASRV_CAP)) == 0) {
+        _sandhi_peer_refuse(cfd, 1);
+        return 1;
+    }
+    store64(srv + _SANDHI_ASRV_ACTIVE, load64(srv + _SANDHI_ASRV_ACTIVE) + 1);
+    _sandhi_server_arm_idle(cfd, load64(sl + SANDHI_ASYNC_ARG_IDLE));
+    store64(sl + SANDHI_ASYNC_ARG_CFD, cfd);
+    # 1.14.1 — the budget starts at accept.
+    store64(sl + SANDHI_ASYNC_ARG_DL, _sandhi_server_request_deadline_ms(load64(srv + _SANDHI_ASRV_REQ_MS)));
+    store64(sl + _SANDHI_ASLOT_HAVE, 0);
+    store64(sl + _SANDHI_ASLOT_EXPECT, 0);
+    store64(sl + _SANDHI_ASLOT_FR + _HSV_FR_NEED, 0 - 1);
+    store64(sl + _SANDHI_ASLOT_STATE, _SANDHI_ASTATE_READ);
+    return 1;
+}
+
+# Close the slot's connection and go on to the next: at once when no other is
+# in flight, else after the others had their turn.
+fn _sandhi_async_close(srv, sl): i64 {
+    var cfd = load64(sl + SANDHI_ASYNC_ARG_CFD);
+    _sandhi_peer_release(load64(srv + _SANDHI_ASRV_PEERS), cfd);
+    sock_close(cfd);
+    store64(srv + _SANDHI_ASRV_ACTIVE, load64(srv + _SANDHI_ASRV_ACTIVE) - 1);
+    store64(sl + _SANDHI_ASLOT_STATE, _SANDHI_ASTATE_ACCEPT);
+    if (load64(srv + _SANDHI_ASRV_ACTIVE) == 0) { return 1; }
+    return _sandhi_async_await_conn(srv, sl);
+}
+
+# The slot's request read ended with `n`: answer it, then drain or close. The
+# reject arena is the loop's, rewound here: nothing waits while it is used.
+fn _sandhi_async_answer(srv, sl, n): i64 {
+    var cfd = load64(sl + SANDHI_ASYNC_ARG_CFD);
+    var rarena = load64(sl + SANDHI_ASYNC_ARG_RARENA);
+    reset_via(rarena);
+    if (_sandhi_server_answer_plain(load64(sl + SANDHI_ASYNC_ARG_FP), load64(sl + SANDHI_ASYNC_ARG_CTX),
+        cfd, load64(sl + SANDHI_ASYNC_ARG_BUF), rarena, n) == 0) {
+        return _sandhi_async_close(srv, sl);
+    }
+    _sandhi_conn_set_timeout_ms(cfd, SANDHI_SERVER_DRAIN_MS, _SANDHI_SO_RCVTIMEO);
+    store64(sl + _SANDHI_ASLOT_UNTIL, clock_now_ms() + _SANDHI_SERVER_DRAIN_TOTAL_MS);
+    store64(sl + _SANDHI_ASLOT_GOT, 0);
+    store64(sl + _SANDHI_ASLOT_STATE, _SANDHI_ASTATE_DRAIN);
+    return 1;
+}
+
+# Read the slot's request on from where it stopped:
+# `_sandhi_server_recv_request_dli`, waiting in `_sandhi_async_wait`. A wait
+# that fails (agnos has no poll) goes on to the read, under SO_RCVTIMEO.
+fn _sandhi_async_read(srv, sl): i64 {
+    var out = _sandhi_async_timed_out(srv, sl);
+    var cfd = load64(sl + SANDHI_ASYNC_ARG_CFD);
+    var buf = load64(sl + SANDHI_ASYNC_ARG_BUF);
+    var max = load64(sl + SANDHI_ASYNC_ARG_MAX);
+    var dl = load64(sl + SANDHI_ASYNC_ARG_DL);
+    var fr = sl + _SANDHI_ASLOT_FR;
+    var have = load64(sl + _SANDHI_ASLOT_HAVE);
+    while (have < max) {
+        var r = fd_wait_ready(cfd, 0, 0);
+        if (r == 0 || r == 0 - _SANDHI_EINTR) {
+            var ms = load64(sl + SANDHI_ASYNC_ARG_IDLE);
+            if (dl > 0) {
+                var left = dl - clock_now_ms();
+                if (left < ms) { ms = left; }
+            }
+            if (out == 1 || ms <= 0) {
+                store8(buf + have, 0);
+                # With no budget, silence past idle_ms closes with no answer.
+                if (dl <= 0) { return _sandhi_async_answer(srv, sl, SANDHI_SERVER_ERR_RECV); }
+                return _sandhi_async_answer(srv, sl, SANDHI_SERVER_ERR_TIMEOUT);
+            }
+            _sandhi_async_leave_acceptor(srv);
+            if (_sandhi_async_wait(srv, sl, cfd, ms) == 1) { return 0; }
+            out = _sandhi_async_timed_out(srv, sl);
+            continue;
+        }
+        out = 0;
+        var r_tag, n = sock_recv(cfd, buf + have, max - have);
+        if (is_err_result(r_tag) == 1) { return _sandhi_async_answer(srv, sl, SANDHI_SERVER_ERR_RECV); }
+        if (n <= 0) {
+            store8(buf + have, 0);
+            if (have == 0) { return _sandhi_async_answer(srv, sl, 0); }
+            return _sandhi_async_answer(srv, sl, SANDHI_SERVER_ERR_INCOMPLETE);
+        }
+        have = have + n;
+        store64(sl + _SANDHI_ASLOT_HAVE, have);
+        var done = _hsv_request_step(buf, have, fr);
+        if (done != 0) { return _sandhi_async_answer(srv, sl, done); }
+        if (load64(sl + _SANDHI_ASLOT_EXPECT) == 0) {
+            var ex = _hsv_expect_continue(buf, have, fr, max);
+            if (ex == 2) { return _sandhi_async_answer(srv, sl, SANDHI_SERVER_ERR_TOO_LARGE); }
+            if (ex == 1) { sock_send_all(cfd, "HTTP/1.1 100 Continue\r\n\r\n", 25); }
+            if (ex >= 0) { store64(sl + _SANDHI_ASLOT_EXPECT, 1); }
+        }
+    }
+    store8(buf + have, 0);
+    return _sandhi_async_answer(srv, sl, SANDHI_SERVER_ERR_TOO_LARGE);
+}
+
+# Discard what the slot's refused peer is still sending, then close:
+# `_sandhi_server_drain_refused` with its three bounds, waiting in
+# `_sandhi_async_wait`.
+fn _sandhi_async_drain(srv, sl): i64 {
+    var out = _sandhi_async_timed_out(srv, sl);
+    var cfd = load64(sl + SANDHI_ASYNC_ARG_CFD);
+    loop {
+        var left = load64(sl + _SANDHI_ASLOT_UNTIL) - clock_now_ms();
+        var room = SANDHI_SERVER_DRAIN_MAX - load64(sl + _SANDHI_ASLOT_GOT);
+        if (out == 1 || left <= 0 || room <= 0) { return _sandhi_async_close(srv, sl); }
+        var r = fd_wait_ready(cfd, 0, 0);
+        if (r == 0 || r == 0 - _SANDHI_EINTR) {
+            if (left > SANDHI_SERVER_DRAIN_MS) { left = SANDHI_SERVER_DRAIN_MS; }
+            _sandhi_async_leave_acceptor(srv);
+            if (_sandhi_async_wait(srv, sl, cfd, left) == 1) { return 0; }
+            out = _sandhi_async_timed_out(srv, sl);
+            continue;
+        }
+        var want = load64(sl + SANDHI_ASYNC_ARG_MAX);
+        if (room < want) { want = room; }
+        var r_tag, n = sock_recv(cfd, load64(sl + SANDHI_ASYNC_ARG_BUF), want);
+        if (is_err_result(r_tag) == 1 || n <= 0) { return _sandhi_async_close(srv, sl); }
+        store64(sl + _SANDHI_ASLOT_GOT, load64(sl + _SANDHI_ASLOT_GOT) + n);
+    }
+    return 0;
+}
+
+# The bytes run_async's per-epoch arena needs for `max_conns` slots with a
+# request cap of `max_req`: per slot its record, its request buffer
+# (`max_req + 1` bytes, the NUL included), its task struct and what the
+# reactor may keep for its sockets, each rounded up to the arena's 8 bytes,
+# plus the runtime and some slack.
 #
 # 1.14.1 — sized from the stdlib's own TASK_SIZE and RT_SIZE, so it follows
 # them: a task is 64 bytes on Linux, cx and macOS, 56 on Windows and 48 on
@@ -2942,37 +3200,37 @@ fn _sandhi_server_async_handler(arg): i64 {
 # connections shed its last one with a bare close; listen(16) hid it by keeping
 # batches near 17 until the backlog option was honoured.
 fn _sandhi_server_async_arena_size(max_conns, max_req): i64 {
-    var per_conn = ((max_req + 8) & (0 - 8)) + _SANDHI_ASYNC_ARG_SIZE + ((TASK_SIZE + 7) & (0 - 8));
+    var per_conn = ((max_req + 8) & (0 - 8)) + _SANDHI_ASYNC_ARG_SIZE + ((TASK_SIZE + 7) & (0 - 8))
+    + _SANDHI_ASYNC_POLL_REC;
     return max_conns * per_conn + RT_SIZE + 4096;
 }
 
-# Epoll-cooperative accept loop. `max_conns` (server options, default 128)
-# is the per-drain concurrency cap: drain the accept queue non-blocking up
-# to `max_conns` connections, spawn a handler task for each, run the batch
-# to completion via `async_run`, reset the arena, repeat; block on the
-# listen fd via `async_await_readable` when the queue is empty. Per-
-# connection `idle_ms` / SO_RCVTIMEO bounds slow peers, as on the sync
-# path. `handler_fp` signature matches the sync path:
+# Epoll-cooperative accept loop. `max_conns` (server options, default 128) is
+# how many connections it serves at once; more wait in the listen backlog.
+# `idle_ms` bounds a silent peer and `request_ms` a request, each connection's
+# from its own accept, as on the sync path, and neither holds the others up
+# (1.14.11; see above). A handler runs to completion on the loop, as does the
+# write of its response, which a client that does not read holds for up to
+# `idle_ms`: a handler that blocks holds every connection. `handler_fp`
+# signature matches the sync path:
 #   fn handler(ctx, cfd, req_buf, req_len) -> 0
-# Returns 1 on bind/listen/arena failure; never returns on success.
+# Returns 1 on bind/listen/arena failure; never returns on success. On agnos
+# and cx, where a task cannot park on a socket, connections are served one at
+# a time.
 #
-# Memory: per-connection recv buffers + arg structs come from a single
-# `max_conns`-sized arena, reset each batch — no growth. As of 1.5.3
-# (cyrius v6.1.22 `async_new_in`) `lib/async.cyr`'s OWN runtime + every
-# `async_spawn` task struct are drawn from that SAME arena too, so the
-# per-batch `reset_via` reclaims them — ZERO residual leak (was ~32 B/conn
-# + ~40 B/batch on the no-free global bump before the fix). RSS stays flat
-# over a sustained connection stream. See the inline 1.5.3 note on the
-# arena sizing below. The arena itself (max_conns x the request cap, about
-# 8.4 MB at the defaults) is taken once listening and given back when the loop
-# returns, so a restart with the same options reuses it (1.14.1; see "A serve
-# loop's own buffers").
+# Memory: the slots, their request buffers, the runtime (`async_new_in`,
+# cyrius v6.1.22, 1.5.3) and its tasks come from one arena, rewound whenever
+# no connection is in flight; nothing is allocated per connection, so RSS stays
+# flat over a sustained stream. The arena itself (max_conns x the request cap,
+# about 8.4 MB at the defaults) is taken once listening and given back when the
+# loop returns, so a restart with the same options reuses it (1.14.1; see "A
+# serve loop's own buffers").
 #
 # 1.14.1 — the listen backlog is `sandhi_server_options_backlog`, as
 # documented; it was 16, which capped every batch near 17 whatever max_conns
-# said. A stop, or a fatal accept, now runs what the runtime holds before
-# returning: the connections already accepted into the batch are served, and
-# the runtime's epoll fd is closed (it leaked one fd per stop).
+# said. A stop, or a fatal accept, takes no further connection and returns once
+# those already accepted are served, and the runtime's epoll fd is closed (it
+# leaked one fd per stop).
 fn sandhi_server_run_async(addr, port, handler_fp, ctx, opts): i64 {
     _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_NONE, 0);   # 1.10.10
     # 1.6.6 security fix: ignore SIGPIPE (see sandhi_server_run_opts) — a
@@ -2985,16 +3243,12 @@ fn sandhi_server_run_async(addr, port, handler_fp, ctx, opts): i64 {
     if (max_conns < 1) { max_conns = 1; }
     var backlog   = sandhi_server_options_get_backlog(opts);
     # 1.14.1 — this server's own cap, budget and reject arena, handed to every
-    # task in its argument (see _hsv_resolve_req_max).
+    # slot (see _hsv_resolve_req_max).
     var max_req = _hsv_resolve_req_max(opts);
     var req_ms  = sandhi_server_options_get_request_ms(opts);
-    # The cooperative loop runs handlers to completion with no preemption,
-    # so EVERY per-connection recv MUST be time-bounded — a single client
-    # that connects and sends nothing would otherwise hang the whole loop
-    # (and every other connection in the batch). Unlike the single-flight
-    # sync path, idle_ms == 0 (blocking) is unsafe here, so floor it to the
-    # default. SO_RCVTIMEO (set per connection when its task runs) is the
-    # bound; there is no unbounded epoll wait on a client fd.
+    # Every wait on a connection must be time-bounded: a slot a client holds
+    # for good is one of max_conns gone. So idle_ms == 0 (blocking on the
+    # single-flight sync path) is floored to the default here.
     if (idle_ms <= 0) { idle_ms = SANDHI_SERVER_DEFAULT_IDLE_MS; }
 
     var sfd_tag, sfd = tcp_socket();
@@ -3026,14 +3280,9 @@ fn sandhi_server_run_async(addr, port, handler_fp, ctx, opts): i64 {
     # false since cyrius v6.2.22.)
     sock_set_nonblocking(sfd);
 
-    # Per-batch arena: max_conns × (recv buffer + arg struct + task struct)
-    # + slack for the runtime struct. Backing memory is allocated once and
-    # reused across batches via reset_via — so nothing accumulates. The
-    # runtime is created with `async_new_in(arena)` (cyrius v6.1.22, 1.5.3), so
-    # the rt + every `async_spawn` task come from this arena instead of the
-    # no-free global bump, and reset_via(arena) per batch reclaims them too.
-    # 1.14.1 — budgeted from the stdlib's own sizes (`_sandhi_server_async_arena_size`).
-    # It and the reject arena are given back on every return below.
+    # The epochs' arena, budgeted from the stdlib's own sizes since 1.14.1
+    # (`_sandhi_server_async_arena_size`). It and the reject arena are given
+    # back on every return below.
     var arena  = _sandhi_server_arena_take(_sandhi_server_async_arena_size(max_conns, max_req));
     var rarena = _sandhi_server_arena_take(SANDHI_SERVER_REJECT_ARENA_CAP);   # 1.9.6
     if (arena == 0 || rarena == 0) {
@@ -3041,12 +3290,8 @@ fn sandhi_server_run_async(addr, port, handler_fp, ctx, opts): i64 {
         sock_close(sfd);
         return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_ALLOC, 0);
     }
-    # 1.9.8 — accept-failure state; see the accept-error policy block above.
-    # On the stack since 1.14.1.
-    var ast_rec[16];
-    var ast = &ast_rec;
-    _sandhi_accept_state_reset(ast);
-    # 1.14.0 — the per-peer cap, counted per batch.
+    # 1.14.0 — the per-peer cap, over the connections in flight (1.14.11; it
+    # was counted per batch).
     var peer_cap = sandhi_server_options_get_max_conns_per_peer(opts);
     var peers = 0;
     if (peer_cap > 0) {
@@ -3065,117 +3310,61 @@ fn sandhi_server_run_async(addr, port, handler_fp, ctx, opts): i64 {
         sock_close(sfd);
         return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_ALLOC, 0);
     }
-    var batch = 0;
+    var srv[176];                            # _SANDHI_ASRV_SIZE
+    memset(&srv, 0, _SANDHI_ASRV_SIZE);
+    store64(&srv + SANDHI_ASYNC_ARG_FP, handler_fp);
+    store64(&srv + SANDHI_ASYNC_ARG_CTX, ctx);
+    store64(&srv + SANDHI_ASYNC_ARG_IDLE, idle_ms);
+    store64(&srv + SANDHI_ASYNC_ARG_MAX, max_req);
+    store64(&srv + SANDHI_ASYNC_ARG_RARENA, rarena);
+    store64(&srv + _SANDHI_ASRV_ARENA, arena);
+    store64(&srv + _SANDHI_ASRV_SFD, sfd);
+    store64(&srv + _SANDHI_ASRV_STOP, stop_ptr);
+    store64(&srv + _SANDHI_ASRV_REQ_MS, req_ms);
+    store64(&srv + _SANDHI_ASRV_PEERS, peers);
+    store64(&srv + _SANDHI_ASRV_CAP, peer_cap);
+    store64(&srv + _SANDHI_ASRV_CONNS, max_conns);
+    var fail = SANDHI_SERVER_FAIL_NONE;
     loop {
-        # 1.9.9 — cooperative stop. This loop needs no SO_RCVTIMEO: its listen
-        # fd is already non-blocking, so `accept` surfaces on its own. What it
-        # DOES need is the idle-path change below, because
-        # `async_await_readable` blocks forever. The runtime is empty here, so
-        # running it only closes its epoll fd (1.14.1).
-        if (_sandhi_server_stop_requested(stop_ptr) == 1) {
-            async_run(rt);
-            _sandhi_peer_table_free(peers);
-            _sandhi_server_give_back(0, arena, rarena);
-            sock_close(sfd);
-            return 0;
+        # 1.9.9 — cooperative stop. The runtime is empty here, so running it
+        # only closes its epoll fd (1.14.1).
+        if (_sandhi_server_stop_requested(stop_ptr) == 1) { break; }
+        # No connection in flight: wait for the listener. With a stop flag the
+        # wait is bounded by SANDHI_SERVER_STOP_POLL_MS and the flag re-read; a
+        # connection that arrives sooner ends the wait at once. CHANGELOG [1.10.9]
+        # Only a quiet listener is waited for again: one that cannot be waited on
+        # goes on to the accept, which says what is wrong with it.
+        if (stop_ptr == 0) {
+            async_await_readable(sfd);
+        } elif (async_await_readable_ms(sfd, SANDHI_SERVER_STOP_POLL_MS) == 0) {
+            if (fd_wait_ready(sfd, 0, 0) == 0) { continue; }
         }
-        loop {
-            var cr_tag, cr = sock_accept(sfd);
-            if (is_err_result(cr_tag) == 1) {
-                # 1.9.8 — this loop DID have an else branch, but it folded
-                # every errno into "queue drained". That is right for EAGAIN
-                # and wrong for everything else: under EMFILE the pending
-                # connection stays queued, so the listen fd stays readable,
-                # so `async_await_readable` below returns instantly and the
-                # outer loop spins at 100% CPU exactly like the blocking
-                # loops did — just one indirection further out.
-                var err = cr;
-                if (err == _SANDHI_EAGAIN) {
-                    _sandhi_accept_state_reset(ast);
-                } else {
-                    var aact = _sandhi_accept_step(ast, err);
-                    if (aact == SANDHI_ACCEPT_FATAL) {
-                        # 1.14.1 — serve this batch's accepted connections
-                        # (they were left open and unanswered) and close the
-                        # runtime's epoll fd before giving up.
-                        async_run(rt);
-                        _sandhi_peer_table_free(peers);
-                        _sandhi_server_give_back(0, arena, rarena);
-                        sock_close(sfd);
-                        return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_ACCEPT, err);
-                    }
-                    if (aact == SANDHI_ACCEPT_BACKOFF) { sleep_ms(_sandhi_accept_state_delay(ast)); }
-                }
-                # End the drain either way. A transient error costs one
-                # round-trip through `async_await_readable`, which returns
-                # immediately while the queue is non-empty — cheaper than
-                # risking a tight inner retry loop.
-                break;
-            } else {
-                _sandhi_accept_state_reset(ast);
-                var cfd = cr;
-                var arg = 0;
-                var buf = 0;
-                var admitted = _sandhi_peer_admit_fd(peers, cfd, peer_cap);
-                if (admitted == 1) {
-                    arg = alloc_via(arena, _SANDHI_ASYNC_ARG_SIZE);
-                    buf = alloc_via(arena, max_req + 1);    # the NUL after max_req
-                }
-                if (admitted == 0) {
-                    _sandhi_peer_refuse(cfd, 1);
-                } elif (arg == 0 || buf == 0) {
-                    sock_close(cfd);           # arena exhausted — shed load
-                    break;
-                } else {
-                    store64(arg + SANDHI_ASYNC_ARG_CFD, cfd);
-                    store64(arg + SANDHI_ASYNC_ARG_FP,  handler_fp);
-                    store64(arg + SANDHI_ASYNC_ARG_CTX, ctx);
-                    store64(arg + SANDHI_ASYNC_ARG_BUF, buf);
-                    store64(arg + SANDHI_ASYNC_ARG_IDLE, idle_ms);
-                    store64(arg + SANDHI_ASYNC_ARG_MAX, max_req);
-                    store64(arg + SANDHI_ASYNC_ARG_DL, _sandhi_server_request_deadline_ms(req_ms));
-                    store64(arg + SANDHI_ASYNC_ARG_RARENA, rarena);
-                    # async_spawn draws the task struct from `arena` too
-                    # (1.5.3). Guard its alloc like arg/buf: on exhaustion the
-                    # task is unlinked + the handler that closes cfd never runs,
-                    # so close cfd here and shed.
-                    var task = async_spawn(rt, &_sandhi_server_async_handler, arg);
-                    if (task == 0) {
-                        sock_close(cfd);
-                        break;
-                    } else {
-                        batch = batch + 1;
-                    }
-                }
-            }
-            if (batch >= max_conns) { break; }
+        # An epoch: one slot, which adds others as connections overlap, until
+        # none is in flight.
+        store64(&srv + _SANDHI_ASRV_RT, rt);
+        store64(&srv + _SANDHI_ASRV_SLOTS, 0);
+        store64(&srv + _SANDHI_ASRV_WAITING, 0);
+        store64(&srv + _SANDHI_ASRV_ACTIVE, 0);
+        var made = _sandhi_async_slot_new(&srv);
+        async_run(rt);                       # and closes rt's epoll fd
+        reset_via(arena);
+        rt = 0;
+        if (load64(&srv + _SANDHI_ASRV_FAIL) != 0) {
+            fail = SANDHI_SERVER_FAIL_ACCEPT;
+            break;
         }
-
-        if (batch > 0) {
-            async_run(rt);          # drains the batch; closes rt's epfd
-            reset_via(arena);       # reclaim this batch's buffers + args + rt + tasks
-            _sandhi_peer_clear(peers);
-            batch = 0;
-            rt = async_new_in(arena);   # fresh arena-backed runtime for the next batch
-            if (rt == 0) {
-                _sandhi_peer_table_free(peers);
-                _sandhi_server_give_back(0, arena, rarena);
-                sock_close(sfd);
-                return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_ALLOC, 0);
-            }
-        } else {
-            # Empty queue: wait for the listener. `async_await_readable` waits
-            # without limit, so with a stop flag the wait is bounded by
-            # SANDHI_SERVER_STOP_POLL_MS and the flag is re-read; a connection
-            # that arrives sooner ends the wait at once. CHANGELOG [1.10.9]
-            if (stop_ptr == 0) {
-                async_await_readable(sfd);
-            } else {
-                async_await_readable_ms(sfd, SANDHI_SERVER_STOP_POLL_MS);
-            }
+        if (made == 1) { rt = async_new_in(arena); }
+        if (rt == 0) {
+            fail = SANDHI_SERVER_FAIL_ALLOC;
+            break;
         }
     }
-    return 0;
+    if (rt != 0) { async_run(rt); }
+    _sandhi_peer_table_free(peers);
+    _sandhi_server_give_back(0, arena, rarena);
+    sock_close(sfd);
+    if (fail == SANDHI_SERVER_FAIL_NONE) { return 0; }
+    return _sandhi_server_set_failure(opts, fail, load64(&srv + _SANDHI_ASRV_FAIL));
 }
 
 # ================================================================

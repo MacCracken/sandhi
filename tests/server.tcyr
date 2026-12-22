@@ -910,6 +910,154 @@ fn test_s206_async_budget_from_accept() {
     return 0;
 }
 
+# Ask 127.0.0.1:`port` for GET / on a new connection: the ms until its 200 was
+# in, or -1 when it did not come within 4 s.
+fn _sv_get_ms(port): i64 {
+    var buf = alloc(512);
+    var t0 = clock_now_ms();
+    _sv_ask_ms(port, "GET / HTTP/1.1\r\nHost: a\r\n\r\n", buf, 4000);
+    var ms = clock_now_ms() - t0;
+    if (_sv_starts(buf, "HTTP/1.1 200") == 0) { return 0 - 1; }
+    return ms;
+}
+
+# 200 "ok" from a literal: nothing allocated.
+fn _sv_lit_handler(ctx, cfd, buf, blen): i64 {
+    var m = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+    sock_send_all(cfd, m, strlen(m));
+    return 0;
+}
+
+# 1.14.11 (S2-06, its remainder): in run_async a slow client holds its own
+# connection only. Two clients stall, one with half a request head and one
+# refused (413) that goes on sending, a byte every 50 ms; whole requests that
+# come after them are answered at once, and the stalled one gets its 408 at
+# idle_ms. Through 1.14.10 a batch ran to its end before the next accept, its
+# reads and drains blocking: the first whole request waited 1.9 s here, for
+# up to request_ms. Then 300 requests more with a client stalled: all are
+# answered, and the loop takes no memory and keeps no descriptor for them.
+# Mutation: waiting in place (`_sandhi_async_wait` never parking) fails the
+# time rows; taking a slot for each connection (`_sandhi_async_leave_acceptor`
+# without its WAITING check) the memory one.
+fn test_11411_async_slow_client() {
+    var o = sandhi_server_options_new();
+    sandhi_server_options_idle_ms(o, 1000);
+    sandhi_server_options_request_ms(o, 2000);
+    sandhi_server_options_max_conns(o, 4);
+    var s = _sv_start(1, 26232, &_sv_lit_handler, 0, o);
+    if (s == 0) { assert_eq(1, 1, "async slow: no concurrent threads — skipped"); return 0; }
+    var a = _sv_connect(26232);
+    var ta = clock_now_ms();
+    if (a >= 0) { _sv_send_s(a, "GET / HTTP/1.1\r\nHo"); }
+    sleep_ms(100);
+    var m1 = _sv_get_ms(26232);
+    var fds[8];
+    store64(&fds, _sv_connect(26232));
+    if (load64(&fds) >= 0) { _sv_send_s(load64(&fds), "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 99999999\r\n\r\n"); }
+    var dt = _sv_drip_start(&fds, 1, 50, 3000);
+    sleep_ms(50);
+    var m2 = _sv_get_ms(26232);
+    var ab = alloc(512);
+    store8(ab, 0);
+    if (a >= 0) {
+        _sandhi_conn_set_timeout_ms(a, 4000, _SANDHI_SO_RCVTIMEO);
+        _sv_read_all(a, ab, 512);
+        sock_close(a);
+    }
+    var ams = clock_now_ms() - ta;
+    _sv_drip_stop = 1;
+    if (dt != 0) { thread_join(dt); }
+    if (load64(&fds) >= 0) { sock_close(load64(&fds)); }
+    assert(m1 >= 0 && m1 < 500, "async slow: a whole request behind a stalled one is answered at once");
+    assert(m2 >= 0 && m2 < 500, "async slow: and with a refused client still sending");
+    assert_eq(_sv_starts(ab, "HTTP/1.1 408"), 1, "async slow: the stalled client gets its 408");
+    assert(ams >= 900 && ams < 2500, "async slow: at its own idle_ms");
+
+    var buf = alloc(512);
+    var req = "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+    var ok = 0;
+    var i = 0;
+    var c = 0 - 1;
+    var g0 = 0;
+    var f0 = 0;
+    var d0 = 0;
+    while (i < 320) {
+        if (i % 40 == 0) {
+            if (c >= 0) { sock_close(c); }
+            c = _sv_connect(26232);
+            if (c >= 0) { _sv_send_s(c, "GET"); }
+            sleep_ms(20);
+        }
+        if (i == 20) {
+            g0 = alloc_used();
+            f0 = _fl_arena_pos;
+            d0 = _sv_open_fds();
+        }
+        _sv_ask_ms(26232, req, buf, 4000);
+        if (_sv_starts(buf, "HTTP/1.1 200") == 1) { ok = ok + 1; }
+        i = i + 1;
+    }
+    var grew = alloc_used() - g0 + _fl_arena_pos - f0;
+    var dgrew = _sv_open_fds() - d0;
+    if (c >= 0) { sock_close(c); }
+    var r = _sv_stop(s);
+    assert_eq(ok, 320, "async slow: 320 requests beside a stalled client are all answered");
+    assert_eq(grew, 0, "async slow: and keep no memory");
+    assert_lte(dgrew, 1, "async slow: nor a descriptor");
+    assert_eq(r, 0, "async slow: and the loop stops");
+    return 0;
+}
+
+# 1.14.11: max_conns is how many connections run_async serves at once, and
+# max_conns_per_peer counts the ones in flight (it counted a batch's). With
+# room for three and two a peer, two stalled clients leave a third 503; once
+# they are gone the peer is served again. With two slots and no such cap, both
+# stalled, a third waits in the backlog and is served when a slot frees.
+# Mutation: not releasing the peer entry in `_sandhi_async_close` fails the
+# fourth row; more slots than max_conns the last.
+fn test_11411_async_caps_are_live() {
+    var o = sandhi_server_options_new();
+    sandhi_server_options_idle_ms(o, 3000);
+    sandhi_server_options_max_conns(o, 3);
+    sandhi_server_options_max_conns_per_peer(o, 2);
+    var s = _sv_start(1, 26233, &_sv_ok_handler, 0, o);
+    if (s == 0) { assert_eq(1, 1, "async caps: no concurrent threads — skipped"); return 0; }
+    var c1 = _sv_connect(26233);
+    var c2 = _sv_connect(26233);
+    if (c1 >= 0) { _sv_send_s(c1, "G"); }
+    if (c2 >= 0) { _sv_send_s(c2, "G"); }
+    sleep_ms(100);
+    var buf = alloc(512);
+    var req = "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+    _sv_ask_ms(26233, req, buf, 2000);
+    var third = _sv_starts(buf, "HTTP/1.1 503");
+    if (c1 >= 0) { sock_close(c1); }
+    if (c2 >= 0) { sock_close(c2); }
+    sleep_ms(100);
+    var after = _sv_get_ms(26233);
+    var r = _sv_stop(s);
+    assert(c1 >= 0 && c2 >= 0, "async caps: two clients of one peer (the setup holds)");
+    assert_eq(third, 1, "async caps: a third connection of the peer is refused 503");
+    assert_eq(r, 0, "async caps: the loop stops");
+    assert(after >= 0 && after < 500, "async caps: with the first two gone the peer is served");
+
+    o = sandhi_server_options_new();
+    sandhi_server_options_idle_ms(o, 800);
+    sandhi_server_options_max_conns(o, 2);
+    s = _sv_start(1, 26234, &_sv_ok_handler, 0, o);
+    c1 = _sv_connect(26234);
+    c2 = _sv_connect(26234);
+    if (c1 >= 0) { _sv_send_s(c1, "G"); }
+    if (c2 >= 0) { _sv_send_s(c2, "G"); }
+    sleep_ms(100);
+    var m = _sv_get_ms(26234);
+    if (c1 >= 0) { sock_close(c1); }
+    if (c2 >= 0) { sock_close(c2); }
+    _sv_stop(s);
+    assert(m >= 400 && m < 2500, "async caps: a third client of two slots waits for one, and is served");
+    return 0;
+}
+
 # 200 after 3 s.
 fn _sv208_handler(ctx, cfd, buf, blen): i64 {
     sleep_ms(3000);
@@ -3039,6 +3187,8 @@ fn main() {
 
     test_group("server/1141/async_budget_from_accept");
     test_s206_async_budget_from_accept();
+    test_11411_async_slow_client();
+    test_11411_async_caps_are_live();
 
     test_group("server/1141/framing");
     test_s106_invalid_content_length();
