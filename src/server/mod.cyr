@@ -3039,6 +3039,20 @@ fn _sandhi_async_await_conn(srv, sl): i64 {
     return 1;
 }
 
+# An accept that failed for want of a descriptor or memory, with connections in
+# flight: try again in `ms`, and let them run meanwhile. They hold what it
+# lacked, so the server neither sleeps on them nor counts the failure towards
+# SANDHI_ACCEPT_GIVEUP: enough slow clients to use up the descriptors would end
+# it. The park is a timer: the listener stays readable, and never polls
+# writable.
+fn _sandhi_async_back_off(srv, sl, ms): i64 {
+    store64(sl + _SANDHI_ASLOT_STATE, _SANDHI_ASTATE_WAIT);
+    store64(srv + _SANDHI_ASRV_WAITING, load64(srv + _SANDHI_ASRV_WAITING) + 1);
+    if (async_wait_writable_ms(load64(srv + _SANDHI_ASRV_RT), load64(srv + _SANDHI_ASRV_SFD), ms) == 0) { return 0; }
+    sleep_ms(ms);
+    return 1;
+}
+
 # Take the next connection, unless the server is stopping or its listener is
 # dead (the slot then ends).
 fn _sandhi_async_accept(srv, sl): i64 {
@@ -3058,12 +3072,17 @@ fn _sandhi_async_accept(srv, sl): i64 {
         if (cfd == _SANDHI_EAGAIN) {
             _sandhi_accept_state_reset(ast);
         } else {
+            var live = load64(srv + _SANDHI_ASRV_ACTIVE);
+            if (live > 0) { store64(ast + SANDHI_ACCEPT_ST_COUNT, 0); }
             var act = _sandhi_accept_step(ast, cfd);
             if (act == SANDHI_ACCEPT_FATAL) {
                 store64(srv + _SANDHI_ASRV_FAIL, cfd);
                 return 0;
             }
-            if (act == SANDHI_ACCEPT_BACKOFF) { sleep_ms(_sandhi_accept_state_delay(ast)); }
+            if (act == SANDHI_ACCEPT_BACKOFF) {
+                if (live > 0) { return _sandhi_async_back_off(srv, sl, _sandhi_accept_state_delay(ast)); }
+                sleep_ms(_sandhi_accept_state_delay(ast));
+            }
         }
         return _sandhi_async_await_conn(srv, sl);
     }
