@@ -82,8 +82,8 @@ SANDHI_ERR_DISCOVERY  # 8 — DNS / service-lookup miss
 SANDHI_ERR_INTERNAL   # 99
 ```
 
-A TLS handshake that fails because its connection did (the server closed or reset it, a
-signal interrupted it) is `CONNECT`, and one that times out is `TIMEOUT`, so the
+A TLS handshake that fails because its connection did (the server closed or reset it) is
+`CONNECT`, and one that times out is `TIMEOUT`, so the
 `_retry` verbs retry both. `TLS` is the TLS layer refusing, which they do not retry: a
 certificate, name or policy the client will not accept, or the server's alert. A TLS 1.3
 server that requires a client certificate sends its alert after the client's handshake

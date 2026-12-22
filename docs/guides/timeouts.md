@@ -8,7 +8,7 @@ sandhi's HTTP client has four independent timeout knobs. Attach them to a reques
 | Knob         | Bounds                                                              | Default (`0`) |
 | ------------ | ------------------------------------------------------------------- | ------------- |
 | `connect_ms` | `connect()` syscall (non-blocking + poll)                           | blocking      |
-| `read_ms`    | each `recv()` via `SO_RCVTIMEO` (over TLS: only without `total_ms`) | blocking      |
+| `read_ms`    | each `recv()`: how long the peer may be silent                      | blocking      |
 | `write_ms`   | each `send()` via `SO_SNDTIMEO` (over TLS: only without `total_ms`) | blocking      |
 | `total_ms`   | monotonic deadline across the whole request/response                | no deadline   |
 
@@ -22,11 +22,12 @@ kernel's default `SYN` retry can take up to ~75 s on a dropped-SYN blackhole —
 
 `read_ms` / `write_ms` apply `SO_RCVTIMEO` / `SO_SNDTIMEO` to the socket. On fire
 the underlying syscall returns `EAGAIN`; sandhi maps that to `SANDHI_ERR_TIMEOUT`. Over
-TLS the TLS layer reports it as a failed read or write; sandhi reads one whose socket
-failed after lasting its whole timeout as `SANDHI_ERR_TIMEOUT` too, the TLS handshake
-included, whose timeout is the sooner of `read_ms` and `write_ms`. (Since 1.14.1, on
-the native TLS backend, the default: through 1.14.0, and still on the deprecated libssl
-backend, a handshake the server never answered fails as `SANDHI_ERR_TLS`.)
+TLS `read_ms` is the TLS layer's idle timeout, for the handshake too, and one that fires is
+`SANDHI_ERR_TIMEOUT` as well. A connection the server closes or resets is
+`SANDHI_ERR_CONNECT` however long the call had lasted (since 1.14.11, on the native TLS
+backend, the default: through 1.14.10 a TLS call without `total_ms` that had lasted
+`read_ms` or `write_ms` before that read as a timeout). On the deprecated libssl backend a
+handshake the server never answered fails as `SANDHI_ERR_TLS`.
 
 `total_ms` is the outer ceiling. Every phase (connect, send, recv) checks the
 deadline before its next syscall. Per-phase knobs clamp against it: the effective
@@ -99,52 +100,45 @@ tracing via `sandhi_trace_enable(1)`; spans mark each phase.)
    (or `read_ms`, when sooner).
 
 Over TLS the TLS layer reads and writes whole records, so the knobs act a little
-differently. With `total_ms` set, each TLS read and write (and the handshake) is
-bounded as a whole by what is left of the deadline, and `read_ms` / `write_ms` do not
-apply separately: a peer that stays silent is cut off at `total_ms`, not `read_ms`.
-Without `total_ms`, `read_ms` / `write_ms` bound each socket read and write inside the
-TLS layer, the handshake's included, as on plaintext: a slow peer that keeps sending
-never trips them. (A TLS inactivity timeout under a deadline needs a stdlib primitive;
-it is listed in `docs/development/issues/2026-12-07-stdlib-asks-from-the-1-14-1-audit.md`.)
+differently. `read_ms` bounds each socket read inside the TLS layer, the handshake's
+included, as on plaintext: a slow peer that keeps sending never trips it, one that stops
+does, in the middle of a record too. With `total_ms` set, each TLS read and write (and the
+handshake) is also bounded as a whole by what is left of the deadline. Since 1.14.11
+`read_ms` applies with `total_ms` set too: through 1.14.10 a peer that went silent was cut
+off at `total_ms` only, so a request with a short `read_ms` and a long `total_ms` now ends
+`SANDHI_ERR_TIMEOUT` at `read_ms` over HTTPS, as it always has over HTTP. `write_ms` still
+applies over TLS only without `total_ms`: with it, a peer that stops reading holds an
+upload until `total_ms` (the TLS layer's idle timeout ends a write whose peer is reading,
+see the roadmap).
 
-Signals: a read or write that a signal interrupts (`EINTR`: on Linux any signal, a stop
-and continue of the process included, while the socket has a receive or send timeout;
-otherwise a handler installed without `SA_RESTART`) is made again on plaintext, within
-what is left of its timeout, and so is the DNS lookup's query or read of its reply,
-within what is left of the lookup's time. The connect is not: the stdlib's non-blocking
-connect (`net_connect_nb`) takes a wait that a signal handler interrupts (with
-`SA_RESTART` or without) for a failed connect, and the request, stream or download ends
-`SANDHI_ERR_CONNECT`, which the `_retry` verbs retry. A stop and continue does not
-interrupt that wait. Over TLS the connection's own reads and writes are not made again
-(an `https://` request's DNS lookup is, as above). Without `total_ms` the TLS layer
-reports an interrupted read or write as a failed one, and the TLS session is over: a
-signal during the handshake, a read or a write ends the request, stream or download
-`SANDHI_ERR_CONNECT`, which the `_retry` verbs retry (`SANDHI_ERR_TIMEOUT` when the
-interrupted handshake, read or write had already lasted its timeout, as above; through
-1.14.0, and still on the deprecated libssl backend, an interrupted handshake ends
-`SANDHI_ERR_TLS`, which they do not retry). Both the connect's and the TLS layer's are
-stdlib limits, listed in the same issue. With `total_ms` set the TLS layer waits on the
-socket itself before each read and write, the handshake's included, and a signal does
-not interrupt them.
+Signals: a connect, read or write that a signal interrupts (`EINTR`: on Linux any signal, a
+stop and continue of the process included, while the socket has a receive or send timeout;
+otherwise a handler installed without `SA_RESTART`) is made again, over TLS and in its
+handshake as on plaintext, and so is the DNS lookup's query or read of its reply, within
+what is left of the lookup's time. Signals do not stretch `connect_ms`, `read_ms`,
+`total_ms`, or `write_ms` on plaintext; a TLS write without `total_ms` is made again with
+the whole `write_ms`. (Since 1.14.11, on cyrius 6.7.19 or later: before, a signal during the
+connect, or during a TLS read, write or handshake without `total_ms`, ended the request,
+stream or download `SANDHI_ERR_CONNECT`. On the deprecated libssl backend an interrupted
+handshake still ends `SANDHI_ERR_TLS`.)
 
 The low-level conn helpers (`sandhi_conn_send_all`, `sandhi_conn_recv_all`,
 `sandhi_conn_recv_all_deadline`) take no options: the socket's `SO_SNDTIMEO` / `SO_RCVTIMEO`
-(set by `sandhi_conn_open_timed`) bounds each send / recv, not the whole call. On a
-plaintext conn a send or recv a signal interrupts is made again with the whole timeout (as
-TEMP_FAILURE_RETRY does). On a TLS conn it is not: the helper returns -1 and the TLS
-session is over, unless the read is under a deadline. A TLS handshake that
-`sandhi_conn_open_timed` makes fails the same way: the open returns 0, and on the native
-backend `sandhi_conn_last_open_err()` says `SANDHI_CONN_OPEN_CONNECT`, or
-`SANDHI_CONN_OPEN_TIMEOUT` when the handshake had already lasted the sooner of its two
-timeouts (through 1.14.0, and on libssl, `SANDHI_CONN_OPEN_TLS`). Pass a deadline to
+(set by `sandhi_conn_open_timed`) bounds each send / recv, not the whole call, and one that
+fires is `-EAGAIN`, on a TLS conn too (since cyrius 6.7.21; -1 on libssl). A send or recv a
+signal interrupts is made again, on a plaintext conn with what is left of the timeout (since
+1.14.11; it was the whole timeout, so signals faster than it held the call until they
+stopped), on a TLS conn with the whole of it. A TLS handshake `sandhi_conn_open_timed`
+makes that times out or loses its connection returns 0, and on the native backend
+`sandhi_conn_last_open_err()` says `SANDHI_CONN_OPEN_TIMEOUT` or
+`SANDHI_CONN_OPEN_CONNECT` (on libssl, `SANDHI_CONN_OPEN_TLS`). Pass a deadline to
 `sandhi_conn_recv_all_deadline` for a whole-call bound on either transport: each read
 waits for the socket itself, up to the deadline, so a silent peer ends the drain at the
 deadline with `-EAGAIN`, whether or not the socket has `SO_RCVTIMEO`. (Since 1.14.1:
 before, a plaintext read in progress ran to `SO_RCVTIMEO`, and with none until the peer
 sent or closed.) Under a deadline `SO_RCVTIMEO` never ends a wait sooner, so pass the
-sooner of the two as the deadline. Signals never stretch it, and a TLS read under it
-survives one. agnos has no poll; there a plaintext read is still bounded by `SO_RCVTIMEO`
-alone.
+sooner of the two as the deadline. Signals never stretch it. agnos has no poll; there a
+plaintext read is still bounded by `SO_RCVTIMEO` alone.
 
 Per-hop reset: when redirect following is enabled, each redirect hop gets a **fresh
 `total_ms` budget** — the deadline is recomputed per hop. If you want a hard
@@ -199,10 +193,7 @@ var r = sandhi_http_stream_opts(url, "POST", hdrs, body, body_len, &on_event, ct
   (`SANDHI_OK`, `sandhi_stream_stopped(r) == 1`), as a `0` from the event callback does.
 - Any received byte resets the silence. Once it reaches `read_ms` the stream ends
   with `SANDHI_ERR_TIMEOUT`; `total_ms` still bounds the whole stream. This holds over
-  TLS with `total_ms` set too, because the turn waits on the socket itself. Without idle
-  turns, an HTTPS stream with `total_ms` set notices a silent server only at `total_ms`
-  (see *How the knobs interact*), so an HTTPS stream that needs `read_ms` as its silence
-  bound under a lifetime `total_ms` sets idle turns.
+  TLS with `total_ms` set too, and since 1.14.11 without idle turns as well.
 - Either option at `0` (the default) leaves the stream loop exactly as before.
 - Only the streaming verbs (`sandhi_http_stream_opts`, and so `sandhi_rpc_mcp_stream`)
   honour these. The turn applies to the body; the header block is read as before.
