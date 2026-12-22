@@ -56,9 +56,7 @@ fn sandhi_http_pool_take_h2(pool, host, port, tls): i64 {
 # lived in that pool's allocator, so once that was reset the route's take
 # missed its live conn and the pool's close faulted (R7-H2-1).
 fn _h2_pool_entry_key(h2m, kb): i64 {
-    var ep = _map_lookup(h2m, kb);
-    if (ep == 0) { return 0; }
-    return load64(ep);
+    return map_get_key(h2m, kb);         # cyrius 6.7.21 (stdlib ask 11)
 }
 
 # 1 when the promotion of the route keyed `key` built `c`: only that route,

@@ -830,6 +830,30 @@ fn test_hpack_table_add_oom_never_corrupts() {
     return 0;
 }
 
+# S5-19(b), its row (1.14.11; stdlib ask 4, cyrius 6.7.21's fl_fail_after): a
+# field the peer indexed whose table entry cannot be allocated fails the block.
+# The peer's table has the entry, so decoding on would resolve its later
+# references to the wrong one. (The table's vectors grow on the default
+# allocator, whose refusal still cannot be injected.) Mutation: ignoring
+# `sandhi_hpack_table_add_a`'s -1 in the decoder fails the row.
+fn test_hpack_insert_oom_fails_field() {
+    var t = sandhi_hpack_table_new(0);
+    var b = alloc(16);
+    store8(b, 0x40);                     # incremental indexing: "x-a: bc"
+    store8(b + 1, 3);
+    memcpy(b + 2, "x-a", 3);
+    store8(b + 5, 2);
+    memcpy(b + 6, "bc", 2);
+    fl_fail_after(0);
+    var rc = _t_hpack_field_rc(t, b, 8);
+    fl_fail_after(0 - 1);
+    assert(rc < 0, "hpack insert oom: the field fails");
+    assert_eq(sandhi_hpack_table_count(t), 0, "hpack insert oom: and the table is as it was");
+    assert_eq(_t_hpack_field_rc(t, b, 8), 0, "hpack insert oom: with memory it decodes");
+    assert_eq(sandhi_hpack_table_count(t), 1, "hpack insert oom: and is indexed");
+    return 0;
+}
+
 fn test_h2_request_encode_refuses_oversized_block() {
     var h2c = sandhi_h2_conn_new(0);
     # 16 KiB of slack past the 8192-byte cap, filled with a canary.
@@ -1572,6 +1596,7 @@ fn main() {
 
     test_group("h2/hpack/table_add_oom");
     test_hpack_table_add_oom_never_corrupts();
+    test_hpack_insert_oom_fails_field();
 
     test_group("h2/request/encode_bounds");
     test_h2_request_encode_refuses_oversized_block();
