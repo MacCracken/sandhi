@@ -1048,7 +1048,7 @@ fn _l_closed(fd): i64 {
 # it, and one used within it is handed out. Through 1.14.10 no h2 conn was ever
 # stale: a route no request came back to kept its socket and TLS memory until
 # the pool was closed. Mutation: `_h2_conn_stale` answering 0 fails the closed
-# rows; ignoring the ticket the in-flight one.
+# rows.
 fn test_h2l_idle_timeout() {
     if (THREADS_CONCURRENT != 1) { _l_skip("h2 idle timeout: threads unavailable — skipped"); return 0; }
     var k = 0;

@@ -937,8 +937,7 @@ fn _sv_lit_handler(ctx, cfd, buf, blen): i64 {
 # up to request_ms. Then 300 requests more with a client stalled: all are
 # answered, and the loop takes no memory and keeps no descriptor for them.
 # Mutation: waiting in place (`_sandhi_async_wait` never parking) fails the
-# time rows; taking a slot for each connection (`_sandhi_async_leave_acceptor`
-# without its WAITING check) the memory one.
+# time rows.
 fn test_11411_async_slow_client() {
     var o = sandhi_server_options_new();
     sandhi_server_options_idle_ms(o, 1000);
@@ -1014,7 +1013,7 @@ fn test_11411_async_slow_client() {
 # they are gone the peer is served again. With two slots and no such cap, both
 # stalled, a third waits in the backlog and is served when a slot frees.
 # Mutation: not releasing the peer entry in `_sandhi_async_close` fails the
-# fourth row; more slots than max_conns the last.
+# fourth row.
 fn test_11411_async_caps_are_live() {
     var o = sandhi_server_options_new();
     sandhi_server_options_idle_ms(o, 3000);
