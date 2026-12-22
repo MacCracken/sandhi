@@ -42,15 +42,17 @@ fn sandhi_url_path(u): i64 { return load64(u + SANDHI_URL_OFF_PATH); }
 fn sandhi_url_query(u): i64 { return load64(u + SANDHI_URL_OFF_QUERY); }
 
 # Validate that no byte in the URL can escape the request line / header
-# block. Returns 1 if safe, 0 if any disallowed byte is present.
+# block. Returns 1 if safe, 0 if a control byte, a space or DEL is present
+# (RFC 3986 §2 has none of them in a URL).
+#
+# 1.14.11 — every control byte: through 1.14.10 only CR, LF, TAB and SPACE were
+# refused, and the others went out in the request line, where RFC 9112 §3 lets
+# a lenient server split it at VT or FF, and a conforming one answers 400.
 fn _sandhi_url_safe(url): bool {
     var i = 0;
     while (load8(url + i) != 0) {
         var c = load8(url + i);
-        if (c == 13) { return false; }  # CR
-        if (c == 10) { return false; }  # LF
-        if (c == 9)  { return false; }  # TAB
-        if (c == 32) { return false; }  # SPACE
+        if (c <= 32 || c == 127) { return false; }
         i = i + 1;
     }
     return true;

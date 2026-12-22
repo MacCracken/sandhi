@@ -372,9 +372,8 @@ fn _sandhi_resolve_encode_labels(host, out): i64 {
         # bytes past the allocation (measured, furthest write at +2060).
         #
         # Remotely reachable: with `sandhi_http_options_follow` set, a redirect
-        # `Location:` supplies the hostname, and `_sandhi_url_safe` rejects only
-        # CR/LF/TAB/SPACE — every byte of a long label passes it. Nothing
-        # upstream caps host length.
+        # `Location:` supplies the hostname, and `_sandhi_url_safe` judges bytes,
+        # not lengths. Nothing upstream caps host length.
         #
         # The contract is unchanged (total <= 255, so the last writable index is
         # 254); this only moves the enforcement ahead of the store. A valid name

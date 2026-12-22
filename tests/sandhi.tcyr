@@ -438,6 +438,24 @@ fn test_url_crlf_injection() {
     assert_eq(sandhi_url_parse("http://example.com/\nX-Evil: 1"), 0, "url: LF rejected");
     assert_eq(sandhi_url_parse("http://example.com/ with space"), 0, "url: SP rejected");
     assert_eq(sandhi_url_parse("http://example.com/\twith-tab"), 0, "url: TAB rejected");
+    # 1.14.11 — every other control byte and DEL too, in the path and in the
+    # query: 29 of them went out in the request line. Bytes past ASCII stay.
+    var u = alloc(64);
+    var refused = 0;
+    var c = 1;
+    while (c < 128) {
+        if (c < 32 || c == 127) {
+            memcpy(u, "http://example.com/a.b", 23);
+            store8(u + 20, c);
+            if (sandhi_url_parse(u) == 0) { refused = refused + 1; }
+            memcpy(u, "http://example.com/?a.b", 24);
+            store8(u + 21, c);
+            if (sandhi_url_parse(u) == 0) { refused = refused + 1; }
+        }
+        c = c + 1;
+    }
+    assert_eq(refused, 64, "url: every control byte is refused, in a path and in a query");
+    assert_neq(sandhi_url_parse("http://example.com/caf\xC3\xA9?q=\xC3\xA9"), 0, "url: bytes past ASCII are left alone");
     return 0;
 }
 
@@ -4061,8 +4079,8 @@ fn test_retry_should_retry_on_5xx() {
 # the caller's buffer. Both real callers pass a 512-byte block and the encoder
 # starts at +12: a 2 KiB single-label host wrote 1,549 bytes past the
 # allocation, furthest write at +2060. Remotely reachable through a redirect
-# `Location:` when follow is enabled — `_sandhi_url_safe` rejects only
-# CR/LF/TAB/SPACE, so every byte of a long label passes it.
+# `Location:` when follow is enabled: `_sandhi_url_safe` judges bytes, not
+# lengths.
 #
 # Canary the region past the 255-byte contract and assert it is untouched.
 # Mutation-verified: reverting either `wi > 254` guard fails this.
