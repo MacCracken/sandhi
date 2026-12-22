@@ -17,6 +17,5 @@ hashmap
 syscalls
 result
 sigil
-io
 fnptr
 fmt

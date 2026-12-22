@@ -4,6 +4,121 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.14.11] — 2026-12-22
+
+**The pin moves to cyrius 6.8.0, the sixteen stdlib asks close, and a review of the fold is repaired.** No public
+name is added or removed. The bundles need cyrius **6.7.22** or later (`chan_free`, `tls_set_idle_timeout`,
+`tls_pending`, the public resolver scanners); the pin is 6.8.0.
+
+Post-fold, none of this reaches a consumer until a cyrius release re-vendors `lib/sandhi.cyr` from this
+`dist/sandhi.cyr`.
+
+**Visible to a consumer:**
+- **`read_ms` ends a silent HTTPS server with `total_ms` set too.** Through 1.14.10 a TLS deadline was all the TLS
+  layer took, so `read_ms` did nothing over HTTPS once `total_ms` was set and a silent server held the request, stream,
+  download or h2 exchange until `total_ms`. **A caller with a short `read_ms` and a long `total_ms` will see
+  `SANDHI_ERR_TIMEOUT` at `read_ms` over HTTPS**, as it always has over HTTP; raise `read_ms` to the longest silence you
+  accept. Bytes that keep arriving, however slowly, never trip it. `write_ms` still does nothing over TLS under
+  `total_ms` (see *Not fixed here*).
+- **An HTTPS connection the server closed or reset is `SANDHI_ERR_CONNECT` however long the call had lasted.** Without
+  `total_ms` it read `SANDHI_ERR_TIMEOUT` once `read_ms` or `write_ms` had gone by. The `_retry` verbs retry both.
+- **`sandhi_server_run_async` serves its connections side by side.** One client that sent half a request held the whole
+  server, a stop included, for up to `request_ms` (60 s by default); it holds its own connection now. `max_conns` is the
+  connections served at once and `max_conns_per_peer` counts the ones in flight; both were per accepted batch. A handler
+  still runs to completion on the one thread. On agnos connections are served one at a time.
+- **A `POST` or `PATCH` on a pooled h2 connection the server closed while it sat idle is sent on another one** (it
+  failed `SANDHI_ERR_CONNECT`), and the pool's idle timeout now closes h2 connections too.
+- **A `HEAD` that follows a `303` stays a `HEAD`.** It became a `GET`, whose body the caller had not asked for.
+- **`sandhi_url_parse` refuses every control byte and DEL**, not only CR, LF, TAB and SPACE: a request for such a URL is
+  `SANDHI_ERR_PARSE`.
+- **A daimon service name is percent-encoded** in `{base}/services/{name}` (ordinary names, `A-Z a-z 0-9 - . _ ~`, are
+  unchanged; `.` and `..` are refused), and an answer whose `host` is not a non-empty string is a miss.
+- **`sandhi_server_peer_ip` / `_peer_port` / `_peer_sockaddr` answer 0 for a socket that is not IPv4**, as documented.
+- **The routers answer `500`, not `404`, when the request arena cannot hold the target.**
+- **On Windows** `total_ms` bounds the DNS lookup, and the default mDNS lookup is the one-shot query of the other targets.
+- **Struct sizes:** `SANDHI_H2_CONN_STRUCT_SIZE` 200 → 208; `SANDHI_POOL_REC_SLOTS` 16 → 24.
+
+### Changed
+
+- **Pin: cyrius 6.7.18 → 6.8.0** (`cyrius.lock` relocked, 78 files; sigil 3.14.10, sakshi 2.7.1). The suites ran on it before any source change: 5,555 of 5,559 passed, and the four that did not
+  pinned stdlib limits 6.7.19 and 6.7.22 lifted.
+- **The sixteen stdlib asks of the 1.14.1 audit are closed**: all shipped in cyrius 6.7.19 – 6.7.22. Ten are adopted
+  (below), five need no change, and one, an arena that gives its memory back, is not adopted: `arena_free` keeps about
+  57 – 96 B an arena where sandhi's idle list keeps nothing. Each outcome is in
+  [`issues/archive/2026-12-07-stdlib-asks-from-the-1-14-1-audit.md`](docs/development/issues/archive/2026-12-07-stdlib-asks-from-the-1-14-1-audit.md).
+- **net/resolve composes lib/net's public scanners** (`net_nameserver_ipv4` / `_ipv6`, `net_hosts_ipv4`,
+  `net_is_localhost`, `net_parse_ipv6`; ask 2). sandhi's IPv6 parser, its IPv6 `resolv.conf` scan and its calls of two
+  private stdlib names are gone. The `rpc` and `discovery` bundles no longer require `io`.
+- **http/h2: a request with a deadline waits for a shared connection in its lock** (`mutex_timedlock`, ask 3) instead of
+  polling, and the pool reads a route's key with `map_get_key` (ask 11) instead of a private lookup.
+
+### Fixed
+
+- **http: `read_ms` bounds a TLS peer's silence under `total_ms`**, in the handshake too (`tls_set_idle_timeout`, ask 6).
+  With no `total_ms` it replaces SO_RCVTIMEO there, which signals faster than `read_ms` could stretch.
+- **http: a native TLS failure is named by the TLS layer, never by elapsed time** (ask 9). With no deadline sandhi
+  guessed, because an expired socket timeout used to look like a dead socket.
+- **http: a TLS connection still holding bytes past its response is not pooled** (`tls_pending`, ask 6). A response
+  ending exactly at `max_response_bytes` left the rest of its last record in the TLS layer, and the next request on the
+  connection was answered by it, `SANDHI_OK`.
+- **http/h2: a pooled connection is read before a request goes out on it** (`_h2_conn_catch_up_a`). What the server left
+  while it sat idle is applied (SETTINGS, PING, WINDOW_UPDATE), and one that is closed or going away takes no request.
+- **http/pool: the idle timeout reaches h2 connections.** One on a route no request came back to kept its socket and its
+  TLS arena until the pool was closed.
+- **http/pool: a unary MCP call's event stream is watched in linear time.** Every read copied and scanned the whole body
+  again and asked about every earlier event: 6.3 s of client CPU for 8,000 progress events (0.8 MB).
+- **http: a `HEAD` stays one across a 303** (RFC 9110 §15.4.4), in both redirect drivers.
+- **http/url: a URL with any control byte or DEL is refused.** 29 of them went out in the request line.
+- **http/download: the fd sink writes again when a signal interrupts it.** A download into a pipe or socket failed
+  `SANDHI_ERR_INTERNAL`.
+- **http/conn: signals no longer stretch `sandhi_conn_recv_all` / `sandhi_conn_send_all`** (ask 9): an interrupted call
+  is made again with what is left of the socket's timeout, not the whole of it.
+- **server: `run_async` parks** each connection's request read and refusal drain with its own `idle_ms` and `request_ms`
+  (`async_wait_fd_ms`, ask 13; audit S2-06).
+- **server: a pooled start frees its handoff channel** (`chan_free`, ask 15): 1,120 B a start at the default backlog.
+  A start keeps nothing now.
+- **server: `idle_ms` drops a peer that stops inside a TLS record or the handshake** (ask 6); it held its worker, or all
+  of `run_tls`, for `request_ms`.
+- **server: the last two undrained refusals drain** (`Content-Length` beside `Transfer-Encoding`, a repeated framing
+  field). An HTTPS client still sending its body never read the 400.
+- **server: the peer of a socket that is not AF_INET is unknown.** An AF_UNIX client's path read as an address and port.
+- **server: a router whose request arena is out of room answers 500.** It matched the empty path and answered 404.
+- **net/resolve: `total_ms` bounds the lookup on Windows** (`net_resolve_ipv4_ms`, ask 1): 1.3 to 3 s before, for a name
+  nobody answers for on Windows 11. **A nameserver with a zone** (`fe80::1%eth0`) **is asked** on its interface; a `resolv.conf`
+  listing nothing else sent every lookup to 127.0.0.1.
+- **discovery/daimon: a service name is one path segment.** `db#2` looked up, and registered, `db`; `../admin` left
+  `/services/`. A `host` that is an object, `true`, a number or empty is a miss.
+- **discovery/local: the one-shot mDNS query on Windows** (`sock_sendto`, ask 14); it kept the QU query from 5353.
+
+### Not fixed here
+
+- **`write_ms` over TLS under `total_ms`** still does nothing: a peer that stops reading holds an upload until
+  `total_ms`. On cyrius 6.8.0 the TLS idle timeout ends a write whose peer is reading (its wait for POLLOUT needs a third
+  of the send buffer free), so writes do not have it. Reported to cyrius with a repro; roadmap, *Blocked on another repo*.
+- **The daimon registry's route** (`/services/{name}` or `/v1/services/{name}`) is still the maintainer's decision.
+
+### Docs
+
+- The stdlib-asks doc and pramana's static-data advisory are archived. The advisory was cyrius's and is fixed: an empty
+  program with sandhi's stdlib has 54,312 B of `.bss` on 6.8.0 (123,872 B on 6.7.18), a sandhi call adds 3,152 B, and
+  `CYRIUS_DCE=1` drops what nothing reachable uses.
+- `docs/guides/`: timeouts (the knobs over TLS, signals), connection-pool, http2-manual, redirects-and-security, server.
+  The hoosh / ifran coordination doc described a public DNS fallback and an mDNS stub sandhi does not have.
+
+### Verification
+
+- **5,681 assertions** on Linux, all passing: sandhi 1,137, h2 1,798, alloc 631, rpc 500, server 305, client 707,
+  h2_live 260, stream 265, discovery 77, raw include 1. Each fix's rows were run on the unfixed source and fail there; the
+  new rows name their mutations. Real hosts, cross-built with 6.8.0: macOS arm64 and Intel 5,632 each, aarch64 Linux
+  (Raspberry Pi) 5,680; Windows 11 server, client, h2_live, stream and discovery; under wine 5,562. All passing.
+- The SSE watch was compared with the one it replaces over 60,000 random bodies (6.4 M reads): the same answers.
+  2,100 requests to `run_async` with 8 clients stalled: all 200, no heap, freelist or descriptor growth, plain and with the
+  poisoning allocators.
+- `cyrius fuzz` 15/15, plain and `--poison=ab`; `programs-compile-check` (36 programs), `surface-link-check`
+  (1,354 fns), lint (CI's allowlist), fmt and vet clean; the smoke builds (DCE, libssl, aarch64, Windows, agnos) pass.
+- All five dist bundles regenerated with `cyrius distlib --all` (a second run changes nothing). `.deps`: `io` leaves the
+  `rpc` and `discovery` profiles; the others list the same leaves.
+
 ## [1.14.10] — 2026-12-14
 
 A comment, found by cyrius 6.7.21's docs pass. ⛔ Tag only after cyrius 6.7.21 is out: the comment states

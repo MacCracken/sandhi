@@ -18,7 +18,7 @@ hashmap
 syscalls
 result
 sigil
-io
 fnptr
 fmt
+io
 thread_local
