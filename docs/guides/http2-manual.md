@@ -121,10 +121,9 @@ Since 1.13.6:
   `read_ms` / `write_ms` of the request that promoted it, or to none for a conn you built
   (since 1.14.1; before, it ran with whatever timeouts the `_auto` request left). When one
   of these timeouts fires, the manual verb fails as `SANDHI_ERR_TIMEOUT`, over TLS too
-  (since 1.14.1; through 1.14.0 an h2 timeout over TLS failed as `SANDHI_ERR_PROTOCOL`).
-  The one exception is a timeout you set yourself on the socket of a TLS conn you built
-  that no `_auto` request has used: sandhi does not know it, and the TLS layer reports it
-  as a failed read or write, so it fails as `SANDHI_ERR_CONNECT`.
+  (since 1.14.1; through 1.14.0 an h2 timeout over TLS failed as `SANDHI_ERR_PROTOCOL`),
+  and so does a timeout you set yourself on the socket of a TLS conn you built (since
+  1.14.11, on the native TLS backend; it was `SANDHI_ERR_CONNECT`).
   `sandhi_h2_request_send_a` leaves the conn's own timeouts in force for the
   `sandhi_h2_response_recv_a` after it and for the frame-level verbs, until the conn's next
   `sandhi_h2_request_a` or `_auto` request.
@@ -134,8 +133,12 @@ Since 1.13.6:
   stream, and the conn stays. Since 1.14.1 `_auto` sends a request again, on another conn
   or HTTP/1.1, when it never reached the wire, when the server says it did not process it
   (a GOAWAY below its stream, `REFUSED_STREAM`), when the conn's stream ids ran out, or
-  when it is idempotent and its pooled conn was closed while idle, or refused by the
-  server's TLS layer, before any of its answer arrived. A read the TLS layer refuses (the
+  when it is idempotent and its pooled conn was closed, or refused by the server's TLS
+  layer, before any of its answer arrived. Since 1.14.11 `_auto` first reads what the
+  server sent on a pooled conn while it sat idle: a `WINDOW_UPDATE`, `PING` or `SETTINGS`
+  is applied, and a conn the server closed or sent GOAWAY on is passed over, whatever the
+  method (through 1.14.10 a `POST` or `PATCH` with a body failed `SANDHI_ERR_CONNECT` on
+  one). A read the TLS layer refuses (the
   server's alert) fails as `SANDHI_ERR_TLS` (since 1.14.1, on the native TLS backend, the
   default; it failed as `SANDHI_ERR_CONNECT`, as it still does on the deprecated libssl
   backend).

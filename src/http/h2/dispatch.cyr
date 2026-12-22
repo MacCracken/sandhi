@@ -156,6 +156,74 @@ fn _h2_conn_release(c): i64 {
     return 0;
 }
 
+# How long the frames a server left on an idle conn may take to read, in ms.
+const _SANDHI_H2_CATCH_UP_MS = 100;
+
+# 1 when the conn under `c` has bytes to read: on its socket (its close
+# included), or held by the TLS layer. A wait that cannot answer (no poll on
+# agnos) says 0.
+fn _h2_conn_readable(c): bool {
+    var conn = sandhi_h2_conn_underlying(c);
+    if (_sandhi_conn_tls_held(conn) == 1) { return true; }
+    if (fd_wait_ready(sandhi_conn_fd(conn), 0, 0) == 1) { return true; }
+    return false;
+}
+
+# Read the frames waiting on the idle conn `c` through a response reader with
+# no stream: SETTINGS, PING and WINDOW_UPDATE are applied and answered, and a
+# frame on a stream that has ended is passed over. 1 when the conn may carry a
+# request, 0 when it may not: the server closed it, sent GOAWAY or a frame
+# that opens or continues a stream, or its bytes hold no whole frame within
+# `_SANDHI_H2_CATCH_UP_MS` (a late TLS session ticket on its own reads so: one
+# new handshake). The caller holds the conn's ticket and lock. Memory running
+# out leaves the conn as it is.
+fn _h2_conn_drain_idle_a(a, c, dl): i64 {
+    var rs[184];
+    var sc[16];
+    var res[16];
+    if (_h2_rx_init_a(a, &rs, 0, 0, 0) != 0 || _h2_rx_scratch_a(a, &sc) < 0) { return 1; }
+    var now = clock_now_ms();
+    var until = now + _SANDHI_H2_CATCH_UP_MS;
+    if (dl > 0 && dl <= now) { return 1; }               # the exchange reports it
+    if (dl > 0 && dl < until) { until = dl; }
+    store64(c + SANDHI_H2_CONN_OFF_EXCH_DEADLINE, until);
+    var ok = 1;
+    while (ok == 1 && _h2_conn_readable(c) == 1) {
+        if (_h2_recv_frame_sc(a, c, &sc, &res) < 0) { ok = 0; }
+        elif (_h2_rx_frame_a(a, c, &rs, load64(&res), load64(&res + 8)) != 0) { ok = 0; }
+        elif (sandhi_h2_conn_goaway_received(c) == 1) { ok = 0; }
+    }
+    store64(c + SANDHI_H2_CONN_OFF_EXCH_DEADLINE, 0);
+    return ok;
+}
+
+# Bring the pooled h2 conn `c` up to date before a request goes out on it
+# under the deadline `dl` (0: none): what the server sent while it sat idle is
+# read (`_h2_conn_drain_idle_a`), and a conn that can carry no request is
+# retired, which the exchange then reports as not sent, so that the request
+# goes out on another conn whatever its method. A conn an exchange holds is
+# left to it. Its sockets' timeouts are the exchange's to set after this.
+#
+# 1.14.11 — the pool handed out a conn its server had closed, or said GOAWAY
+# on, while it sat idle, and a request with a body found out by its failed
+# write: a POST or PATCH, which is not sent again after one, failed CONNECT.
+# The HTTP/1.1 pool has judged an idle conn since 1.14.0
+# (`_sandhi_pool_conn_dead`), but there any bytes mean the conn is dead; an h2
+# server may write on an idle conn (a WINDOW_UPDATE for the last request's
+# body, a PING), and those must not cost a handshake.
+fn _h2_conn_catch_up_a(a, c, dl): i64 {
+    if (atomic_cas(c + SANDHI_H2_CONN_OFF_IN_EXCH, 0, 1) == 0) { return 0; }
+    _sandhi_h2_conn_lock(c);
+    var doomed = 0;
+    if (_sandhi_h2_conn_usable(c) == 1 && _h2_conn_readable(c) == 1
+      && _h2_conn_drain_idle_a(a, c, dl) == 0) {
+        doomed = _sandhi_h2_conn_detach_locked(c);
+    }
+    _h2_conn_release(c);
+    if (doomed != 0) { sandhi_conn_close(doomed); }
+    return 0;
+}
+
 # The exchange's deadline from its `tm` (0 = none): the request's own when
 # the `_auto` dispatch set one, else now + total_ms.
 fn _h2_exchange_deadline(tm): i64 {
@@ -590,7 +658,10 @@ fn _sandhi_http_auto_once_a(a, method, url, user_headers, body, body_len, opts, 
                 while (attempt < 2) {
                     var h2c = sandhi_http_pool_take_h2(pool, host, port, tls);
                     var reused = 0;
-                    if (h2c != 0) { reused = 1; }
+                    if (h2c != 0) {
+                        reused = 1;
+                        _h2_conn_catch_up_a(a, h2c, deadline);           # 1.14.11
+                    }
                     # Try ALPN promotion only when the pool has nothing for
                     # this route in either map. If the 1.1 slot already has
                     # an idle conn, a previous promotion attempt landed there
