@@ -3181,8 +3181,8 @@ fn _tc_pair(port, peer_cell, small) {
 # came back -4, which the request, stream and drain loops took for a failed
 # connection: CONNECT, or -1. Mutation: dropping the EINTR retry in
 # `_sandhi_conn_recv_dl` fails the two GET rows; in
-# `sandhi_conn_recv_all_deadline` the drain row; in `_sandhi_conn_send_dl`
-# and `sandhi_conn_send_all` the write rows.
+# `sandhi_conn_recv_all_deadline` the drain row; in `_sandhi_conn_send_dl`,
+# `sandhi_conn_send_all` and `_sandhi_dl_fd_sink` the write rows.
 fn test_eintr_retried() {
     if (THREADS_CONCURRENT != 1) { assert_eq(1, 1, "eintr: threads unavailable — skipped"); return 0; }
     var o = sandhi_http_options_new();
@@ -3225,10 +3225,12 @@ fn test_eintr_retried() {
 
     # The writes: a send that waits on a full buffer, stopped three times so a
     # write that has moved nothing yet is interrupted.
+    # k 2 (1.14.11): the download's fd sink, into such a socket; the write that
+    # had moved nothing came back -EINTR and the download failed INTERNAL.
     var body = alloc(1048576);
     memset(body, 120, 1048576);
     var k = 0;
-    while (k < 2) {
+    while (k < 3) {
         pid = _tc_stopper_start(3);
         if (pid < 0) { return 0; }
         c = _tc_pair(24577 + k, &peer, 1);
@@ -3252,6 +3254,8 @@ fn test_eintr_retried() {
         var conn = _tc_plain_conn(c, 0);
         if (k == 0) {
             w = _sandhi_conn_send_all_dl(conn, body, 1048576, 3000, 0, &sent);
+        } elif (k == 2) {
+            w = _sandhi_dl_fd_sink(c, body, 1048576);
         } else {
             w = sandhi_conn_send_all(conn, body, 1048576);
             store64(&sent, 1048576);
@@ -3262,6 +3266,8 @@ fn test_eintr_retried() {
         if (k == 0) {
             assert_eq(w, 0, "eintr: an interrupted write is made again (the request path)");
             assert_eq(load64(&sent), 1048576, "eintr: all of it sent");
+        } elif (k == 2) {
+            assert_eq(w, 1, "eintr: and the download's fd sink");
         } else {
             assert_eq(w, 0, "eintr: sandhi_conn_send_all too");
         }

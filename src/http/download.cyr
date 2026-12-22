@@ -118,8 +118,7 @@ fn sandhi_download_stopped(r): i64 { if (r == 0) { return 0; } return load64(r +
 # fd-write sink (ctx carries the destination fd directly)
 # ----------------------------------------------------------------
 
-# Write the whole [buf, buf+len) to the fd in `ctx`, looping over
-# partial writes. Returns 1 to continue, (0 - 1) on a write error.
+# The bytes one write of the fd sink asks for, of the `n` left.
 # Each write asks for at most 1 GiB (1.14.9): macOS refuses a count over INT_MAX and Windows' WriteFile
 # takes a 32-bit count (2^32 wrapped to 0). cyrius issues/2026-12-11-fold-io-loops-pass-one-request-over-int-max.md.
 fn _sandhi_dl_rw_chunk(n): i64 {
@@ -127,11 +126,16 @@ fn _sandhi_dl_rw_chunk(n): i64 {
     return n;
 }
 
+# Write the whole [buf, buf+len) to the fd in `ctx`, looping over
+# partial writes. Returns 1 to continue, (0 - 1) on a write error. A write a
+# signal interrupted before any byte went (EINTR: into a pipe or socket) is made
+# again (1.14.11; it failed the download as INTERNAL).
 fn _sandhi_dl_fd_sink(ctx, buf, len): i64 {
     var fd = ctx;
     var off = 0;
     while (off < len) {
         var w = file_write(fd, buf + off, _sandhi_dl_rw_chunk(len - off));
+        if (w == 0 - _SANDHI_EINTR) { continue; }
         if (w <= 0) { return 0 - 1; }
         off = off + w;
     }
