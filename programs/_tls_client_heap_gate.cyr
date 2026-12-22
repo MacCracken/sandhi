@@ -14,9 +14,10 @@
 #   [1] 30 sequential `sandhi_http_get_opts_a` calls through a reset arena, each
 #       a full TLS 1.3 handshake under a trust-store policy, all answer 200 and
 #       leave the global heap where it was after the first (1.13.7: ~179 KB a
-#       request);
+#       request), and the freelist, which plain alloc() draws from during a
+#       handshake since 1.14.11;
 #   [2] the same without a policy (the default trust path, here refused: the
-#       fixture is self-signed), 30 calls, global heap flat;
+#       fixture is self-signed), 30 calls, both flat;
 #   [3] the process made one connection arena for all of it (each closed
 #       connection's arena was reused);
 #   [4] requests inside an alloc_push scope take nothing from it, and one after
@@ -141,6 +142,7 @@ fn main() {
     var first = get(a, _trust);
     reset_via(a);
     var b = alloc_used();
+    var fl = _fl_arena_pos;
     var ok = 0;
     var k = 0;
     while (k < 30) {
@@ -148,15 +150,16 @@ fn main() {
         reset_via(a);
         k = k + 1;
     }
-    var grew = alloc_used() - b;
+    var grew = alloc_used() - b + _fl_arena_pos - fl;
     say("[1] trusted: first "); fmt_int(first); say(", then "); fmt_int(ok);
-    say(" / 30 → 200; global heap +"); fmt_int(grew); say(" B (want 0)\n");
+    say(" / 30 → 200; kept: "); fmt_int(grew); say(" (want 0)\n");
     if (first != 200 || ok != 30 || grew != 0) { fails = fails + 1; }
 
     # [2] no policy: the default trust path refuses the self-signed cert.
     get(a, 0);
     reset_via(a);
     b = alloc_used();
+    fl = _fl_arena_pos;
     var refused = 0;
     k = 0;
     while (k < 30) {
@@ -164,9 +167,9 @@ fn main() {
         reset_via(a);
         k = k + 1;
     }
-    grew = alloc_used() - b;
-    say("[2] default trust: "); fmt_int(refused); say(" / 30 refused; global heap +");
-    fmt_int(grew); say(" B (want 0)\n");
+    grew = alloc_used() - b + _fl_arena_pos - fl;
+    say("[2] default trust: "); fmt_int(refused); say(" / 30 refused; kept: ");
+    fmt_int(grew); say(" (want 0)\n");
     if (refused != 30 || grew != 0) { fails = fails + 1; }
 
     # [3] one arena served every sequential connection.
