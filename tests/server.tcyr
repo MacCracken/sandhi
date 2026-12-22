@@ -674,6 +674,38 @@ fn test_v01_tls_refusal_is_drained() {
     return 0;
 }
 
+# 1.14.11 (V-server-01's remainder): a request with Content-Length and
+# Transfer-Encoding, or with one of the framing fields twice, was refused with
+# no drain, over plaintext and over TLS. With 300 KB of body behind it an HTTPS
+# client met a reset and never read the 400: 0 of 20 tries. Over a plaintext
+# loopback the socket buffers hide it. Mutation: no drain after either refusal
+# in `_sandhi_server_tls_serve_one_m` fails its row.
+fn test_11411_framing_refusals_are_drained() {
+    var o = _sv_tls_opts();
+    if (o == 0) { assert_eq(1, 1, "framing refusals: TLS fixtures unavailable — skipped"); return 0; }
+    var s = _sv_start(3, 26230, &_sv_ok_handler_c, 0, o);
+    if (s == 0) { assert_eq(1, 1, "framing refusals: no concurrent threads — skipped"); return 0; }
+    var k = 0;
+    while (k < 2) {
+        var head = "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n";
+        if (k == 1) { head = "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n"; }
+        var hl = strlen(head);
+        var req = alloc(hl + 300000);
+        memcpy(req, head, hl);
+        memset(req + hl, 65, 300000);
+        var buf = alloc(512);
+        _sv_tls_ask(26230, req, hl + 300000, buf, 512);
+        if (k == 0) {
+            assert_eq(_sv_starts(buf, "HTTP/1.1 400"), 1, "framing refusals: Content-Length beside Transfer-Encoding reads its 400");
+        } else {
+            assert_eq(_sv_starts(buf, "HTTP/1.1 400"), 1, "framing refusals: and a repeated Transfer-Encoding");
+        }
+        k = k + 1;
+    }
+    _sv_stop(s);
+    return 0;
+}
+
 # ================================================================
 # P2
 # ================================================================
@@ -2940,6 +2972,7 @@ fn main() {
 
     test_group("server/1141/tls_refusal_drained");
     test_v01_tls_refusal_is_drained();
+    test_11411_framing_refusals_are_drained();
 
     test_group("server/1141/head_scan_resumes");
     test_s104_head_scan_resumes();

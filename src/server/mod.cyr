@@ -2742,8 +2742,10 @@ fn _sandhi_server_serve_plain(fp, ctx, idle_ms, cfd, reqbuf, max_req, rarena, ha
         # duplicates (smuggling vector, RFC 7230 §3.3.2 + §5.4).
         if (sandhi_server_request_has_cl_te_conflict(reqbuf, n) == 1) {
             sandhi_server_send_status_a(rarena, cfd, 400, "Bad Request");
+            _sandhi_server_drain_refused(cfd, reqbuf, max_req);      # 1.14.11
         } elif (sandhi_server_request_has_dup_smuggling_header(reqbuf, n) == 1) {
             sandhi_server_send_status_a(rarena, cfd, 400, "Bad Request");
+            _sandhi_server_drain_refused(cfd, reqbuf, max_req);      # 1.14.11
         } elif (_hsv_te_chunked_not_last(reqbuf, n) == 1) {   # 1.14.1
             sandhi_server_send_status_a(rarena, cfd, HTTP_BAD_REQUEST, "Bad Request");
             _sandhi_server_drain_refused(cfd, reqbuf, max_req);
@@ -4671,8 +4673,10 @@ fn _sandhi_server_tls_serve_one_m(a, handler_fp, ctx, shim, fd, reqbuf, max_req,
     } elif (n > 0) {
         if (sandhi_server_request_has_cl_te_conflict(reqbuf, n) == 1) {
             sandhi_server_send_status_c_a(a, conn, 400, "Bad Request");
+            drain = 1;                                               # 1.14.11
         } elif (sandhi_server_request_has_dup_smuggling_header(reqbuf, n) == 1) {
             sandhi_server_send_status_c_a(a, conn, 400, "Bad Request");
+            drain = 1;                                               # 1.14.11
         } elif (_hsv_te_chunked_not_last(reqbuf, n) == 1) {   # 1.14.1
             sandhi_server_send_status_c_a(a, conn, HTTP_BAD_REQUEST, "Bad Request");
             drain = 1;
