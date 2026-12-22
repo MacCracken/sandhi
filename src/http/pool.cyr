@@ -1081,18 +1081,16 @@ fn _sandhi_sse_hexval(c): i64 {
 # sent many small progress events cost the client time quadratic in them (6.3 s
 # of CPU for 8,000 events, 0.8 MB). It was the class 1.14.1 fixed for the header
 # search and the chunked scan (S3-05, S3-06).
-enum SandhiSseWatchOff {
-    _SANDHI_SSEW_POS  = 0;     # raw offset past the last whole chunk (the body read, when not chunked)
-    _SANDHI_SSEW_Q    = 8;     # how far the next chunk's size line is read
-    _SANDHI_SSEW_NUM  = 16;    # its size so far
-    _SANDHI_SSEW_SEEN = 24;    # 1 once it has a hex digit
-    _SANDHI_SSEW_PH   = 32;    # 0 in its digits, 1 in the rest of its line, 2 its data
-    _SANDHI_SSEW_LEN  = 40;    # bytes of the current SSE line matched against "data:" (-1: no match)
-    _SANDHI_SSEW_DATA = 48;    # the event's data so far, or -1 when it has none
-    _SANDHI_SSEW_SC   = 56;    # the freelist block that holds it, or 0
-    _SANDHI_SSEW_CAP  = 64;    # that block's room, NUL excluded
-    _SANDHI_SSEW_FLAG = 72;    # _SANDHI_SSEW_F_*
-}
+const _SANDHI_SSEW_POS  = 0;     # raw offset past the last whole chunk (the body read, when not chunked)
+const _SANDHI_SSEW_Q    = 8;     # how far the next chunk's size line is read
+const _SANDHI_SSEW_NUM  = 16;    # its size so far
+const _SANDHI_SSEW_SEEN = 24;    # 1 once it has a hex digit
+const _SANDHI_SSEW_PH   = 32;    # 0 in its digits, 1 in the rest of its line, 2 its data
+const _SANDHI_SSEW_LEN  = 40;    # bytes of the current SSE line matched against "data:" (-1: no match)
+const _SANDHI_SSEW_DATA = 48;    # the event's data so far, or -1 when it has none
+const _SANDHI_SSEW_SC   = 56;    # the freelist block that holds it, or 0
+const _SANDHI_SSEW_CAP  = 64;    # that block's room, NUL excluded
+const _SANDHI_SSEW_FLAG = 72;    # _SANDHI_SSEW_F_*
 const _SANDHI_SSEW_SIZE = 80;
 
 # The last byte was a CR: an LF now belongs to it.

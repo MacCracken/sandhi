@@ -3840,9 +3840,10 @@ fn _sandhi_server_pool_run_inline(sfd, fp, ctx, idle_ms, stop_ptr, opts): i64 {
 enum SandhiPoolRecOff {
     SANDHI_POOL_REC_REFS  = 0;
     SANDHI_POOL_REC_PEERS = 8;
-    SANDHI_POOL_REC_CHAN  = 16;
     SANDHI_POOL_REC_SLOTS = 24;
 }
+# Its handoff channel.
+const _SANDHI_POOL_REC_CHAN = 16;
 
 # A pooled start's records, or 0 on OOM: one lib/freelist block holding a
 # reference count (1: the accept thread's), the peer table (0 until the start
@@ -3864,7 +3865,7 @@ fn _sandhi_pool_rec_new(workers, arg_size, ch): i64 {
     if (rec == 0) { return 0; }
     memset(rec, 0, size);
     store64(rec + SANDHI_POOL_REC_REFS, 1);
-    store64(rec + SANDHI_POOL_REC_CHAN, ch);
+    store64(rec + _SANDHI_POOL_REC_CHAN, ch);
     return rec;
 }
 
@@ -3896,7 +3897,7 @@ fn _sandhi_pool_rec_release(rec): i64 {
     if (rec == 0) { return 0; }
     if (atomic_fetch_add(rec + SANDHI_POOL_REC_REFS, 0 - 1) != 1) { return 0; }
     _sandhi_peer_table_free(load64(rec + SANDHI_POOL_REC_PEERS));
-    chan_free(load64(rec + SANDHI_POOL_REC_CHAN));
+    chan_free(load64(rec + _SANDHI_POOL_REC_CHAN));
     fl_free(rec);
     return 0;
 }
