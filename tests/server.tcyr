@@ -1372,12 +1372,16 @@ fn _sv_maps(): i64 {
 
 # S2-10: pooled workers were never joined, so each stop stranded every
 # worker's stack mapping. Mutation: thread_create again adds ~64 mappings a cycle.
+# The count starts after one warm-up cycle: since cyrius 6.7.22 lib/freelist
+# keeps freed blocks of up to 256 KiB mapped (2 MiB in all), so the first cycle
+# leaves about 20 of its workers' 64 KiB request buffers in the map.
 fn test_s210_pool_workers_detached() {
     if (_sv_threads() == 0) { assert_eq(1, 1, "S2-10: no concurrent threads — skipped"); return 0; }
-    var before = _sv_maps();
-    if (before < 0) { assert_eq(1, 1, "S2-10: /proc/self/maps unavailable — skipped"); return 0; }
+    if (_sv_maps() < 0) { assert_eq(1, 1, "S2-10: /proc/self/maps unavailable — skipped"); return 0; }
+    var before = 0;
     var i = 0;
-    while (i < 3) {
+    while (i < 4) {
+        if (i == 1) { before = _sv_maps(); }
         var o = sandhi_server_options_new();
         sandhi_server_options_max_conns(o, 32);
         var s = _sv_start(2, 20238, &_sv_ok_handler, 0, o);
