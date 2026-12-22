@@ -997,10 +997,11 @@ fn _sandhi_http_exchange_keepalive_rc_a(a, conn, req, body, body_len, max_bytes,
     var status = sandhi_http_status(resp);
     var ek = sandhi_http_err_kind(resp);
     # A conn goes back only after a 2xx or 3xx: any other status closes it,
-    # whatever the response says about the connection.
+    # whatever the response says about the connection. Nor does one whose TLS
+    # layer holds bytes past the response (1.14.11).
     var put_back = 0;
     if (ek == SANDHI_OK && server_sent_close == 0
-      && status >= 200 && status < 400) {
+      && status >= 200 && status < 400 && _sandhi_conn_tls_held(conn) == 0) {
         put_back = 1;
     }
     if (put_back == 1) {

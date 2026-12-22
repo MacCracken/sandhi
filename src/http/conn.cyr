@@ -1177,6 +1177,19 @@ fn _sandhi_conn_tls_refused(conn): i64 {
     return refused;
 }
 
+# 1 when the TLS layer holds plaintext of `conn` that no read has taken
+# (`tls_pending`, cyrius 6.7.22; stdlib ask 6): bytes past the response that
+# was read, in its last record. The conn is not to be pooled: its socket has
+# nothing readable, and the next request would read them as its answer. 0 on a
+# plaintext conn, and where the backend cannot say. 1.14.11
+fn _sandhi_conn_tls_held(conn): bool {
+    if (conn == 0 || sandhi_conn_kind(conn) != SANDHI_CONN_TLS) { return false; }
+    var tc = sandhi_conn_tls_ctx(conn);
+    if (tc == 0) { return false; }
+    if (tls_pending(tc) > 0) { return true; }
+    return false;
+}
+
 # The failure the TLS layer recorded on `conn` after one of its reads or writes
 # failed (`_sandhi_conn_tls_recorded`; every negative native read or write fails
 # the ctx with a sticky code), or 0: on a plaintext conn, and on the deprecated

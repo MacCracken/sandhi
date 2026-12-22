@@ -329,7 +329,8 @@ fn _sandhi_pool_route_key(host, port, tls): i64 {
 # the next request's answer. A late TLS 1.3 NewSessionTicket or KeyUpdate on
 # an idle conn costs one new handshake, which is rare and harmless: tickets
 # come before the first response, whose read drains them. Plaintext the TLS
-# layer already holds is not seen here (stdlib ask 6).
+# layer already holds is not seen here: a conn holding some is never pooled
+# (`_sandhi_conn_tls_held`).
 fn _sandhi_pool_conn_dead(conn): bool {
     if (fd_wait_ready(sandhi_conn_fd(conn), 0, 0) == 1) { return true; }
     return false;
@@ -1197,7 +1198,8 @@ fn _sandhi_sse_cut_a(a, x, cut, chunked): i64 {
 # only for the bytes still owed and the TLS layer kept the rest of the
 # record: the conn went back to the pool with nothing readable on its
 # socket, and the next request read those bytes as its answer. A response
-# that ends at `max_response_bytes` still cannot see them (stdlib ask 6).
+# that ends at `max_response_bytes` cannot take them; the put-back asks the TLS
+# layer (`_sandhi_conn_tls_held`, 1.14.11).
 fn _sandhi_recv_grow_to(conn, need, max): i64 {
     var n = need;
     if (sandhi_conn_kind(conn) == SANDHI_CONN_TLS) { n = need + 16384; }

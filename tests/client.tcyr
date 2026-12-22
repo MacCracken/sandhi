@@ -4508,7 +4508,9 @@ fn test_tls_refusal_on_reused_conn() {
 # idle conn is still reused. k 3 (1.14.2): a HEAD answered by its head, then
 # the body a HEAD must not get, sent once the conn is idle and left open,
 # then a GET. k 4 (1.14.2, RV-1): a 20,000-byte answer whose last TLS record
-# also carries a response nobody asked for, then a GET. The conns trust the
+# also carries a response nobody asked for, then a GET. k 5 (1.14.11): the
+# same answer ending exactly at max_response_bytes, so that no buffer can take
+# the rest of the record. The conns trust the
 # fixture through the policy's hook, armed in the request context by hand so
 # they stay poolable. Before the fixes k 0's GET read the 408 (OK, status
 # 408), k 1's POST failed CONNECT, k 3's GET read the leftover body as its
@@ -4517,21 +4519,22 @@ fn test_tls_refusal_on_reused_conn() {
 # conns in `_sandhi_pool_conn_dead` again fails k 0's, k 1's and k 3's
 # answer and conn rows; judging every TLS conn dead fails k 2's conn row;
 # growing the receive buffer to the declared length alone again
-# (`_sandhi_recv_grow_to` answering `need`) fails k 4's.
+# (`_sandhi_recv_grow_to` answering `need`) fails k 4's; pooling a conn without
+# asking the TLS layer what it holds (`_sandhi_conn_tls_held`) fails k 5's.
 fn test_tls_pooled_conn_closed_while_idle() {
     if (_tc_tls_ready() == 0) {
         assert_eq(1, 1, "tls idle close: TLS, threads or the fixtures unavailable — skipped");
         return 0;
     }
     var k = 0;
-    while (k < 5) {
+    while (k < 6) {
         _tc_al_first = 0;
         _tc_al_ans1 = 99;
         _tc_al_ansn = 99;
         _tc_al_late = 0;
         if (k == 0) { _tc_al_late = 1; }
         if (k == 3) { _tc_al_late = 2; }
-        if (k == 4) { _tc_al_late = 3; }
+        if (k >= 4) { _tc_al_late = 3; }
         atomic_store(&_tc_al_idle, 0);
         atomic_store(&_tc_al_closed, 0);
         var mode = 5;
@@ -4546,7 +4549,9 @@ fn test_tls_pooled_conn_closed_while_idle() {
         var url = _tc_https(24549);
         var m1 = "GET";
         if (k == 3) { m1 = "HEAD"; }
-        var r1 = _sandhi_http_do_impl_a(a, m1, url, 0, 0, 0, 0, 0, 3000, 3000, 0, pool, ctx);
+        var max1 = 0;
+        if (k == 5) { max1 = strlen("HTTP/1.1 200 OK\r\nContent-Length: 20000\r\n\r\n") + 20000; }
+        var r1 = _sandhi_http_do_impl_a(a, m1, url, 0, 0, 0, max1, 0, 3000, 3000, 0, pool, ctx);
         var idle1 = sandhi_http_pool_idle_count(pool);
         atomic_store(&_tc_al_idle, 1);
         var cend = clock_now_ms() + 3000;
@@ -4584,6 +4589,11 @@ fn test_tls_pooled_conn_closed_while_idle() {
             assert_eq(idle1, 1, "tls idle close: and its conn is pooled");
             assert_eq(_tc_body_is(r2, "ok"), 1, "tls idle close: the next request is answered too");
             assert_eq(n, 1, "tls idle close: on the same conn: a quiet idle conn is reused");
+        } elif (k == 5) {
+            assert_eq(sandhi_http_body_len(r1), 20000, "tls idle close: an answer ending at max_response_bytes is read whole");
+            assert_eq(idle1, 0, "tls idle close: its conn, whose TLS layer holds more, is not pooled");
+            assert_eq(_tc_body_is(r2, "ok2"), 1, "tls idle close: the next GET is not answered by what it held");
+            assert_eq(n, 2, "tls idle close: but on a new conn again");
         } elif (k == 4) {
             assert_eq(sandhi_http_err_kind(r1), SANDHI_OK, "tls idle close: a 20,000-byte answer is read");
             assert_eq(sandhi_http_body_len(r1), 20000, "tls idle close: all of it");
