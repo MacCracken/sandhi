@@ -2880,6 +2880,9 @@ fn test_session_cache_eviction_keeps_nothing() {
         sandhi_session_cache_store(&name, 0, 0, 0x5000 + i);
         i = i + 1;
     }
+    # The next stores are later on the cache's millisecond clock: among entries
+    # used in one millisecond the walk drops any, and 240 stores can fit in one.
+    sleep_ms(3);
     var b = alloc_used();
     var fl0 = _fl_arena_pos;
     while (i < 240) {
