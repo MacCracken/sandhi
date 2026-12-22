@@ -927,8 +927,8 @@ fn _sandhi_conn_arm_recv(conn, read_ms, deadline_ms): i64 {
 # socket has SO_RCVTIMEO, which a read under a deadline always has) is made
 # again with what is left of the timeout armed for the first, so neither the
 # deadline nor `read_ms` stretches. It failed the request or stream as CONNECT.
-# A TLS read is not made again: without a deadline the TLS layer fails it (-1,
-# CONNECT; a stdlib limit), and under one it waits on the socket itself.
+# Over TLS the TLS layer makes it again itself (cyrius 6.7.19; through 6.7.18
+# one with no deadline failed, CONNECT).
 #
 # 1.14.1 — a read the TLS layer refused (`_sandhi_conn_tls_refused`: the
 # peer's alert, a record that breaks TLS) is `0 - _SANDHI_RECV_TLS`, however

@@ -764,9 +764,8 @@ fn _sandhi_conn_send_all_dl(conn, buf, len, write_ms, deadline_ms, sent_cell): i
 # 1.14.1 — a plaintext write a signal interrupted before any byte went (EINTR:
 # a handler installed without SA_RESTART, and any handler while the socket has
 # SO_SNDTIMEO) is made again with what is left of `armed`, so neither the
-# deadline nor `write_ms` stretches. It failed the request as CONNECT. A TLS
-# write is not made again: without a deadline the TLS layer fails it (-1,
-# CONNECT; a stdlib limit), and under one it waits on the socket itself.
+# deadline nor `write_ms` stretches. It failed the request as CONNECT. Over
+# TLS the TLS layer makes it again itself (cyrius 6.7.19).
 #
 # 1.14.5 — a failed write is named as a failed read is
 # (`_sandhi_conn_io_verdict`): on a native TLS conn the TLS layer says whether

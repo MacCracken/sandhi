@@ -3329,11 +3329,8 @@ fn _tc_tls_eintr_server(arg) {
     return 0;
 }
 
-# R7-CLIENT-4: over TLS a read a signal interrupts is made again only under a
-# deadline, where the TLS layer waits on the socket itself; without one the
-# native TLS layer fails it, a stdlib limit the timeouts guide states. This
-# row holds the guide to its other half: an HTTPS GET under total_ms survives
-# a stop and continue while it waits for the answer.
+# R7-CLIENT-4: an HTTPS GET under total_ms survives a stop and continue of the
+# process while it waits for the answer.
 fn test_tls_eintr_total_ms() {
     if (_tc_tls_ready() == 0) { assert_eq(1, 1, "tls eintr: TLS or threads unavailable — skipped"); return 0; }
     var pid = _tc_stopper_start(1);
@@ -3859,12 +3856,11 @@ fn test_tls_handshake_refusal_is_tls() {
 
 #ifdef CYRIUS_TARGET_LINUX
 # R9-CLIENT-1 (timeouts.md, Signals): a stop and continue of the process while
-# the client's handshake reads, with read_ms set and no total_ms, fails the
-# handshake, the TLS layer taking the EINTR for a failed read: CONNECT, which
-# get_retry retries to OK on a second conn. Under total_ms the handshake waits
-# on the socket itself and survives it. The first two read TLS, and get_retry
-# stopped after one conn. The stopper is forked before each peer. Mutation: as
-# above, the first two rows fail.
+# the client's handshake reads does not fail it, with read_ms and no total_ms
+# or with one: the request is answered on its one conn, and get_retry needs no
+# second. Through cyrius 6.7.18 the TLS layer took the EINTR of a read with no
+# deadline for a failed one, and the first two were CONNECT (stdlib ask 10,
+# cyrius 6.7.19). The stopper is forked before each peer.
 fn test_tls_handshake_eintr() {
     if (_tc_tls_ready() == 0) {
         assert_eq(1, 1, "hs eintr: TLS, threads or the fixtures unavailable — skipped");
@@ -3891,11 +3887,11 @@ fn test_tls_handshake_eintr() {
         var n = _tc_hs_end(th);
         _tc_stopper_end(pid);
         if (k == 0) {
-            assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_CONNECT, "hs eintr: an interrupted handshake is CONNECT");
+            assert_eq(_tc_body_is(r, "ok"), 1, "hs eintr: an interrupted handshake goes on");
             assert_eq(n, 1, "hs eintr: on one conn");
         } elif (k == 1) {
-            assert_eq(_tc_body_is(r, "ok"), 1, "hs eintr: get_retry tries again and gets the answer");
-            assert_eq(n, 2, "hs eintr: on a second conn");
+            assert_eq(_tc_body_is(r, "ok"), 1, "hs eintr: get_retry gets the answer");
+            assert_eq(n, 1, "hs eintr: at its first attempt");
         } else {
             assert_eq(_tc_body_is(r, "ok"), 1, "hs eintr: under total_ms the handshake survives it");
             assert_eq(n, 1, "hs eintr: on its one conn");
