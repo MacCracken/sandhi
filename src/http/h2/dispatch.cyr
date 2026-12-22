@@ -366,6 +366,7 @@ fn _sandhi_h2_exchange_ex_a(a, h2c, method, url, user_headers, body, body_len, t
     store64(h2c + SANDHI_H2_CONN_OFF_EXCH_DEADLINE, 0);
     var doomed = 0;
     if (retire == 1) { doomed = _sandhi_h2_conn_detach_locked(h2c); }
+    else { _h2_conn_touch(h2c); }
     _h2_conn_release(h2c);
     if (doomed != 0) { sandhi_conn_close(doomed); }
     store64(info_cell, load64(&info));

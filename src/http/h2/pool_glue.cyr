@@ -27,6 +27,13 @@
 # to revive (`_sandhi_h2_pool_install`), and the take no longer waits for an
 # exchange that is finishing a stream on a conn after a graceful GOAWAY: that
 # exchange closes it when it ends (`_h2_conn_retire_unless_busy`).
+#
+# 1.14.11 — the pool's idle timeout applies: a conn no request has used for as
+# long is closed and passed over likewise, and once per idle timeout the take
+# closes every route's (`_h2_pool_reap`), as an HTTP/1.1 put does. Through
+# 1.14.10 only the HTTP/1.1 conns had one, so an h2 conn on a route no request
+# came back to kept its socket and its TLS memory until the pool was closed,
+# its server long gone or not.
 fn sandhi_http_pool_take_h2(pool, host, port, tls): i64 {
     if (pool == 0) { return 0; }
     var kb[296];
@@ -35,15 +42,72 @@ fn sandhi_http_pool_take_h2(pool, host, port, tls): i64 {
     var h2m = load64(pool + SANDHI_POOL_OFF_H2_MAP);
     if (h2m == 0) { return 0; }
     var victim = 0;
+    var stale = 0;
+    var now = clock_now_ms();
+    var idle_to = load64(pool + SANDHI_POOL_OFF_IDLE_TIMEOUT);
+    var doomed[128];
     _sandhi_pool_lock(pool);                 # 1.13.0
+    var due = _sandhi_pool_sweep_due(pool, now, idle_to);
+    var nd = _sandhi_pool_sweep(pool, now, idle_to, &doomed, 0);
     var h2c = map_get(h2m, key);
     if (h2c != 0 && _sandhi_h2_conn_retired(h2c) == 1) {
         if (load64(h2c + SANDHI_H2_CONN_OFF_DEAD) == 0) { victim = h2c; }
         h2c = 0;
+    } elif (h2c != 0 && load64(h2c + SANDHI_H2_CONN_OFF_IN_EXCH) == 0
+      && _h2_conn_stale(h2c, now, idle_to) == 1) {
+        stale = h2c;
+        h2c = 0;
     }
     _sandhi_pool_unlock(pool);
+    _sandhi_pool_close_doomed(&doomed, nd);
     if (victim != 0) { _h2_conn_retire_unless_busy(victim); }
+    if (stale != 0) { _h2_conn_retire_stale(stale, now, idle_to); }
+    if (due == 1) { _h2_pool_reap(pool, now); }
     return h2c;
+}
+
+# Close every h2 conn of the pool that no request has used for the idle
+# timeout, in batches of `_SANDHI_POOL_REAP_BATCH`, one lock hold each. Each
+# stays in its route, retired, for the route's next promotion to revive. A
+# conn an exchange took meanwhile is left alone. 1.14.11
+fn _h2_pool_reap(pool, now): i64 {
+    var h2m = load64(pool + SANDHI_POOL_OFF_H2_MAP);
+    if (h2m == 0) { return 0; }
+    var idle_to = load64(pool + SANDHI_POOL_OFF_IDLE_TIMEOUT);
+    var stale[128];
+    var slot = 0;
+    var walked = 0;
+    loop {
+        var n = 0;
+        _sandhi_pool_lock(pool);
+        var slots = map_entries(h2m);
+        var cap = map_cap(h2m);
+        # A map that grew between batches is walked again from its start.
+        if (slots != walked) {
+            slot = 0;
+            walked = slots;
+        }
+        while (slot < cap && n < _SANDHI_POOL_REAP_BATCH) {
+            var ep = slots + slot * 24;
+            if (load64(ep + 16) == 1) {
+                var c = load64(ep + 8);
+                if (c != 0 && load64(c + SANDHI_H2_CONN_OFF_IN_EXCH) == 0
+                  && _h2_conn_stale(c, now, idle_to) == 1) {
+                    store64(&stale + n * 8, c);
+                    n = n + 1;
+                }
+            }
+            slot = slot + 1;
+        }
+        _sandhi_pool_unlock(pool);
+        var j = 0;
+        while (j < n) {
+            _h2_conn_retire_stale(load64(&stale + j * 8), now, idle_to);
+            j = j + 1;
+        }
+        if (slot >= cap) { return 0; }
+    }
+    return 0;
 }
 
 # The key the h2 map `h2m` holds for the route `kb`: the record the pool made
@@ -174,6 +238,7 @@ fn sandhi_http_pool_put_h2(pool, host, port, tls, h2c): i64 {
     # The map keeps the key, so a new route's is copied from the pool's
     # allocator, under the lock (1.14.0; it was the global heap).
     _sandhi_pool_h2_close_fp = &sandhi_http_pool_close_h2_conns;
+    _sandhi_pool_h2_reap_fp = &_h2_pool_reap;
     _sandhi_pool_lock(pool);                 # 1.13.0
     var prior = map_get(h2m, &kb);
     var key = _h2_pool_entry_key(h2m, &kb);
@@ -187,6 +252,7 @@ fn sandhi_http_pool_put_h2(pool, host, port, tls, h2c): i64 {
     }
     var retire = 0;
     if (prior != 0 && prior != h2c && load64(prior + SANDHI_H2_CONN_OFF_DEAD) == 0) { retire = prior; }
+    _h2_conn_touch(h2c);
     map_set(h2m, key, h2c);
     if (keep == 1) { _h2_route_keep_spare(pool, key, prior); }
     _sandhi_pool_unlock(pool);
@@ -232,6 +298,7 @@ fn _sandhi_h2_pool_install(pool, host, port, tls, hs, conn): i64 {
     var prior = 0;
     var spare = 0;
     _sandhi_pool_h2_close_fp = &sandhi_http_pool_close_h2_conns;
+    _sandhi_pool_h2_reap_fp = &_h2_pool_reap;
     _sandhi_pool_lock(pool);
     var e = map_get(h2m, &kb);
     if (e != 0 && _sandhi_h2_conn_retired(e) == 0 && sandhi_h2_conn_underlying(e) != 0) {

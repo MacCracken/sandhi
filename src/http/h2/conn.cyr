@@ -10,7 +10,7 @@
 #   sandhi_h2_request  — HEADERS/DATA send (src/http/h2/request.cyr, Bite 5b)
 #   sandhi_h2_response — per-stream receive + decode (src/http/h2/response.cyr, Bite 5c)
 #
-# h2 connection struct (200 bytes; 144 through 1.14.0):
+# h2 connection struct (208 bytes; 144 through 1.14.0, 200 through 1.14.10):
 #   +0    conn                  (sandhi_conn ptr — owned by us once attached)
 #   +8    hpack_enc_table       (sandhi_hpack_table — outbound dynamic)
 #   +16   hpack_dec_table       (sandhi_hpack_table — inbound dynamic)
@@ -41,6 +41,8 @@
 #                                without timeouts of its own runs on; -1 = the socket's,
 #                                unknown to sandhi and untouched; 1.14.1)
 #   +192  own_write_ms          (int — the same for writes; 1.14.1)
+#   +200  last_used             (int — clock_now_ms() when an exchange last ended on it, or
+#                                a pool stored it; 1.14.11)
 #
 # Bite 5a of 0.8.0.
 #
@@ -81,8 +83,10 @@ enum SandhiH2ConnOff {
 const _SANDHI_H2_CONN_OFF_OWN_READ_MS  = 184;
 # The conn's own write timeout in ms, or -1 for its socket's, left alone.
 const _SANDHI_H2_CONN_OFF_OWN_WRITE_MS = 192;
+# When the conn was last used (clock_now_ms).
+const _SANDHI_H2_CONN_OFF_LAST_USED    = 200;
 
-var SANDHI_H2_CONN_STRUCT_SIZE = 200;
+var SANDHI_H2_CONN_STRUCT_SIZE = 208;
 
 # The magic of a conn built by sandhi_h2_conn_new_a.
 const _SANDHI_H2_CONN_MAGIC       = 0x5348324330303031;
@@ -163,6 +167,7 @@ fn sandhi_h2_conn_new_a(a, sandhi_conn_ptr): i64 {
     store64(c + SANDHI_H2_CONN_OFF_IN_EXCH, 0);
     store64(c + _SANDHI_H2_CONN_OFF_OWN_READ_MS, 0 - 1);
     store64(c + _SANDHI_H2_CONN_OFF_OWN_WRITE_MS, 0 - 1);
+    _h2_conn_touch(c);
     if (sandhi_conn_ptr != 0) { sock_set_nodelay(sandhi_conn_fd(sandhi_conn_ptr), 1); }
     return c;
 }
@@ -270,6 +275,34 @@ fn _sandhi_h2_conn_detach_locked(c): i64 {
     _hpack_table_clear(sandhi_h2_conn_enc_table(c));
     _hpack_table_clear(sandhi_h2_conn_dec_table(c));
     return u;
+}
+
+# Note that `c` was used now. 1.14.11
+fn _h2_conn_touch(c): i64 {
+    store64(c + _SANDHI_H2_CONN_OFF_LAST_USED, clock_now_ms());
+    return 0;
+}
+
+# 1 when `c` is live and no exchange has used it for `idle_to` ms. One that
+# holds it now may: the caller looks at the ticket. 1.14.11
+fn _h2_conn_stale(c, now, idle_to): bool {
+    if (load64(c + SANDHI_H2_CONN_OFF_DEAD) != 0) { return false; }
+    if (load64(c + SANDHI_H2_CONN_OFF_CONN) == 0) { return false; }
+    if (now - load64(c + _SANDHI_H2_CONN_OFF_LAST_USED) <= idle_to) { return false; }
+    return true;
+}
+
+# Retire and close `c` if it is stale and no exchange holds it (one that does
+# is using it). 1.14.11
+fn _h2_conn_retire_stale(c, now, idle_to): i64 {
+    if (atomic_cas(c + SANDHI_H2_CONN_OFF_IN_EXCH, 0, 1) == 0) { return 0; }
+    _sandhi_h2_conn_lock(c);
+    var u = 0;
+    if (_h2_conn_stale(c, now, idle_to) == 1) { u = _sandhi_h2_conn_detach_locked(c); }
+    atomic_store(c + SANDHI_H2_CONN_OFF_IN_EXCH, 0);
+    _sandhi_h2_conn_unlock(c);
+    if (u != 0) { sandhi_conn_close(u); }
+    return 0;
 }
 
 # Retire and close a conn no exchange is using, waiting for one in flight.
@@ -778,6 +811,7 @@ fn _h2_conn_adopt_locked(c, hs, conn): i64 {
     store64(c + _SANDHI_H2_CONN_OFF_OWN_WRITE_MS, owm);
     store64(c + SANDHI_H2_CONN_OFF_GOAWAY, 0);
     store64(c + SANDHI_H2_CONN_OFF_CONN, conn);
+    _h2_conn_touch(c);
     store64(c + SANDHI_H2_CONN_OFF_DEAD, 0);
     return c;
 }

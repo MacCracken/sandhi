@@ -2293,7 +2293,7 @@ fn test_h2_conn_has_mutex() {
     var a = arena_allocator(8192);
     var c = sandhi_h2_conn_new_a(a, 0);
     assert_neq(c, 0, "h2 conn: built");
-    assert_eq(SANDHI_H2_CONN_STRUCT_SIZE, 200, "h2 conn: struct 200 bytes");
+    assert_eq(SANDHI_H2_CONN_STRUCT_SIZE, 208, "h2 conn: struct 208 bytes (200 through 1.14.10)");
     assert_neq(load64(c + SANDHI_H2_CONN_OFF_MUTEX), 0, "h2 conn: owns a mutex");
     return 0;
 }

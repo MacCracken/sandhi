@@ -25,7 +25,8 @@
 #   - close drops every idle conn (calls sock_close + tls_close).
 #   - Stale conns are reaped wherever they sit (1.14.1): take and put
 #     close the route's stale ones, and once per idle timeout a put closes
-#     every route's (`_sandhi_pool_reap_stale`, `_sandhi_pool_sweep`).
+#     every route's (`_sandhi_pool_reap_stale`, `_sandhi_pool_sweep`), and
+#     the h2 conns no request has used for as long (1.14.11).
 #
 # Thread-safe since 1.13.0: each pool owns a mutex (lib/sync.cyr) held
 # around its map and vector work, so threads may share one pool. Every
@@ -44,8 +45,10 @@ enum SandhiPoolOff {
 }
 
 var SANDHI_POOL_STRUCT_SIZE      = 64;
-# The h2 glue's closer of a pool's h2 conns, once it has stored one.
+# The h2 glue's closer of a pool's h2 conns, and its reaper of the stale ones,
+# once it has stored one.
 var _sandhi_pool_h2_close_fp = 0;
+var _sandhi_pool_h2_reap_fp = 0;
 var SANDHI_POOL_DEFAULT_MAX_PER_HOST     = 8;
 var SANDHI_POOL_DEFAULT_IDLE_TIMEOUT_MS  = 90000;  # 90 s — Go default
 
@@ -93,8 +96,8 @@ fn sandhi_http_pool_new_a(a, max_per_host, idle_timeout_ms): i64 {
     store64(p + SANDHI_POOL_OFF_TOTAL_IDLE, 0);
     # h2 multiplex (Bite 6): one h2 conn per route. h2_map keys are
     # the same "host:port:tls" cstrs the 1.1 map uses; values are
-    # sandhi_h2_conn ptrs (not idle conn vecs — h2 is always
-    # active so last_used_ms isn't meaningful).
+    # sandhi_h2_conn ptrs, not idle conn vecs: the pool keeps a conn while
+    # requests use it, and it holds the time of its last use (1.14.11).
     store64(p + SANDHI_POOL_OFF_H2_MAP, mh2);
     store64(p + SANDHI_POOL_OFF_ALLOC, a);
     store64(p + SANDHI_POOL_OFF_SWEPT, clock_now_ms());
@@ -418,6 +421,13 @@ fn _sandhi_pool_reap_stale(pool, v, now, idle_to, doomed, nd): i64 {
     return nd + k;
 }
 
+# 1 when no sweep of every route has finished in the last idle timeout. The
+# caller holds the pool's lock.
+fn _sandhi_pool_sweep_due(pool, now, idle_to): bool {
+    if (now - load64(pool + SANDHI_POOL_OFF_SWEPT) < idle_to) { return false; }
+    return true;
+}
+
 # At most once per idle timeout, reap the stale conns of every route — the
 # routes no request comes back to included — into `doomed` as above, from
 # index `nd`; the new count. A full batch leaves the sweep due, so the next
@@ -426,7 +436,7 @@ fn _sandhi_pool_reap_stale(pool, v, now, idle_to, doomed, nd): i64 {
 # still uses comes back at its next put. A delete moves no other entry, so
 # the walk goes on over the same slots.
 fn _sandhi_pool_sweep(pool, now, idle_to, doomed, nd): i64 {
-    if (now - load64(pool + SANDHI_POOL_OFF_SWEPT) < idle_to) { return nd; }
+    if (_sandhi_pool_sweep_due(pool, now, idle_to) == 0) { return nd; }
     var m = load64(pool + SANDHI_POOL_OFF_MAP);
     var slots = map_entries(m);
     var cap = map_cap(m);
@@ -549,9 +559,11 @@ fn _sandhi_pool_put(pool, host, port, tls, conn): i64 {
             kept = 1;
         }
     }
+    var due = _sandhi_pool_sweep_due(pool, now, idle_to);
     nd = _sandhi_pool_sweep(pool, now, idle_to, &doomed, nd);
     _sandhi_pool_unlock(pool);
     _sandhi_pool_close_doomed(&doomed, nd);
+    if (due == 1 && _sandhi_pool_h2_reap_fp != 0) { fncall2(_sandhi_pool_h2_reap_fp, pool, now); }
     if (evicted != 0) { sandhi_conn_close(evicted); }
     # Allocator failure on the put path — drop the conn on the floor
     # rather than leaking it. Caller treats put as fire-and-forget,

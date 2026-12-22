@@ -79,11 +79,15 @@ leaks into the other. TLS-to-TLS-same-host-different-port is also its own route.
 - Server's `Connection` field lists `close` (also as one of several tokens, e.g.
   `keep-alive, close`).
 - HTTP/1.0 response without `Connection: keep-alive`, or a close-delimited body.
-- Server sent bytes past the end of the response (the conn is out of step).
+- Server sent bytes past the end of the response (the conn is out of step), held by the
+  TLS layer ones included (since 1.14.11).
 
 Idle conns past the idle timeout are closed wherever they sit in a route's list: a
 take or put on the route closes its stale ones, and once per idle timeout a put closes
-every route's, including routes no request comes back to (1.14.1).
+every route's, including routes no request comes back to (1.14.1). HTTP/2 conns too since
+1.14.11: one no request has used for the idle timeout is closed by the next `_auto` request
+on its route or, once per idle timeout, on any. Through 1.14.10 an h2 conn was kept until
+its server closed it and a request met that, or until the pool was closed.
 
 In all those cases, the conn is already closed by the time the response struct
 hands back to the caller — you don't have to do anything.
@@ -93,11 +97,11 @@ hands back to the caller — you don't have to do anything.
 - **The pool:** a 64-byte struct and two maps, from the pool's allocator (the `a` of
   `sandhi_http_pool_new_a`, the global heap for `sandhi_http_pool_new`). That allocator
   must outlive the pool and must not be reset while the pool is in use.
-- **Per route:** its key (from the pool's allocator) and a vector of conns (global heap),
-  about 150-300 bytes, kept for the pool's life even once the route is empty
-  (reclaiming it is roadmap 1.14.5). A close keeps them too, so a pool reused after
-  `sandhi_http_pool_close` does not make them again (since 1.14.1; through 1.14.0 each
-  close dropped them and the route's next put made new ones). An HTTP/2 route that an
+- **Per route:** its key and a list of conns, about 150-300 bytes in freelist blocks,
+  given back when the once-per-idle-timeout sweep finds the route empty (since 1.14.5;
+  before, they were kept for the pool's life). A close keeps them until that sweep, so a
+  pool reused after `sandhi_http_pool_close` does not make them again (since 1.14.1;
+  through 1.14.0 each close dropped them and the route's next put made new ones). An HTTP/2 route that an
   `_auto` promotion used also keeps a list of the connections the promotion built for it,
   about 150 bytes from the pool's allocator, made by its first promotion (since 1.14.1).
 - **Per idle conn:** a 64-byte conn record (`SANDHI_CONN_STRUCT_SIZE`; a freelist block
