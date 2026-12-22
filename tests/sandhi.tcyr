@@ -4880,18 +4880,18 @@ fn _test_unicast_send_synth_answer(dst, port): i64 {
 }
 
 fn test_discovery_local_qu_unicast() {
-    # 1.6.12: the QU resolver's two-socket fix, the default resolver's query on
-    # Windows since 1.14.6 (elsewhere a one-shot query from an ephemeral port,
-    # pinned in tests/discovery.tcyr, and there the RX is bound to the group, so
-    # this unicast-to-its-port shape no longer applies). A QU reply is UNICAST to
-    # the query's source port, so the RX is bound to that port (REUSEPORT) ALONGSIDE
+    # 1.6.12: the two-socket fix, for a query from 5353 whose answer is unicast to
+    # that port. The default resolver's query is one-shot since 1.14.6 (on Windows
+    # since 1.14.11; tests/discovery.tcyr), so the QM resolver alone has this
+    # setup, and only on Windows is its RX open to a unicast datagram (elsewhere it
+    # is bound to the group). The RX is bound to the port (REUSEPORT) ALONGSIDE
     # a TX also bound there + connected to the group — exactly the resolver's setup.
     # This proves the unconnected RX receives a unicast datagram to its port even
     # with the connected TX coexisting: the connect()-filter on the TX rejects the
     # reply (source != group), so it falls to RX. A regression to a single
     # connect()ed socket (the 1.5.4 bug) would drop the unicast reply → this fails.
     #ifndef CYRIUS_TARGET_WIN
-    assert_eq(1, 1, "qu: the QU query is Windows' only since 1.14.6 — skipped");
+    assert_eq(1, 1, "qu: only on Windows is the RX open to a unicast datagram — skipped");
     #endif
     #ifdef CYRIUS_TARGET_WIN
     var grp = 239 | (255 << 8) | (0 << 16) | (99 << 24);   # 239.255.0.99 (no real traffic)

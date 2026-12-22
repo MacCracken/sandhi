@@ -9,9 +9,9 @@
 #     repeating the query's ID and question (§6.7, §18.1); the ID is random and a
 #     reply must carry it. Nothing binds 5353, so a lookup never takes a datagram
 #     meant for the host's own responder (avahi-daemon, systemd-resolved), and two
-#     lookups at once each read their own reply. On Windows, whose lib/net has no
-#     sendto, it keeps the QU query of 1.6.12-1.14.5: the QU bit (§5.4) from a
-#     socket bound to 5353, read on a second, unconnected socket bound there too.
+#     lookups at once each read their own reply. On Windows since 1.14.11, when
+#     lib/net had a sendto there (cyrius 6.7.21); through 1.14.10 it kept the QU
+#     query of 1.6.12-1.14.5 (the QU bit, §5.4, from a socket bound to 5353).
 #   - Opt-in (QM — `sandhi_discovery_local_mc_resolver`, 1.5.5): a plain-IN query
 #     from 5353, for responders that multicast their answer to the group instead.
 #     Its receive socket is bound to the group address (1.14.6; INADDR_ANY on
@@ -19,7 +19,7 @@
 #     it: never a unicast one to this host's 5353, and every lookup bound there
 #     sees each multicast answer.
 #
-# A query that needs a socket bound to 5353 (QM, and QU on Windows) uses two
+# A query that needs a socket bound to 5353 (QM) uses two
 # sockets: the answer comes from the responder's own address, not the group's,
 # and a socket connected to the group drops it (Linux source filter: the 1.5.4
 # bug). The receive socket is unconnected and joined to the group; the send
@@ -494,18 +494,15 @@ fn _sandhi_local_query_2sock_a(a, name, qclass_hi, tx_port): i64 {
 # (0 = the kernel's default) with a multicast TTL of 255: the socket, or -1.
 # A send a signal interrupts is made again until `until_ms` (clock_now_ms
 # scale). The socket is left unconnected because the answer comes from the
-# responder's own address. The send is lib/syscalls' sendto, through the
-# stdlib's sockaddr layout (lib/net has no public sendto; on Windows and
-# agnos sys_sendto declines, and this returns -1).
+# responder's own address, so the send is lib/net's sock_sendto (1.14.11; it was
+# lib/syscalls' sendto, which declines on Windows). agnos declines it: -1.
 fn _sandhi_local_oneshot_open(group, port, iface, q, qlen, until_ms): i64 {
     var fd_tag, fd = udp_socket();
     if (is_err_result(fd_tag) == 1) { return 0 - 1; }
     net_set_multicast_ttl(fd, _SANDHI_MDNS_MC_TTL);
     if (iface != 0) { net_set_multicast_if(fd, iface); }
-    var sa[16];
-    _net_sa4_fill(&sa, group, port);
     loop {
-        var n = sys_sendto(fd, q, qlen, 0, &sa, 16);
+        var n = sock_sendto(fd, q, qlen, group, port);
         if (n == qlen) { return fd; }
         if (n != 0 - _SANDHI_RESOLVE_EINTR || clock_now_ms() >= until_ms) {
             sock_close(fd);
@@ -539,8 +536,8 @@ fn _sandhi_local_oneshot_at_a(a, name, group, port, iface): i64 {
 }
 
 # The default resolver's query, allocating scratch into `a`: the IPv4 address
-# or 0 on any failure / OOM. A one-shot query (above) since 1.14.6; on Windows
-# the QU query (the QU bit from 5353, two sockets), which it was from 1.6.12.
+# or 0 on any failure / OOM. A one-shot query (above) since 1.14.6, on Windows
+# since 1.14.11; from 1.6.12 the QU query (the QU bit from 5353, two sockets).
 #
 # 1.14.6 — the QU query bound two sockets to 5353 beside the host's responder.
 # With SO_REUSEADDR the kernel could deliver a unicast datagram meant for
@@ -549,12 +546,7 @@ fn _sandhi_local_oneshot_at_a(a, name, group, port, iface): i64 {
 # group on 5353, so the unicast answer reached one of them and the other
 # missed. A one-shot query's answer comes to its own ephemeral port.
 fn _sandhi_local_query_a(a, name): i64 {
-    #ifdef CYRIUS_TARGET_WIN
-    return _sandhi_local_query_2sock_a(a, name, 0x80, _SANDHI_MDNS_PORT);
-    #endif
-    #ifndef CYRIUS_TARGET_WIN
     return _sandhi_local_oneshot_at_a(a, name, _sandhi_local_group(), _SANDHI_MDNS_PORT, 0);
-    #endif
 }
 
 fn _sandhi_local_query(name): i64 {
@@ -589,8 +581,8 @@ fn _sandhi_local_lookup(ctx, name): i64 {
     return _sandhi_local_service_a(a, name, ip);
 }
 
-# Build the mDNS resolver backed by `a`: a one-shot query per lookup (QU on
-# Windows; see the module header), chained after which the QM resolver catches
+# Build the mDNS resolver backed by `a`: a one-shot query per lookup (see the
+# module header), chained after which the QM resolver catches
 # a responder that answers only by multicast. Both the resolver wrapper and
 # its ctx are allocated from `a`, and the lookup callback routes every
 # lookup's allocations (the query name and the returned service) there
@@ -608,10 +600,7 @@ fn sandhi_discovery_local_resolver(): i64 {
 }
 
 # 1 where the default resolver can query (Linux, macOS, Windows), 0 on AGNOS,
-# where it would always miss: its one-shot send (sendto) and the QU path's
-# multicast join both decline there (1.6.12 reported 0 for the join; 1.14.6
-# for the send). A port that cannot be bound at lookup time (Windows' QU) is
-# logged (see the module header), not reported here.
+# where it would always miss: its one-shot send (sock_sendto) declines there.
 fn sandhi_discovery_local_available(): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
     return 0;
@@ -627,8 +616,7 @@ fn sandhi_discovery_local_available(): i64 {
 # ================================================================
 
 # Multicast (QM) query: plain-IN ID=0 query (responder multicasts). Shares the
-# two-socket helper with the default QU path; since 1.14.1 its TX is bound to
-# 5353 as QU's is, so responders treat it as a multicast query rather than a
+# two-socket helper; since 1.14.1 its TX is bound to 5353 too, so responders treat it as a multicast query rather than a
 # legacy one answered by unicast to a closed port. Returns the IPv4 address or
 # 0 on miss / OOM / unsupported (AGNOS → rx_open -1).
 fn _sandhi_local_query_mc_a(a, name): i64 {
@@ -656,7 +644,7 @@ fn _sandhi_local_lookup_mc(ctx, name): i64 {
 # Opt-in multicast (QM) mDNS resolver (1.5.5). Same resolver/ctx shape — and
 # the same allocator contract — as `sandhi_discovery_local_resolver_a`, but the
 # lookup sends a plain-IN query and relies on the responder multicasting its
-# answer. Use this — or chain it after the default QU resolver — for
+# answer. Use this — or chain it after the default resolver — for
 # responders that only multicast. Returns 0 on OOM.
 fn sandhi_discovery_local_mc_resolver_a(a): i64 {
     var ctx = _sandhi_discovery_local_ctx_new_a(a);

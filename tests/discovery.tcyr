@@ -500,10 +500,47 @@ fn test_mdns_oneshot() {
 
 #ifdef CYRIUS_TARGET_WIN
 fn test_mdns_oneshot() {
-    assert_eq(1, 1, "mdns/oneshot: Windows keeps the QU query (no sendto in lib/net) — skipped");
+    assert_eq(1, 1, "mdns/oneshot: no recvfrom for the fake responder on Windows — skipped (test_mdns_oneshot_unicast)");
     return 0;
 }
 #endif
+
+# 1.14.11 — the one-shot query on every target the default resolver has,
+# Windows among them: it goes out whole from an ephemeral port, not 5353, and
+# the socket it went out on reads the answer sent to that port. To a unicast
+# responder on loopback, so it does not need the host to loop multicast back,
+# nor a recvfrom: the port is read off the query's own socket. Through 1.14.10
+# Windows could not send it (sys_sendto declines there: -1).
+fn test_mdns_oneshot_unicast() {
+    if (_t_pk == 0) { _t_pk = alloc(2048); }
+    var resp = _t_md_sock(15368);
+    if (resp < 0) { assert_eq(1, 1, "mdns/oneshot unicast: no UDP socket — skipped"); return 0; }
+    sock_set_recv_timeout(resp, 2, 0);
+    var q[512];
+    var l = _sandhi_local_build_query_cls(0x4321, "myservice.local", &q, 0x00);
+    var f = _sandhi_local_oneshot_open(_t_lo(), 15368, 0, &q, l, clock_now_ms() + 2000);
+    assert(f >= 0, "mdns/oneshot unicast: the query goes out");
+    if (f < 0) { sock_close(resp); return 0; }
+    var got[512];
+    var rt, n = sock_recv(resp, &got, 512);
+    if (is_err_result(rt) == 1) { n = 0; }
+    assert(n == l && memeq(&got, &q, l) == 1, "mdns/oneshot unicast: whole");
+    var sa[16];
+    var al[8];
+    store64(&al, 16);
+    var g = sys_getsockname(f, &sa, &al);
+    var port = (load8(&sa + 2) << 8) | load8(&sa + 3);
+    assert(g >= 0 && port != 5353 && port != 0, "mdns/oneshot unicast: from an ephemeral port, not 5353");
+    var an = _t_pk_head(0x4321, 0x84, 0x00, 1, 1, 0, 0);
+    an = _t_pk_q(an, "myservice.local");
+    an = _t_pk_a(an, "myservice.local", 1, 10, 1, 2, 3);
+    _t_udp_to(port, _t_pk, an);
+    assert_eq(_sandhi_local_recv_for_id_tmo(f, "myservice.local", 0x4321, 1000), _t_ip(10, 1, 2, 3),
+      "mdns/oneshot unicast: its answer comes to its own socket");
+    sock_close(f);
+    sock_close(resp);
+    return 0;
+}
 
 # ================================================================
 # Loopback HTTP stub (a daimon)
@@ -1220,6 +1257,7 @@ fn main() {
     test_mdns_rx_group_only();
     test_group("discovery/mdns/oneshot");
     test_mdns_oneshot();
+    test_mdns_oneshot_unicast();
     test_group("discovery/daimon/bounded");
     test_daimon_bounded();
     test_group("discovery/daimon/heap");
