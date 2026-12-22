@@ -3632,32 +3632,35 @@ fn _sandhi_server_pool_run_inline(sfd, fp, ctx, idle_ms, stop_ptr, opts): i64 {
 
 # ── A pooled start's records (1.14.7) ──
 
-# The header of a pooled start's records: { refs, peer table }.
+# The header of a pooled start's records: { refs, peer table, handoff channel }.
 enum SandhiPoolRecOff {
     SANDHI_POOL_REC_REFS  = 0;
     SANDHI_POOL_REC_PEERS = 8;
-    SANDHI_POOL_REC_SLOTS = 16;
+    SANDHI_POOL_REC_CHAN  = 16;
+    SANDHI_POOL_REC_SLOTS = 24;
 }
 
 # A pooled start's records, or 0 on OOM: one lib/freelist block holding a
 # reference count (1: the accept thread's), the peer table (0 until the start
-# sets one), `workers` start-up slots (zeroed: PENDING) and `workers` worker
-# arguments of `arg_size` bytes. The accept thread and each worker it starts
-# hold a reference, and whichever lets go last frees the block and its peer
-# table (`_sandhi_pool_rec_release`), so a stop waits for no worker: a worker
-# still serving keeps them until its connection ends.
+# sets one), the handoff channel `ch`, `workers` start-up slots (zeroed:
+# PENDING) and `workers` worker arguments of `arg_size` bytes. The accept
+# thread and each worker it starts hold a reference, and whichever lets go last
+# frees the block, its peer table and the channel (`_sandhi_pool_rec_release`),
+# so a stop waits for no worker: a worker still serving keeps them until its
+# connection ends.
 #
 # Through 1.14.6 the slots and arguments, the peer table and the accept state
 # came from the global heap, which has no free, at every start: 336 B a start
 # of a 4-worker pool, and 14,408 B with the per-peer cap at the defaults (128
-# workers, backlog 128). The handoff channel still does (lib/thread's
-# `chan_new`; stdlib ask 15).
-fn _sandhi_pool_rec_new(workers, arg_size): i64 {
+# workers, backlog 128). The channel was kept through 1.14.10 (1,120 B at the
+# default backlog): lib/thread has `chan_free` since cyrius 6.7.22.
+fn _sandhi_pool_rec_new(workers, arg_size, ch): i64 {
     var size = SANDHI_POOL_REC_SLOTS + workers * (8 + arg_size);
     var rec = fl_alloc(size);
     if (rec == 0) { return 0; }
     memset(rec, 0, size);
     store64(rec + SANDHI_POOL_REC_REFS, 1);
+    store64(rec + SANDHI_POOL_REC_CHAN, ch);
     return rec;
 }
 
@@ -3681,13 +3684,15 @@ fn _sandhi_pool_rec_hold(rec): i64 {
 }
 
 # Let go of a reference to the records `rec` (0: none). The last one frees
-# them and their peer table. A worker lets go as it exits, after its last use
-# of its slot, its argument and the peer table; the accept thread once it has
-# closed the channel, and once for each worker whose spawn failed.
+# them, their peer table and the handoff channel. A worker lets go as it exits,
+# after its last use of its slot, its argument, the peer table and the channel;
+# the accept thread once it has closed the channel, and once for each worker
+# whose spawn failed.
 fn _sandhi_pool_rec_release(rec): i64 {
     if (rec == 0) { return 0; }
     if (atomic_fetch_add(rec + SANDHI_POOL_REC_REFS, 0 - 1) != 1) { return 0; }
     _sandhi_peer_table_free(load64(rec + SANDHI_POOL_REC_PEERS));
+    chan_free(load64(rec + SANDHI_POOL_REC_CHAN));
     fl_free(rec);
     return 0;
 }
@@ -3972,9 +3977,9 @@ fn sandhi_server_run_pooled(addr, port, handler_fp, ctx, opts): i64 {
     # in one block, freed by whichever thread lets go of it last (see
     # `_sandhi_pool_rec_new`). Every way out below goes through
     # `_sandhi_server_pool_close`.
-    var rec = _sandhi_pool_rec_new(workers, SANDHI_POOL_WORKER_ARG_SIZE);
+    var rec = _sandhi_pool_rec_new(workers, SANDHI_POOL_WORKER_ARG_SIZE, ch);
     if (rec == 0) {
-        chan_close(ch);
+        chan_free(ch);                       # no worker has it yet
         sock_close(sfd);
         return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_ALLOC, 0);
     }
@@ -5019,9 +5024,9 @@ fn sandhi_server_run_pooled_tls(addr, port, handler_fp, ctx, opts): i64 {
     }
 
     # 1.14.7 — the start's records (see sandhi_server_run_pooled).
-    var rec = _sandhi_pool_rec_new(workers, SANDHI_POOL_TLS_WORKER_ARG_SIZE);
+    var rec = _sandhi_pool_rec_new(workers, SANDHI_POOL_TLS_WORKER_ARG_SIZE, ch);
     if (rec == 0) {
-        chan_close(ch);
+        chan_free(ch);                       # no worker has it yet
         sock_close(sfd);
         return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_ALLOC, 0);
     }
