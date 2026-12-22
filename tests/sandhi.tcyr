@@ -3792,6 +3792,43 @@ fn test_server_peer_addr() {
     return 0;
 }
 
+#ifdef CYRIUS_TARGET_LINUX
+# 1.14.11 — the peer of an AF_UNIX socket is unknown (0), as documented. A
+# client bound to a name (an abstract one here, so no file) read as an address
+# and a port made of the name's bytes, which a caller keying a rate limit on
+# the peer then used.
+fn test_server_peer_not_inet() {
+    var sa[32];
+    var ca[32];
+    memset(&sa, 0, 32);
+    memset(&ca, 0, 32);
+    store16(&sa, 1);
+    store16(&ca, 1);
+    memcpy(&sa + 3, "sandhi-peer-srv", 15);
+    memcpy(&ca + 3, "sandhi-peer-cli", 15);
+    var l = sys_socket(1, 1, 0);
+    if (l < 0 || sys_bind(l, &sa, 18) < 0 || sys_listen(l, 1) < 0) {
+        assert_eq(1, 1, "peer: AF_UNIX unavailable — skipped");
+        return 0;
+    }
+    var c = sys_socket(1, 1, 0);
+    var b = sys_bind(c, &ca, 18);
+    var k = sys_connect(c, &sa, 18);
+    var s = sys_accept4(l, 0, 0, 0);
+    assert(b == 0 && k == 0 && s >= 0, "peer: a named AF_UNIX client is connected (the setup holds)");
+    var out[16];
+    memset(&out, 0xAB, 16);
+    assert_eq(sandhi_server_peer_sockaddr(s, &out), 0, "peer: an AF_UNIX peer has no sockaddr_in");
+    assert_eq(load64(&out) | load64(&out + 8), 0, "peer: and leaves none of its own behind");
+    assert_eq(sandhi_server_peer_ip(s), 0, "peer: nor an address");
+    assert_eq(sandhi_server_peer_port(s), 0, "peer: nor a port");
+    sys_close(s);
+    sys_close(c);
+    sys_close(l);
+    return 0;
+}
+#endif
+
 fn test_server_ip4_str() {
     assert_streq(str_data(sandhi_server_ip4_str(0x0100007F)), "127.0.0.1", "ip4_str: loopback");
     assert_streq(str_data(sandhi_server_ip4_str(0x0100000A)), "10.0.0.1", "ip4_str: 10.0.0.1");
@@ -6786,6 +6823,9 @@ fn main() {
     test_server_request_budget_answers_408();
     test_server_peer_addr();
     test_server_ip4_str();
+    #ifdef CYRIUS_TARGET_LINUX
+    test_server_peer_not_inet();
+    #endif
 
     test_group("server/pool_parallel");
     test_server_pool_serves_in_parallel();

@@ -4256,6 +4256,10 @@ fn sandhi_server_conn_fd(conn): i64 {
 # Fill `out16` (>= 16 bytes, caller-owned) with the connected peer's sockaddr_in.
 # Returns 1 on success, 0 if unavailable (AGNOS, a closed/unconnected fd, or a
 # non-INET socket). The caller owns the buffer so this allocates nothing and is thread-safe.
+#
+# 1.14.11 — the family is looked at, and a buffer it does not answer for is zeroed.
+# Through 1.14.10 any socket getpeername succeeded on answered 1, so the peer of an
+# AF_UNIX one bound to a path had the path's bytes for an address and a port.
 fn sandhi_server_peer_sockaddr(fd, out16): i64 {
     if (fd < 0) { return 0; }
     #ifdef CYRIUS_TARGET_AGNOS
@@ -4266,6 +4270,17 @@ fn sandhi_server_peer_sockaddr(fd, out16): i64 {
     store32(&alen, 16);
     var r = sys_getpeername(fd, out16, &alen);
     if (r < 0) { return 0; }
+    # sa_family: 16 bits at +0, or on macOS the byte after sa_len.
+    #ifdef CYRIUS_TARGET_MACOS
+    var fam = load8(out16 + 1);
+    #endif
+    #ifndef CYRIUS_TARGET_MACOS
+    var fam = load16(out16);
+    #endif
+    if (fam != AF_INET) {
+        memset(out16, 0, 16);
+        return 0;
+    }
     return 1;
     #endif
 }
