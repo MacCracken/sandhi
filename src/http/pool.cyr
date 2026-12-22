@@ -910,10 +910,10 @@ fn _sandhi_conn_arm_recv(conn, read_ms, deadline_ms): i64 {
 
 # One read of up to `max` bytes under `deadline_ms`, armed as above: the bytes
 # read, 0 at EOF, or a failure: `0 - _SANDHI_RECV_TLS` for a read the TLS layer
-# refused (below), `0 - _SANDHI_EAGAIN` for a deadline already past, a timeout,
-# or a failed read that took the whole timeout armed for it (a TLS read reports
-# its socket's timeout as -1), else -1 (`_sandhi_conn_recv_err_kind` names the
-# kind). Shared by the buffered, streaming, download and h2 reads. 1.14.0
+# refused (below), `0 - _SANDHI_EAGAIN` for a deadline already past or a
+# timeout, else -1 (`_sandhi_conn_io_verdict`; `_sandhi_conn_recv_err_kind`
+# names the kind). Shared by the buffered, streaming, download and h2 reads.
+# 1.14.0
 #
 # 1.14.1 — over TLS a read is bounded as a whole by the deadline
 # (`_sandhi_conn_tls_bound`); the TLS layer then waits on the socket itself,
@@ -963,7 +963,7 @@ fn _sandhi_conn_recv_dl(conn, buf, max, read_ms, deadline_ms): i64 {
         _sandhi_conn_set_timeout_ms(sandhi_conn_fd(conn), read_ms, _SANDHI_SO_RCVTIMEO);
     }
     if (n >= 0 || n == 0 - _SANDHI_EAGAIN) { return n; }
-    return _sandhi_conn_io_verdict(conn, t0, armed, deadline_ms);
+    return _sandhi_conn_io_verdict(conn, t0, armed);
 }
 
 # The SANDHI_ERR_* kind of a failed read `n` from `_sandhi_conn_recv_dl`:

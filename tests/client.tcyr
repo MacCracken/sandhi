@@ -2177,9 +2177,7 @@ fn test_tls_upload_write_ms() {
     }
 
     # A peer that stops reading still ends the upload at write_ms, as a
-    # TIMEOUT: the TLS layer reports the expired SO_SNDTIMEO as a failed
-    # write, and the elapsed check in `_sandhi_conn_send_dl` reads it
-    # (dropping that check fails this row). The peer records whether it was
+    # TIMEOUT. The peer records whether it was
     # still holding when the call returned, which no clock bound can tell on a
     # slow or emulated target (encrypting the body there takes seconds).
     th = _tc_tls_start(24565, 2);
@@ -2306,11 +2304,11 @@ fn test_tls_slow_response_read_ms() {
 }
 
 # read_ms still ends a TLS read the peer is silent for, with no total_ms, as
-# a TIMEOUT (1.14.0's classification: the TLS layer reports an expired
-# SO_RCVTIMEO as a failed read). Under total_ms a dribbled record, never
-# silent for read_ms, still ends at total_ms. Mutations: dropping the elapsed
-# check in `_sandhi_conn_recv_dl` fails the first row; arming no TLS deadline
-# there, or now + read_ms, the second.
+# a TIMEOUT (1.14.0's classification). Under total_ms a dribbled record, never
+# silent for read_ms, still ends at total_ms. Mutations: reading
+# TLS_ERR_TIMEOUT as -1 in `_sandhi_conn_io_verdict` and the transport fails
+# the first row; arming no TLS deadline in `_sandhi_conn_recv_dl`, or now +
+# read_ms, the second.
 fn test_tls_read_timeouts() {
     if (_tc_tls_ready() == 0) {
         assert_eq(1, 1, "tls read timeouts: TLS, threads or the fixtures unavailable — skipped");
@@ -4319,8 +4317,7 @@ fn test_tls_socket_failure_is_connect() {
 # 400 ms (past read_ms 150, well inside total_ms 5,000) and closes with no
 # close_notify. Through 1.14.4 the elapsed check read that as TIMEOUT: the read
 # lasted its armed 150 ms, though under a TLS deadline SO_RCVTIMEO never
-# applies. With no deadline read_ms does end the read, and TIMEOUT is right
-# (the TLS layer cannot tell that apart from a dead socket: stdlib ask 9).
+# applies. With no deadline read_ms does end the read, and TIMEOUT is right.
 # Mutation: deciding by elapsed time under the deadline again
 # (`_sandhi_conn_io_verdict`) fails the first row.
 fn test_tls_socket_failure_under_deadline() {
@@ -4853,6 +4850,135 @@ fn test_put_delete_opts() {
     return 0;
 }
 
+# ================================================================
+# 1.14.11 — what cyrius 6.7.21 and 6.7.22's TLS layer can tell
+# ================================================================
+
+var _tc_n_lfd = 0 - 1;
+
+# One conn on `_tc_n_lfd`, by `arg`:
+#   0  read the ClientHello, and close 400 ms later
+#   1  take the request, send a 16 KiB record's header and a byte of it every
+#      100 ms for 600 ms, and close with no close_notify
+#   2  require a client certificate, refuse the client that has none, and
+#      close over its unread request: the alert, then a reset
+fn _tc_n_server(arg) {
+    if (fd_wait_ready(_tc_n_lfd, 0, 5000) != 1) { return 0; }
+    var at, c = sock_accept(_tc_n_lfd);
+    if (is_err_result(at) == 1) { return 0; }
+    if (arg == 0) {
+        _tc_hs_hello(c);
+        sleep_ms(400);
+        sock_close(c);
+        return 0;
+    }
+    _sandhi_conn_set_timeout_ms(c, 5000, _SANDHI_SO_RCVTIMEO);
+    if (arg == 2) {
+        var creds[32];
+        store64(&creds, _tc_tls_cert);
+        store64(&creds + 8, _tc_tls_cert_len);
+        store64(&creds + 16, _tc_tls_key);
+        store64(&creds + 24, _tc_tls_key_len);
+        _tc_al_mode = 0;
+        var ta = tls_accept_alloc(c, &creds, &_tc_al_hook, 0);
+        if (ta != 0) { tls_accept_complete(ta); }
+        fd_wait_ready(c, 0, 1000);
+        sleep_ms(50);
+        sock_close(c);
+        return 0;
+    }
+    var t = tls_accept(c, _tc_tls_cert, _tc_tls_cert_len, _tc_tls_key, _tc_tls_key_len);
+    if (t != 0) {
+        _tc_tls_take(t, 0, 0);
+        var hdr[8];
+        store8(&hdr, 23);
+        store8(&hdr + 1, 3);
+        store8(&hdr + 2, 3);
+        store8(&hdr + 3, 0x40);
+        store8(&hdr + 4, 0);
+        sock_send(c, &hdr, 5);
+        var k = 0;
+        while (k < 6) {
+            sleep_ms(100);
+            sock_send(c, &hdr, 1);
+            k = k + 1;
+        }
+    }
+    sock_close(c);
+    return 0;
+}
+
+# Listen on `port` and serve one conn as `mode`: the server's thread, or 0.
+fn _tc_n_start(port, mode) {
+    _tc_n_lfd = _tc_listen(port);
+    if (_tc_n_lfd < 0) { return 0; }
+    var th = thread_create(&_tc_n_server, mode);
+    if (th == 0) { sock_close(_tc_n_lfd); }
+    return th;
+}
+
+fn _tc_n_end(th) {
+    thread_join(th);
+    sock_close(_tc_n_lfd);
+    return 0;
+}
+
+# A TLS conn the peer closed is CONNECT, however long the call had lasted. k 0:
+# the peer closes 400 ms into the handshake, past write_ms 200 and inside
+# read_ms 3,000. k 1: it dribbles a record, never silent for read_ms 300, and
+# closes after 600 ms. Through 1.14.10 both read TIMEOUT: the TLS layer could
+# not tell an expired socket timeout from a dead socket (stdlib ask 9, cyrius
+# 6.7.21), so sandhi guessed by the time the call had lasted. Mutation:
+# guessing by elapsed time again in `_sandhi_conn_hs_err` fails k 0, in
+# `_sandhi_conn_io_verdict` k 1.
+fn test_tls_closed_late_is_connect() {
+    if (_tc_tls_ready() == 0) {
+        assert_eq(1, 1, "tls closed late: TLS, threads or the fixtures unavailable — skipped");
+        return 0;
+    }
+    var th = _tc_n_start(24630, 0);
+    if (th == 0) { assert_eq(1, 1, "tls closed late: loopback unavailable — skipped"); return 0; }
+    var t0 = clock_now_ms();
+    var r = sandhi_http_get_opts(_tc_https(24630), 0, _tc_tls_opts(3000, 200, 0));
+    var ms = clock_now_ms() - t0;
+    _tc_n_end(th);
+    assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_CONNECT, "tls closed late: a handshake closed past write_ms is CONNECT");
+    assert(ms >= 350, "tls closed late: at the close, not at write_ms (the setup holds)");
+    th = _tc_n_start(24631, 1);
+    if (th == 0) { return 0; }
+    r = sandhi_http_get_opts(_tc_https(24631), 0, _tc_tls_opts(300, 0, 0));
+    _tc_n_end(th);
+    assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_CONNECT, "tls closed late: a record dribbled past read_ms, then a close, is CONNECT");
+    return 0;
+}
+
+# A client-certificate refusal whose server resets the conn before the
+# request is all written is TLS: the TLS layer reads the alert that came
+# before the reset (stdlib ask 12, cyrius 6.7.22). It read CONNECT, which the
+# _retry verbs sent again. Windows drops the queued alert at the reset, so
+# there it stays CONNECT.
+fn test_tls_refusal_behind_reset() {
+    #ifdef CYRIUS_TARGET_WIN
+    assert_eq(1, 1, "tls refusal behind a reset: Windows drops the alert — skipped");
+    return 0;
+    #endif
+    #ifndef CYRIUS_TARGET_WIN
+    if (_tc_tls_ready() == 0) {
+        assert_eq(1, 1, "tls refusal behind a reset: TLS, threads or the fixtures unavailable — skipped");
+        return 0;
+    }
+    var th = _tc_n_start(24632, 2);
+    if (th == 0) { assert_eq(1, 1, "tls refusal behind a reset: loopback unavailable — skipped"); return 0; }
+    var n = 8388608;
+    var body = alloc(n);
+    memset(body, 120, n);
+    var r = sandhi_http_post_opts(_tc_https(24632), 0, body, n, _tc_tls_opts(3000, 3000, 0));
+    _tc_n_end(th);
+    assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_TLS, "tls refusal behind a reset: TLS, not CONNECT");
+    return 0;
+    #endif
+}
+
 fn main() {
     # Forked rows first, while no other thread exists.
     test_group("client/1141/location_oom_no_crash");
@@ -5051,6 +5177,11 @@ fn main() {
 
     test_group("client/1148/put_delete_opts");
     test_put_delete_opts();
+
+    test_group("client/11411/tls_closed_late_is_connect");
+    test_tls_closed_late_is_connect();
+    test_group("client/11411/tls_refusal_behind_reset");
+    test_tls_refusal_behind_reset();
 
     # 1.14.9: the download sink asks for at most 1 GiB per write (macOS refuses a count over INT_MAX; Windows
     # takes a 32-bit count, 2^32 wrapped to 0). cyrius issues/2026-12-11-fold-io-loops-pass-one-request-over-int-max.md.

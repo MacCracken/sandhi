@@ -539,12 +539,10 @@ enum SandhiConnOpenErr {
 # `_a` forms, sandhi_conn_open_with_policy) failed, or SANDHI_CONN_OPEN_OK:
 #   SANDHI_CONN_OPEN_CONNECT  no socket, or the connect failed; or the TLS
 #                             handshake failed because its socket did: the peer
-#                             closed or reset it, or a signal interrupted a read
-#                             or write of it (1.14.1);
-#   SANDHI_CONN_OPEN_TIMEOUT  connect_ms ran out; or the TLS handshake failed on
-#                             its socket after lasting at least read_ms or
-#                             write_ms, the sooner of the two: a peer that never
-#                             answered (1.14.1);
+#                             closed or reset it (1.14.1);
+#   SANDHI_CONN_OPEN_TIMEOUT  connect_ms ran out; or the TLS handshake waited
+#                             read_ms or write_ms on its socket: a peer that
+#                             never answered (1.14.1);
 #   SANDHI_CONN_OPEN_TLS      the TLS layer refused: the certificate, the name,
 #                             an alert, the protocol, the policy (a pin that does
 #                             not match, one the backend cannot enforce, a trust
@@ -887,7 +885,6 @@ fn sandhi_conn_open(addr, port, use_tls, sni_host): i64 {
 # -EAGAIN (-11 Linux, -35 Darwin), which sandhi_conn_recv/send pass up as
 # -_SANDHI_EAGAIN
 # so callers can distinguish "connection broke" from "deadline fired".
-# Not on a TLS conn: see sandhi_conn_recv for what a TLS timeout reads as.
 # They bound each recv / send of the TLS handshake too: on the native backend
 # a handshake one of them ends fails the open as SANDHI_CONN_OPEN_TIMEOUT
 # (1.14.1; it was _TLS, as it still is on libssl).
@@ -927,8 +924,6 @@ fn sandhi_conn_open_timed(addr, port, use_tls, sni_host, read_ms, write_ms): i64
 # the open-error classification ride it via the _sandhi_reqctx_*
 # helpers, so concurrent dispatches don't share those words.
 #
-# 1.14.1 — `read_ms` / `write_ms` also tell a TLS handshake that timed out
-# from one whose socket failed (`_sandhi_conn_hs_err`).
 fn _sandhi_conn_finalize_with_early_data_a(a, fd, use_tls, sni_host,
   read_ms, write_ms, early_data, early_data_len, ctx): i64 {
     if (read_ms > 0)  { _sandhi_conn_set_timeout_ms_a(a, fd, read_ms,  _SANDHI_SO_RCVTIMEO); }
@@ -937,9 +932,7 @@ fn _sandhi_conn_finalize_with_early_data_a(a, fd, use_tls, sni_host,
     if (use_tls != 1) {
         return _sandhi_conn_plain_wrap(fl_alloc(SANDHI_CONN_STRUCT_SIZE), fd, ctx);
     }
-    var op_ms = read_ms;
-    if (write_ms > 0 && (op_ms <= 0 || write_ms < op_ms)) { op_ms = write_ms; }
-    return _sandhi_conn_finalize_tls(fd, sni_host, op_ms, early_data, early_data_len, ctx);
+    return _sandhi_conn_finalize_tls(fd, sni_host, early_data, early_data_len, ctx);
 }
 
 # The plaintext half of the finalize: `pc` (a freelist block, or 0 when it
@@ -972,8 +965,7 @@ fn _sandhi_conn_tls_name_a(a, host): i64 {
     return out;
 }
 
-# The TLS half of the finalize, in a connection arena of its own. `op_ms` is
-# the sooner of the read and write timeouts armed on `fd` (<= 0: none).
+# The TLS half of the finalize, in a connection arena of its own.
 #
 # 1.14.1 — `sni_host` reaches the TLS layer (the server name, the certificate
 # check, the session cache key) without the trailing dot of a rooted name
@@ -983,7 +975,7 @@ fn _sandhi_conn_tls_name_a(a, host): i64 {
 # 1.14.1 — a failed handshake records what failed (`_sandhi_conn_hs_err`):
 # CONNECT or TIMEOUT when its socket did, TLS when the TLS layer refused. It
 # was TLS whatever failed (R9-CLIENT-1).
-fn _sandhi_conn_finalize_tls(fd, sni_host, op_ms, early_data, early_data_len, ctx): i64 {
+fn _sandhi_conn_finalize_tls(fd, sni_host, early_data, early_data_len, ctx): i64 {
     var tls_ctx = 0;
     var alpn_data = 0;
     var early_data_status = 0;  # TLS_EARLY_DATA_NOT_SENT
@@ -1073,9 +1065,8 @@ fn _sandhi_conn_finalize_tls(fd, sni_host, op_ms, early_data, early_data_len, ct
             tls_write_early_data(tls_ctx, early_data, early_data_len);
         }
     }
-    var t0 = clock_now_ms();
     if (tls_connect_complete(tls_ctx) != 1) {
-        var he = _sandhi_conn_hs_err(tls_ctx, backend, hs_dl, op_ms, t0);
+        var he = _sandhi_conn_hs_err(tls_ctx, backend);
         return _sandhi_conn_finalize_fail(fd, tls_ctx, rec, ctx, he);
     }
     if (hs_dl > 0) { tls_set_deadline(tls_ctx, 0); }
@@ -1113,20 +1104,13 @@ fn _sandhi_conn_finalize_fail(fd, tls_ctx, rec, ctx, err): i64 {
 }
 
 # The open error of a TLS handshake that failed on `tls_ctx`, read before the
-# ctx is closed. `backend` is the TLS backend the ctx was built on, `hs_dl`
-# the handshake's deadline (0: none), `op_ms` the sooner of the socket's read
-# and write timeouts (<= 0: none), `t0` when the handshake began
-# (clock_now_ms). 1.14.1
+# ctx is closed. `backend` is the TLS backend the ctx was built on. 1.14.1
 #
 # A failed native handshake is final, and every later tls_read answers with
 # the failure it recorded, without touching the socket:
-#   TLS_ERR_IO       its socket failed: the peer closed or reset it, a read or
-#                    write a signal interrupted, an expired SO_RCVTIMEO or
-#                    SO_SNDTIMEO. CONNECT; TIMEOUT when there is no deadline
-#                    and the handshake lasted `op_ms` (a TLS read or write
-#                    reports its socket's timeout as a failure: the elapsed
-#                    check `_sandhi_conn_recv_dl` makes);
-#   TLS_ERR_TIMEOUT  the deadline: TIMEOUT;
+#   TLS_ERR_IO       its socket failed, the peer closed or reset it: CONNECT;
+#   TLS_ERR_TIMEOUT  the deadline, or an expired SO_RCVTIMEO or SO_SNDTIMEO
+#                    (apart from TLS_ERR_IO since cyrius 6.7.21): TIMEOUT;
 #   anything else    the TLS layer refused (a certificate, the name, an alert,
 #                    the protocol, memory): TLS.
 # The deprecated libssl backend is not asked: a libssl handshake can fail
@@ -1134,17 +1118,16 @@ fn _sandhi_conn_finalize_fail(fd, tls_ctx, rec, ctx, err): i64 {
 #
 # Through 1.14.0 every failed handshake was TLS, which the _retry verbs do
 # not retry: a peer that never answered the ClientHello read TLS at read_ms,
-# not TIMEOUT, and a reset, or a signal, mid-handshake read TLS, not CONNECT
-# (R9-CLIENT-1).
-fn _sandhi_conn_hs_err(tls_ctx, backend, hs_dl, op_ms, t0): i64 {
+# not TIMEOUT, and a reset mid-handshake read TLS, not CONNECT (R9-CLIENT-1).
+# Through 1.14.10 an expired socket timeout was TLS_ERR_IO too, so one of
+# those was TIMEOUT once the handshake had lasted the sooner of read_ms and
+# write_ms: a slow handshake the peer then closed was one.
+fn _sandhi_conn_hs_err(tls_ctx, backend): i64 {
     #ifndef CYRIUS_TLS_LIBSSL
     if (backend == TLS_BACKEND_NATIVE) {
         var code = _sandhi_conn_tls_recorded(tls_ctx);
         if (code == TLS_ERR_TIMEOUT) { return SANDHI_CONN_OPEN_TIMEOUT; }
-        if (code == TLS_ERR_IO) {
-            if (hs_dl <= 0 && op_ms > 0 && clock_now_ms() - t0 >= op_ms) { return SANDHI_CONN_OPEN_TIMEOUT; }
-            return SANDHI_CONN_OPEN_CONNECT;
-        }
+        if (code == TLS_ERR_IO) { return SANDHI_CONN_OPEN_CONNECT; }
     }
     #endif
     return SANDHI_CONN_OPEN_TLS;
@@ -1202,27 +1185,26 @@ fn _sandhi_conn_tls_code(conn): i64 {
 
 # The sentinel for a read or write of `conn` that failed: begun at `t0`
 # (clock_now_ms) with `armed` ms on its socket's SO_RCVTIMEO / SO_SNDTIMEO (0:
-# none), under the request deadline `deadline_ms` (0: none).
+# none).
 #   `0 - _SANDHI_RECV_TLS`  the TLS layer refused: the peer's alert, a record
 #                           that breaks TLS, its own failure (OOM) — on a write
 #                           too since 1.14.5;
-#   `0 - _SANDHI_EAGAIN`    the deadline passed (TLS_ERR_TIMEOUT), or, where the
-#                           TLS layer cannot tell a timeout from a dead socket (no
-#                           deadline: an expired SO_*TIMEO is TLS_ERR_IO, stdlib
-#                           ask 9; a plaintext conn; libssl), the call lasted its
-#                           whole armed timeout;
+#   `0 - _SANDHI_EAGAIN`    the deadline or the socket's timeout passed
+#                           (TLS_ERR_TIMEOUT), or, on a plaintext conn and on
+#                           libssl, the call lasted its whole armed timeout;
 #   -1                      the socket failed (CONNECT).
-# 1.14.5 — under a TLS deadline the TLS layer waits on the socket itself and
-# SO_*TIMEO never fires, so a failure there is the TLS layer's to name. The
-# elapsed check alone answered TIMEOUT for a slow but live transfer that then
-# failed for another reason (a reset mid-upload, a close with no close_notify).
-fn _sandhi_conn_io_verdict(conn, t0, armed, deadline_ms): i64 {
+# A native TLS failure is the TLS layer's to name: under a deadline since
+# 1.14.5, and always since 1.14.11 (cyrius 6.7.21 reports an expired SO_*TIMEO
+# apart from a dead socket). The elapsed check answered TIMEOUT for a slow but
+# live transfer that then failed for another reason (a reset mid-upload, a
+# close with no close_notify).
+fn _sandhi_conn_io_verdict(conn, t0, armed): i64 {
     #ifndef CYRIUS_TLS_LIBSSL
     var code = _sandhi_conn_tls_code(conn);
     if (code < 0) {
         if (code == TLS_ERR_TIMEOUT) { return 0 - _SANDHI_EAGAIN; }
         if (code != TLS_ERR_IO) { return 0 - _SANDHI_RECV_TLS; }
-        if (deadline_ms > 0) { return 0 - 1; }
+        return 0 - 1;
     }
     #endif
     if (armed > 0 && clock_now_ms() - t0 >= armed) { return 0 - _SANDHI_EAGAIN; }
@@ -1451,8 +1433,8 @@ impl SandhiClientTransport for SandhiClientPlainConn {
 }
 
 # TLS: the lib/tls.cyr session over the socket. A read or write its deadline
-# ended (TLS_ERR_TIMEOUT) is `0 - _SANDHI_EAGAIN`, any other failure -1.
-# Close shuts the session, then the socket.
+# or its socket's timeout ended (TLS_ERR_TIMEOUT) is `0 - _SANDHI_EAGAIN`, any
+# other failure -1. Close shuts the session, then the socket.
 #
 # 1.14.1 — through 1.14.0 a TLS timeout could not be told from a failure (S3-09),
 # and tls_write's raw TLS_ERR_* passed through: TLS_ERR_OOM (-11) read as
@@ -1498,11 +1480,9 @@ fn _sandhi_conn_transport(conn): dyn SandhiClientTransport {
 # SANDHI_ERR_TIMEOUT. Any other negative is a CONNECT-class error.
 # Full write not guaranteed — caller loops on partial.
 #
-# On a TLS conn a timeout is `0 - _SANDHI_EAGAIN` only when a TLS deadline
-# ended the write (the client's own writes arm the request deadline,
-# `_sandhi_conn_tls_bound`): the TLS layer reports an expired SO_SNDTIMEO as a
-# failed write, -1. Either way the TLS session has failed and the conn is
-# done; close it. (1.14.1)
+# After a timeout on a TLS conn the TLS session has failed and the conn is
+# done; close it. (1.14.1) An expired SO_SNDTIMEO is `0 - _SANDHI_EAGAIN` there
+# too since cyrius 6.7.21; it was -1, as it still is on libssl.
 fn sandhi_conn_send(conn, buf, len): i64 {
     if (conn == 0) { return 0 - 1; }
     var t: dyn SandhiClientTransport = _sandhi_conn_transport(conn);
@@ -1511,8 +1491,7 @@ fn sandhi_conn_send(conn, buf, len): i64 {
 
 # Send a full cstr. Loops on partial writes. Returns 0 on success,
 # `0 - _SANDHI_EAGAIN` on send-timeout, -1 on any other failure. SO_SNDTIMEO
-# bounds each write, not the whole call; on a TLS conn its expiry is -1 (see
-# sandhi_conn_send). A plaintext write a signal interrupted before any byte
+# bounds each write, not the whole call. A plaintext write a signal interrupted before any byte
 # went (EINTR) is made again (1.14.1; it was -1) with the socket's whole
 # SO_SNDTIMEO, as TEMP_FAILURE_RETRY makes it: signals arriving faster than
 # that timeout hold the call until they stop. This helper cannot know the
@@ -1538,11 +1517,11 @@ fn sandhi_conn_send_all(conn, buf, len): i64 {
 # CONNECT-class.
 #
 # On a TLS conn SO_RCVTIMEO bounds each recv() inside a record read, not the
-# read, and the TLS layer reports its expiry as a failed read, -1. A TLS read
-# is bounded as a whole only by a TLS deadline, whose end is
-# `0 - _SANDHI_EAGAIN` (`sandhi_conn_recv_all_deadline` and the client's own
-# reads arm the request deadline as one). After either, the TLS session has
-# failed: every later read fails the same way, so close the conn. (1.14.1)
+# read; its expiry is `0 - _SANDHI_EAGAIN` too since cyrius 6.7.21 (it was -1,
+# as it still is on libssl). A TLS read is bounded as a whole only by a TLS
+# deadline (`sandhi_conn_recv_all_deadline` and the client's own reads arm the
+# request deadline as one). After either, the TLS session has failed: every
+# later read fails the same way, so close the conn. (1.14.1)
 fn sandhi_conn_recv(conn, buf, max): i64 {
     if (conn == 0) { return 0 - 1; }
     var t: dyn SandhiClientTransport = _sandhi_conn_transport(conn);
@@ -1553,8 +1532,6 @@ fn sandhi_conn_recv(conn, buf, max): i64 {
 # max reached. Returns total bytes read on success; `0 - _SANDHI_EAGAIN`
 # if read-timeout fires; `0 - 1` for any other error. Always null-
 # terminates buf at the returned length (buf must have room for max+1).
-# On a TLS conn an expired SO_RCVTIMEO is -1 (see sandhi_conn_recv); pass a
-# deadline to `sandhi_conn_recv_all_deadline` to have it bound and reported.
 # SO_RCVTIMEO bounds each recv, not the drain. A plaintext recv a signal
 # interrupts is made again with the socket's whole timeout; on a TLS conn the
 # interruption fails the drain (-1) and the session (see

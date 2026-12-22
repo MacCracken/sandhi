@@ -757,9 +757,8 @@ fn _sandhi_conn_send_all_dl(conn, buf, len, write_ms, deadline_ms, sent_cell): i
 
 # One write of up to `len` bytes for `_sandhi_conn_send_all_dl`, the socket
 # armed for `armed` ms (0 = none) and, over TLS, the write bounded as a whole
-# by `deadline_ms`: what `sandhi_conn_send` returns, except that a failed
-# write that took the whole of `armed` is `0 - _SANDHI_EAGAIN` (a TLS write
-# reports an expired SO_SNDTIMEO as -1).
+# by `deadline_ms`: what `sandhi_conn_send` returns, a failed write named by
+# `_sandhi_conn_io_verdict`.
 #
 # 1.14.1 — a plaintext write a signal interrupted before any byte went (EINTR:
 # a handler installed without SA_RESTART, and any handler while the socket has
@@ -770,9 +769,10 @@ fn _sandhi_conn_send_all_dl(conn, buf, len, write_ms, deadline_ms, sent_cell): i
 # 1.14.5 — a failed write is named as a failed read is
 # (`_sandhi_conn_io_verdict`): on a native TLS conn the TLS layer says whether
 # it was the deadline (TIMEOUT), the socket (CONNECT) or the TLS layer itself
-# (an OOM: TLS; it read CONNECT). A refusal by the server still cannot reach a
-# write: an alert the server sent before resetting the conn under the write
-# is never read, so that stays CONNECT (stdlib ask 12).
+# (an OOM: TLS; it read CONNECT). A refusal by the server that resets the conn
+# under the write is TLS too: the TLS layer reads the alert that came first
+# (cyrius 6.7.22; it read CONNECT). Windows drops that alert at the reset, so
+# there it stays CONNECT.
 fn _sandhi_conn_send_dl(conn, buf, len, armed, write_ms, deadline_ms): i64 {
     var t0 = clock_now_ms();
     var n = 0;
@@ -797,7 +797,7 @@ fn _sandhi_conn_send_dl(conn, buf, len, armed, write_ms, deadline_ms): i64 {
     if (cut == 1 && deadline_ms <= 0) {
         _sandhi_conn_set_timeout_ms(sandhi_conn_fd(conn), write_ms, _SANDHI_SO_SNDTIMEO);
     }
-    if (n < 0 && n != 0 - _SANDHI_EAGAIN) { return _sandhi_conn_io_verdict(conn, t0, armed, deadline_ms); }
+    if (n < 0 && n != 0 - _SANDHI_EAGAIN) { return _sandhi_conn_io_verdict(conn, t0, armed); }
     if (n == 0 && armed > 0 && clock_now_ms() - t0 >= armed) { return 0 - _SANDHI_EAGAIN; }
     return n;
 }
