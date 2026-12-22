@@ -14,6 +14,8 @@ Post-fold, none of this reaches a consumer until a cyrius release re-vendors `li
 `dist/sandhi.cyr`.
 
 **Visible to a consumer:**
+- **An `https://` request after `alloc_reset()`, or after the reset of an `alloc_push` scope an earlier one ran in,
+  works.** It crashed, hung past `total_ms`, or wrote over the program's memory.
 - **`read_ms` ends a silent HTTPS server with `total_ms` set too.** Through 1.14.10 a TLS deadline was all the TLS
   layer took, so `read_ms` did nothing over HTTPS once `total_ms` was set and a silent server held the request, stream,
   download or h2 exchange until `total_ms`. **A caller with a short `read_ms` and a long `total_ms` will see
@@ -40,8 +42,9 @@ Post-fold, none of this reaches a consumer until a cyrius release re-vendors `li
 
 ### Changed
 
-- **Pin: cyrius 6.7.18 → 6.8.0** (`cyrius.lock` relocked, 78 files; sigil 3.14.10, sakshi 2.7.1). The suites ran on it before any source change: 5,555 of 5,559 passed, and the four that did not
-  pinned stdlib limits 6.7.19 and 6.7.22 lifted.
+- **Pin: cyrius 6.7.18 → 6.8.0** (`cyrius.lock` relocked, 78 files; sigil 3.14.10, sakshi 2.7.1). The suites
+  ran on it before any source change: 5,555 of 5,559 passed, and the four that did not pinned stdlib limits 6.7.19 and
+  6.7.22 lifted.
 - **The sixteen stdlib asks of the 1.14.1 audit are closed**: all shipped in cyrius 6.7.19 – 6.7.22. Ten are adopted
   (below), five need no change, and one, an arena that gives its memory back, is not adopted: `arena_free` keeps about
   57 – 96 B an arena where sandhi's idle list keeps nothing. Each outcome is in
@@ -54,6 +57,12 @@ Post-fold, none of this reaches a consumer until a cyrius release re-vendors `li
 
 ### Fixed
 
+- **http, server: nothing sandhi keeps for the life of the process is memory the program can be given again** (filed by
+  yantra's 1.3.3 review, 2026-12-22). The arena lists of TLS connections and serve loops, their mutexes, the ALPN list,
+  the HPACK tables, the session cache's map and the RPC policy table were `alloc()` blocks held by globals, and
+  `alloc_reset()` or a dropped `alloc_push` scope re-issued them. They are freelist blocks now; once a thread has
+  started the arenas are global heap memory, and the lists are forgotten when a reset has run. One limit: inside
+  sixteen nested scopes `alloc_push` refuses, and a new arena is still the scope's.
 - **http: `read_ms` bounds a TLS peer's silence under `total_ms`**, in the handshake too (`tls_set_idle_timeout`, ask 6).
   With no `total_ms` it replaces SO_RCVTIMEO there, which signals faster than `read_ms` could stretch.
 - **http: a native TLS failure is named by the TLS layer, never by elapsed time** (ask 9). With no deadline sandhi
@@ -107,17 +116,17 @@ Post-fold, none of this reaches a consumer until a cyrius release re-vendors `li
 
 ### Verification
 
-- **5,681 assertions** on Linux, all passing: sandhi 1,137, h2 1,798, alloc 631, rpc 500, server 305, client 707,
+- **5,692 assertions** on Linux, all passing: sandhi 1,137, h2 1,798, alloc 639, rpc 500, server 305, client 710,
   h2_live 260, stream 265, discovery 77, raw include 1. Each fix's rows were run on the unfixed source and fail there; the
-  new rows name their mutations. Real hosts, cross-built with 6.8.0: macOS arm64 and Intel 5,632 each, aarch64 Linux
-  (Raspberry Pi) 5,680; Windows 11 server, client, h2_live, stream and discovery; under wine 5,562. All passing.
+  new rows name their mutations. Real hosts, cross-built with 6.8.0: macOS arm64 and Intel 5,643 each, aarch64 Linux
+  (Raspberry Pi) 5,691; Windows 11 alloc, server, client, h2_live, stream and discovery; under wine 5,573. All passing.
 - The SSE watch was compared with the one it replaces over 60,000 random bodies (6.4 M reads): the same answers.
   2,100 requests to `run_async` with 8 clients stalled: all 200, no heap, freelist or descriptor growth, plain and with the
   poisoning allocators.
 - `cyrius fuzz` 15/15, plain and `--poison=ab`; `programs-compile-check` (36 programs), `surface-link-check`
-  (1,354 fns), lint (CI's allowlist), fmt and vet clean; the smoke builds (DCE, libssl, aarch64, Windows, agnos) pass.
+  (1,364 fns), lint (CI's allowlist), fmt and vet clean; the smoke builds (DCE, libssl, aarch64, Windows, agnos) pass.
 - All five dist bundles regenerated with `cyrius distlib --all` (a second run changes nothing). `.deps`: `io` leaves the
-  `rpc` and `discovery` profiles; the others list the same leaves.
+  `rpc` and `discovery` profiles; the others list the same leaves in another order.
 
 ## [1.14.10] — 2026-12-14
 
