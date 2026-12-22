@@ -2195,10 +2195,12 @@ fn test_r3s1_tls_slow_handshake() {
     return 0;
 }
 
-# R3-SERVER-1: a peer that stops inside a TLS record is bounded by request_ms
-# (2 s here), as a plaintext peer dribbling a request is, not by idle_ms
-# (500 ms) and not left to hang. Mutation: arming now + idle_ms for the read
-# again drops it at ~0.5 s.
+# R3-SERVER-1: a peer that stops inside a TLS record (k 0), or after the
+# handshake's first bytes (k 1), is dropped at idle_ms (500 ms here), as a
+# silent one is. Through 1.14.10 it held its worker for all of request_ms (2 s):
+# the session had a deadline and no idle timeout (stdlib ask 6, cyrius 6.7.22).
+# Mutation: no `tls_set_idle_timeout` in `_sandhi_server_tls_handshake_ci`
+# drops both at 2 s.
 fn test_r3s1_tls_mid_record_stall() {
     if (_sv_loopback() == 0) { assert_eq(1, 1, "R3-SERVER-1 stall: no loopback — skipped"); return 0; }
     var o = _sv_tls_opts();
@@ -2208,6 +2210,26 @@ fn test_r3s1_tls_mid_record_stall() {
     sandhi_server_options_request_ms(o, 2000);
     var s = _sv_start(4, 26203, &_sv_ok_handler_c, 0, o);
     if (s == 0) { assert_eq(1, 1, "R3-SERVER-1 stall: no concurrent threads — skipped"); return 0; }
+    # k 1 first: a handshake record's header and nothing more.
+    var hc = _sv_connect(26203);
+    var hms = 0 - 1;
+    if (hc >= 0) {
+        var hh[8];
+        store8(&hh, 22);
+        store8(&hh + 1, 3);
+        store8(&hh + 2, 1);
+        store8(&hh + 3, 1);
+        store8(&hh + 4, 0);
+        var h0 = clock_now_ms();
+        sock_send_all(hc, &hh, 5);
+        _sandhi_conn_set_timeout_ms(hc, 6000, _SANDHI_SO_RCVTIMEO);
+        var hb[16];
+        sock_recv(hc, &hb, 16);
+        hms = clock_now_ms() - h0;
+        sock_close(hc);
+    }
+    assert_gte(hms, 400, "R3-SERVER-1 stall: a peer stopped inside the handshake is given idle_ms");
+    assert_lt(hms, 1500, "R3-SERVER-1 stall: and dropped then too");
     var ms = 0 - 1;
     var rb = 0 - 99;
     var t0 = clock_now_ms();
@@ -2232,9 +2254,9 @@ fn test_r3s1_tls_mid_record_stall() {
     }
     _sv_stop(s);
     assert_neq(conn, 0, "R3-SERVER-1 stall: a TLS client completes its handshake");
-    assert_gte(ms, 1500, "R3-SERVER-1 stall: a peer stopped inside a record is not dropped at idle_ms (500 ms)");
-    assert_lt(ms, 4000, "R3-SERVER-1 stall: it is dropped at request_ms (2 s)");
-    # R5 side note (the guide's wording): the budget ran out inside a TLS read,
+    assert_gte(ms, 400, "R3-SERVER-1 stall: a peer stopped inside a record is given idle_ms (500 ms)");
+    assert_lt(ms, 1500, "R3-SERVER-1 stall: and dropped then, not at request_ms (2 s)");
+    # R5 side note (the guide's wording): the wait ran out inside a TLS read,
     # which failed the session, so the close sends no close_notify: the client
     # reads the end of the stream as truncation.
     assert_eq(rb, TLS_ERR_IO, "R3-SERVER-1 stall: and closed with no close_notify (the read failed the session)");

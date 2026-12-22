@@ -4431,10 +4431,11 @@ fn _sandhi_server_tls_recv_request(ctx, fd, buf, max): i64 {
 # `idle_ms`, bounds each recv as through 1.14.0). With a budget, before each
 # read the socket `fd` is waited for as a plaintext read waits
 # (`_sandhi_server_wait_request_i`): silence past `idle_ms` (0 = no such bound)
-# is a timeout, and only the budget is armed on the session for the read
-# itself, so a slow record that keeps arriving is bounded by the budget alone.
-# A wait error other than EINTR (agnos has no poll) goes on to the read, under
-# the budget alone.
+# is a timeout, and the read itself runs under the budget and the idle timeout
+# the handshake put on the session, so a slow record that keeps arriving is
+# bounded by the budget alone, and one that stops by `idle_ms` (1.14.11). A
+# wait error other than EINTR (agnos has no poll) goes on to the read, under
+# the same two.
 #
 # 1.14.1 — idle_ms bounds a silent HTTPS peer, as it has bounded a plaintext
 # one since 1.14.0. With a request budget the session's deadline was the
@@ -4640,7 +4641,8 @@ fn _sandhi_server_tls_handshake_a(a, fd, cert, cert_len, key, key_len, deadline_
 # peer's first byte is waited for as a request read waits for its next one
 # (`_sandhi_server_wait_request_i`): 0 when it is silent for `idle_ms` (0 = no
 # such bound) or past the budget. The rest of the handshake is bounded by the
-# budget alone.
+# budget, and by `idle_ms` with no byte moving (1.14.11), which stays on the
+# session for the request's reads.
 #
 # 1.14.1 — with a request budget the handshake's only bound was the budget: the
 # native stack polls each read until the session's deadline, which the socket's
@@ -4649,6 +4651,11 @@ fn _sandhi_server_tls_handshake_a(a, fd, cert, cert_len, key, key_len, deadline_
 # Arming now + idle_ms as the session's deadline instead (tried during the
 # 1.14.1 review) would fail a handshake that takes longer than idle_ms however
 # steadily its bytes come.
+#
+# 1.14.11 — a peer that stopped after the handshake's first byte, or inside a
+# record of the request, still held the server for all of `request_ms`: the
+# session has an idle timeout beside its deadline now (`tls_set_idle_timeout`,
+# cyrius 6.7.22; stdlib ask 6), which starts again whenever bytes move.
 fn _sandhi_server_tls_handshake_ci(a, fd, creds, deadline_ms, idle_ms): i64 {
     if (_sandhi_server_wait_request_i(fd, deadline_ms, idle_ms) == 0) { return 0; }
     var wire = _sandhi_alpn_wire_get();
@@ -4659,6 +4666,7 @@ fn _sandhi_server_tls_handshake_ci(a, fd, creds, deadline_ms, idle_ms): i64 {
     var shim = tls_accept_alloc_in(a, fd, creds, &_sandhi_alpn_hook, &hook_ctx);
     if (shim == 0) { return 0; }
     if (deadline_ms > 0) { tls_set_deadline(shim, deadline_ms * 1000000); }
+    if (idle_ms > 0) { tls_set_idle_timeout(shim, idle_ms); }
     if (tls_accept_complete(shim) != 1) { tls_close(shim); return 0; }
     return shim;
 }
@@ -4685,8 +4693,10 @@ fn _sandhi_server_tls_serve_one_m(a, handler_fp, ctx, shim, fd, reqbuf, max_req,
     var n = _sandhi_server_tls_recv_request_di(shim, fd, reqbuf, max_req, deadline_ms, idle_ms);
     # 1.10.7 — the budget covers reading the request, not writing the answer:
     # clear it so a handler streaming a large response to a slow reader is not
-    # cut off. A request that timed out is closed without an answer.
+    # cut off, and the idle timeout with it. A request that timed out is closed
+    # without an answer.
     if (deadline_ms > 0) { tls_set_deadline(shim, 0); }
+    if (idle_ms > 0) { tls_set_idle_timeout(shim, 0); }
     # 1.9.4 — same refusal contract as the plaintext loops. 1.9.6 — every
     # refusal response is built through `a`, the caller's per-connection arena,
     # which both TLS loops already reset_via per conn. The bare `_c` wrappers

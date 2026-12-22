@@ -273,8 +273,9 @@ Since 1.14.1:
   the server waits at most `idle_ms` for the handshake's first byte, and before each read of
   the request for its next bytes. Before, a silent HTTPS peer held a pooled worker for all
   of `request_ms`. A peer that keeps sending, however slowly, is bounded by `request_ms`
-  alone, and so is one that stops in the middle of a TLS record or of the handshake. On
-  agnos, which has no poll, `request_ms` is the only bound over TLS.
+  alone. Since 1.14.11 one that stops in the middle of a TLS record or of the handshake is
+  dropped after `idle_ms` too (through 1.14.10 it held the worker for `request_ms`), and so
+  is a silent one on agnos, which has no poll.
 - **A refusal's drain is bounded.** After a 413, 400 or 501 the server reads and discards
   what the client is still sending, so the client can read the answer. That drain now
   ends after 1 s in total (and 1 MiB); a peer dribbling a byte every 90 ms held it for
