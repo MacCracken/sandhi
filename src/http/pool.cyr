@@ -583,6 +583,32 @@ fn _sandhi_pool_put(pool, host, port, tls, conn): i64 {
     return 0;
 }
 
+# Give `conn` back to `pool` after an answer of `status`, or close it: the one rule
+# for the buffered verbs and the streams. It goes back only after a 2xx or 3xx, when
+# `must_close` is 0 (the answer was read to its end, nothing came past it, and the
+# server keeps the conn), and when its TLS layer holds nothing past the answer
+# (1.14.11). Any other conn is closed. 1.14.12 — was in the buffered exchange alone.
+fn _sandhi_pool_settle(pool, host, port, tls, conn, status, must_close): i64 {
+    if (must_close == 0 && status >= 200 && status < 400 && _sandhi_conn_tls_held(conn) == 0) {
+        return _sandhi_pool_put(pool, host, port, tls, conn);
+    }
+    return sandhi_conn_close(conn);
+}
+
+# 1 when a request that failed goes out once more, on a new conn: the one rule for the
+# buffered verbs and the streams. Its conn was the pool's (`reused`), no byte of an
+# answer had come (`got`), and either its method is idempotent (`retry_ok`) or none of
+# it was written (`sent`). `n` is how it failed: 0 (the peer closed the conn), -1 (the
+# socket) or `0 - _SANDHI_RECV_TLS` (the TLS layer refused; 1.14.1, R11-TLS-1). Never
+# after a timeout, whose request the server may still be working on, nor for want of
+# memory. 1.14.12 — was in the buffered exchange alone.
+fn _sandhi_pool_resend_ok(reused, n, sent, got, retry_ok): bool {
+    if (reused != 1 || got != 0) { return false; }
+    if (n != 0 && n != 0 - 1 && n != 0 - _SANDHI_RECV_TLS) { return false; }
+    if (retry_ok == 1 || sent == 0) { return true; }
+    return false;
+}
+
 # ================================================================
 # Framing-aware response read for keep-alive
 # ================================================================

@@ -9,7 +9,7 @@
 # bytes until the buffer is complete) is the caller's concern — the
 # client does that via sandhi_conn_recv_all.
 #
-# Struct layout (48 bytes):
+# Struct layout (56 bytes; 48 through 1.14.11):
 #   +0   status      (int: 100..599, or 0 if unparseable)
 #   +8   body_ptr    (ptr: alloc-owned; null-terminated for convenience)
 #   +16  body_len    (int: decoded body length)
@@ -22,6 +22,9 @@
 #                    needs to surface "CL+TE both present" / "chunked
 #                    truncated" / "redirect strip" reasons — doesn't
 #                    break ABI.)
+#   +48  err_reused  (int: 1 when the request failed on a connection taken
+#                    from a pool before any byte of an answer, else 0; a
+#                    stream result keeps the same word there. 1.14.12)
 #
 # NOTE (2026-04-24): the body-framing logic is split into
 # `_sandhi_resp_frame` because under a heavier local count in
@@ -46,15 +49,16 @@ enum SandhiRespOff {
     SANDHI_RESP_OFF_HEADERS   = 24;
     SANDHI_RESP_OFF_ERR_KIND  = 32;
     SANDHI_RESP_OFF_ERR_MSG   = 40;
+    SANDHI_RESP_OFF_ERR_REUSED = 48;
 }
 
-var SANDHI_RESP_STRUCT_SIZE = 48;
+var SANDHI_RESP_STRUCT_SIZE = 56;
 
 # Public accessors. Same rationale as URL accessors — lets us reshape
 # the struct without churning call sites.
 # 1.9.12 P1 — every accessor answers for `r == 0`.
 #
-# `_sandhi_resp_new_a` returns 0 when the allocator cannot fit the 48-byte
+# `_sandhi_resp_new_a` returns 0 when the allocator cannot fit the 56-byte
 # struct, and `_sandhi_resp_err_a` is built ON it — so the REFUSAL path returns
 # 0 under exactly the arena exhaustion it exists to report. 46 construction
 # sites across src/ can hand a caller that 0.
@@ -77,6 +81,23 @@ fn sandhi_http_err_kind(r): i64 {
 }
 fn sandhi_http_err_message(r): i64 { if (r == 0) { return 0; } return load64(r + SANDHI_RESP_OFF_ERR_MSG); }
 
+# 1 when the request behind `r` failed on a reused connection (one its pool handed
+# out, HTTP/1.1 or h2) and no byte of an answer had come; else 0, and 0 for a 0 `r`.
+# `r` is a response or a stream result: both answer.
+#
+# It tells a POST that met a connection the server had closed from one that failed on
+# a new connection. Neither is sent again: whether the server had acted on it is not
+# known. The error kind says how it failed, a timeout included. A request that was sent
+# again on a new connection and failed there reads 0. 1.14.12 (filed by hoosh)
+fn sandhi_http_err_reused(r): i64 { if (r == 0) { return 0; } return load64(r + SANDHI_RESP_OFF_ERR_REUSED); }
+
+# Set the word `sandhi_http_err_reused` reads on the response or stream result `r`
+# (nothing on a 0 one). Returns `r`. 1.14.12
+fn _sandhi_resp_set_reused(r): i64 {
+    if (r != 0) { store64(r + SANDHI_RESP_OFF_ERR_REUSED, 1); }
+    return r;
+}
+
 # Build a response struct in one shot, allocated from `a`. Returns 0
 # on OOM. This is THE central constructor — every public client verb
 # eventually returns a struct built here, so threading the Allocator
@@ -92,6 +113,7 @@ fn _sandhi_resp_new_a(a, status, body_ptr, body_len, headers, err_kind): i64 {
     store64(r + SANDHI_RESP_OFF_HEADERS, headers);
     store64(r + SANDHI_RESP_OFF_ERR_KIND, err_kind);
     store64(r + SANDHI_RESP_OFF_ERR_MSG, 0);
+    store64(r + SANDHI_RESP_OFF_ERR_REUSED, 0);
     return r;
 }
 

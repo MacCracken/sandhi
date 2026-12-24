@@ -678,7 +678,14 @@ fn _sandhi_http_auto_once_a(a, method, url, user_headers, body, body_len, opts, 
                     if (h2c == 0) { break; }
                     var info[8];
                     var r = _sandhi_h2_exchange_ex_a(a, h2c, method, url, user_headers, body, body_len, tm, &info);
-                    if (attempt == 1 || _h2_retry_ok(r, load64(&info), reused, idem) == 0) { return r; }
+                    if (attempt == 1 || _h2_retry_ok(r, load64(&info), reused, idem) == 0) {
+                        # 1.14.12 — for `sandhi_http_err_reused`, as on the 1.1 path.
+                        if (reused == 1 && sandhi_http_err_kind(r) != SANDHI_OK
+                          && (load64(&info) & _SANDHI_H2X_STREAM_SEEN) == 0) {
+                            _sandhi_resp_set_reused(r);
+                        }
+                        return r;
+                    }
                     attempt = attempt + 1;
                 }
             }

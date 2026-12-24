@@ -4206,7 +4206,7 @@ fn _tc_al_one(c, idx) {
         if (k >= limit) {
             atomic_store(&_tc_al_inject, 1);
             var b[64];
-            tls_read(t, &b, 64);
+            while (tls_read(t, &b, 64) > 0) { }        # a POST's body comes first
             atomic_fetch_add(&_tc_al_refused, 1);
             _tc_al_drain(c);
             return 0;
@@ -4601,13 +4601,16 @@ fn test_tls_sealed_alert_after_handshake() {
 # by hand so they stay poolable. Mutation: leaving `0 - _SANDHI_RECV_TLS` out
 # of the keep-alive exchange's "send it again" fails both conn counts and
 # k 0's answer; before the fix k 1 read CONNECT.
+#
+# 1.14.12 — k 2: the same refusal of a POST, which is not sent again. TLS, and
+# `sandhi_http_err_reused` says why; k 1's failure was the fresh conn's, so 0.
 fn test_tls_refusal_on_reused_conn() {
     if (_tc_tls_ready() == 0) {
         assert_eq(1, 1, "reused refusal: TLS, threads or the fixtures unavailable — skipped");
         return 0;
     }
     var k = 0;
-    while (k < 2) {
+    while (k < 3) {
         _tc_al_first = 0;
         _tc_al_ans1 = 1;
         _tc_al_ansn = 99;
@@ -4622,10 +4625,16 @@ fn test_tls_refusal_on_reused_conn() {
         var url = _tc_https(24547);
         var r1 = _sandhi_http_do_impl_a(a, "GET", url, 0, 0, 0, 0, 0, 3000, 3000, 0, pool, ctx);
         var n1 = atomic_load(&_tc_al_conns);
-        var r2 = _sandhi_http_do_impl_a(a, "GET", url, 0, 0, 0, 0, 0, 3000, 3000, 0, pool, ctx);
+        var r2 = 0;
+        if (k == 2) { r2 = _sandhi_http_do_impl_a(a, "POST", url, 0, "x", 1, 0, 0, 3000, 3000, 0, pool, ctx); }
+        else { r2 = _sandhi_http_do_impl_a(a, "GET", url, 0, 0, 0, 0, 0, 3000, 3000, 0, pool, ctx); }
         sandhi_http_pool_close(pool);
         var n = _tc_al_end(th, load64(&rl));
-        if (k == 0) {
+        if (k == 2) {
+            assert_eq(sandhi_http_err_kind(r2), SANDHI_ERR_TLS, "reused refusal: a POST's is TLS");
+            assert_eq(sandhi_http_err_reused(r2), 1, "reused refusal: on a reused conn, before any of an answer");
+            assert_eq(n, 1, "reused refusal: and it is not sent again");
+        } elif (k == 0) {
             assert_eq(_tc_body_is(r1, "ok"), 1, "reused refusal: the first request is answered");
             assert_eq(n1, 1, "reused refusal: on one conn, pooled");
             assert_eq(_tc_body_is(r2, "ok"), 1, "reused refusal: sent again on a fresh conn and answered there");
@@ -4634,6 +4643,7 @@ fn test_tls_refusal_on_reused_conn() {
             assert_eq(_tc_body_is(r1, "ok"), 1, "reused refusal: the first request is answered again");
             assert_eq(n1, 1, "reused refusal: on one conn again");
             assert_eq(sandhi_http_err_kind(r2), SANDHI_ERR_TLS, "reused refusal: refused on the fresh conn too, TLS");
+            assert_eq(sandhi_http_err_reused(r2), 0, "reused refusal: and not a reused one's failure");
             assert_eq(n, 2, "reused refusal: never a third conn");
         }
         k = k + 1;

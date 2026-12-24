@@ -968,6 +968,11 @@ fn _sandhi_http_exchange_keepalive_a(a, conn, req, body, body_len, max_bytes,
 # server may refuse a stale session that a fresh handshake passes) is sent
 # again once too, as one the peer closed is; a refusal on the fresh conn is
 # TLS (R11-TLS-1).
+#
+# 1.14.12 — when it is sent again and when the conn goes back are the pool's rules,
+# shared with the streams (`_sandhi_pool_resend_ok`, `_sandhi_pool_settle`), and a
+# request that failed on a reused conn before any of an answer says so
+# (`sandhi_http_err_reused`).
 fn _sandhi_http_exchange_keepalive_rc_a(a, conn, req, body, body_len, max_bytes,
   read_ms, write_ms, deadline_ms, pool, host, port, use_tls, reused, retry_ok, again_cell, ctx): i64 {
     store64(again_cell, 0);
@@ -978,34 +983,23 @@ fn _sandhi_http_exchange_keepalive_rc_a(a, conn, req, body, body_len, max_bytes,
         # The cap or a truncation leaves the socket mid-response, not at a
         # message boundary, so the conn is closed rather than returned.
         sandhi_conn_close(conn);
-        if (reused == 1 && load64(&x + _SANDHI_XCHG_OFF_GOT) == 0
-          && (nread == 0 - 1 || nread == 0 || nread == 0 - _SANDHI_RECV_TLS)
-          && (retry_ok == 1 || load64(&x + _SANDHI_XCHG_OFF_SENT) == 0)) {
+        var got = load64(&x + _SANDHI_XCHG_OFF_GOT);
+        if (_sandhi_pool_resend_ok(reused, nread, load64(&x + _SANDHI_XCHG_OFF_SENT), got, retry_ok) == 1) {
             store64(again_cell, 1);
             return 0;
         }
-        if (nread < 0) { return _sandhi_http_exchange_err_a(a, nread, &x, max_bytes); }
-        return _sandhi_resp_err_a(a, SANDHI_ERR_CONNECT);
+        var er = 0;
+        if (nread < 0) { er = _sandhi_http_exchange_err_a(a, nread, &x, max_bytes); }
+        else { er = _sandhi_resp_err_a(a, SANDHI_ERR_CONNECT); }
+        if (reused == 1 && got == 0) { _sandhi_resp_set_reused(er); }
+        return er;
     }
     sandhi_prof_record_recv(load64(&x + _SANDHI_XCHG_OFF_CAP), nread);
-    var server_sent_close = load64(&x + _SANDHI_XCHG_OFF_CLOSE);
+    var must_close = load64(&x + _SANDHI_XCHG_OFF_CLOSE);
     var resp = _sandhi_http_response_parse_nb_a(a, load64(&x + _SANDHI_XCHG_OFF_BUF), nread,
       _sandhi_req_is_head(str_data(req)));
-    var status = sandhi_http_status(resp);
-    var ek = sandhi_http_err_kind(resp);
-    # A conn goes back only after a 2xx or 3xx: any other status closes it,
-    # whatever the response says about the connection. Nor does one whose TLS
-    # layer holds bytes past the response (1.14.11).
-    var put_back = 0;
-    if (ek == SANDHI_OK && server_sent_close == 0
-      && status >= 200 && status < 400 && _sandhi_conn_tls_held(conn) == 0) {
-        put_back = 1;
-    }
-    if (put_back == 1) {
-        _sandhi_pool_put(pool, host, port, use_tls, conn);
-    } else {
-        sandhi_conn_close(conn);
-    }
+    if (sandhi_http_err_kind(resp) != SANDHI_OK) { must_close = 1; }
+    _sandhi_pool_settle(pool, host, port, use_tls, conn, sandhi_http_status(resp), must_close);
     return resp;
 }
 

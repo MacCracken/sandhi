@@ -1024,6 +1024,62 @@ fn test_h2l_closed_while_idle() {
     return 0;
 }
 
+# Read the request, then close the conn (`arg` 0), or send a 103 first (1), or answer it (2).
+fn _l_peer_dropped(arg) {
+    var sid = _l_read_request();
+    if (sid >= 0 && arg == 1) {
+        var hb[16];
+        store8(&hb, 0x08);
+        store8(&hb + 1, 3);
+        memcpy(&hb + 2, "103", 3);
+        _l_send(SANDHI_H2_FRAME_HEADERS, SANDHI_H2_FLAG_END_HEADERS, sid, &hb, 5);
+        sleep_ms(50);
+    }
+    if (sid >= 0 && arg == 2) {
+        _l_answer(sid, "one");
+        _l_eof = _l_await_eof();
+        return 0;
+    }
+    sock_shutdown(_l_sfd, 2);
+    return 0;
+}
+
+# 1.14.12 — `sandhi_http_err_reused` answers for an `_auto` request on a pooled h2 conn
+# too: 1 for a POST whose conn the server closed before any of an answer (0), and 0 once
+# one had begun (1) or for an answered one (2). Mutation: the auto dispatch not setting
+# it fails 0, setting it without looking at the stream 1.
+fn test_h2l_err_reused() {
+    var which = 0;
+    while (which < 3) {
+        var port = 29944 + which;
+        if (_l_setup(port) != 0) { _l_skip("h2 reused: loopback or threads unavailable — skipped"); return 0; }
+        var h2c = sandhi_h2_conn_new(_l_conn(_l_cfd));
+        var o = _l_opts(port, h2c, 3000);
+        var peer = thread_create(&_l_peer_dropped, which);
+        var a = arena_allocator(2400000);
+        var url = alloc(64);
+        memcpy(url, "http://127.0.0.1:", 17);
+        var e = fmt_int_buf(port, url + 17);
+        memcpy(url + 17 + e, "/r", 3);
+        var r = sandhi_http_post_auto_a(a, url, 0, "x", 1, o);
+        if (which == 0) {
+            assert(sandhi_http_err_kind(r) != SANDHI_OK, "h2 reused: a POST whose conn the server closed fails");
+            assert_eq(sandhi_http_err_reused(r), 1, "h2 reused: on a reused conn, before any of an answer");
+        } elif (which == 1) {
+            assert(sandhi_http_err_kind(r) != SANDHI_OK, "h2 reused: one closed after a 103 fails too");
+            assert_eq(sandhi_http_err_reused(r), 0, "h2 reused: but an answer had begun");
+        } else {
+            assert_eq(sandhi_http_status(r), 200, "h2 reused: an answered one is OK");
+            assert_eq(sandhi_http_err_reused(r), 0, "h2 reused: and 0");
+        }
+        sandhi_http_pool_close(_l_pool);
+        thread_join(peer);
+        sock_close(_l_sfd);
+        which = which + 1;
+    }
+    return 0;
+}
+
 # A client conn of a loopback pair on `port`, its server end at `scell`; -1
 # when it cannot be made.
 fn _l_pair(port, scell): i64 {
@@ -3423,6 +3479,8 @@ fn main() {
     test_group("h2_live/manual_tls_own_timeouts");
     test_h2l_manual_tls_own_timeouts();
 
+    test_group("h2_live/err_reused");
+    test_h2l_err_reused();
     test_group("h2_live/tls_idle_catch_up");
     test_h2l_tls_idle_catch_up();
 
