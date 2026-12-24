@@ -5298,6 +5298,74 @@ fn test_sse_watch_asks_once() {
     return 0;
 }
 
+# TCP_NODELAY as the socket `fd` has it: 1 or 0, or -1 when it cannot be read.
+fn _tc_nodelay(fd) {
+    #ifdef CYRIUS_TARGET_AGNOS
+    return 0 - 1;
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    var v[8];
+    var n[8];
+    store64(&v, 0);
+    store64(&n, 4);
+    if (_net_os_getopt(fd, 6, 1, &v, &n) != 0) { return 0 - 1; }
+    if (load8(&v) != 0) { return 1; }
+    return 0;
+    #endif
+}
+
+# 1.14.12 — a connection the client opens has TCP_NODELAY, plaintext and TLS, for a
+# buffered request, a stream or a download alike (they share the open), so a POST's body
+# does not wait for the acknowledgement of its head. Through 1.14.11 only h2 set it. 30
+# POSTs in turn on one connection took 40 ms each on Linux, the peer's delayed
+# acknowledgement; they take under 1 s now. Mutation: no `sock_set_nodelay` in
+# `_sandhi_conn_finalize_with_early_data_a` fails every row.
+fn test_conn_nodelay() {
+    #ifdef CYRIUS_TARGET_AGNOS
+    assert_eq(1, 1, "nodelay: agnos has no TCP options — skipped");
+    return 0;
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    var th = _tc_start(24643);
+    if (th == 0) { assert_eq(1, 1, "nodelay: loopback unavailable — skipped"); return 0; }
+    var p = sandhi_http_pool_new(4, 60000);
+    var o = sandhi_http_options_new();
+    sandhi_http_options_pool(o, p);
+    sandhi_http_options_read_ms(o, 3000);
+    var url = _tc_url(24643, "/x");
+    var ok = 0;
+    var t0 = clock_now_ms();
+    var i = 0;
+    while (i < 30) {
+        if (_tc_body_is(sandhi_http_post_opts(url, 0, "a=1", 3, o), "ok") == 1) { ok = ok + 1; }
+        i = i + 1;
+    }
+    var ms = clock_now_ms() - t0;
+    assert_eq(ok, 30, "nodelay: 30 POSTs on a pooled connection are answered");
+    assert_lt(ms, 1000, "nodelay: none waited for a delayed acknowledgement");
+    var c = _sandhi_pool_take(p, "127.0.0.1", 24643, 0);
+    assert(c != 0, "nodelay: the connection was pooled (the setup holds)");
+    if (c != 0) { assert_eq(_tc_nodelay(sandhi_conn_fd(c)), 1, "nodelay: a plaintext connection has the option"); }
+    sandhi_conn_close(c);
+    sandhi_http_pool_close(p);
+    _tc_end(th);
+
+    if (_tc_tls_ready() == 0) { assert_eq(1, 1, "nodelay: TLS or the fixtures unavailable — skipped"); return 0; }
+    th = _tc_tls_start(24644, 2);
+    if (th == 0) { assert_eq(1, 1, "nodelay: loopback unavailable for TLS — skipped"); return 0; }
+    var a = default_alloc();
+    var oe[8];
+    c = _sandhi_stream_open_a(a, sandhi_url_parse_a(a, _tc_https(24644)), "GET", 0, 0, _tc_tls_opts(3000, 0, 0), 0, &oe);
+    assert(c != 0, "nodelay: a TLS connection opens (the setup holds)");
+    if (c != 0) { assert_eq(_tc_nodelay(sandhi_conn_fd(c)), 1, "nodelay: and has the option too"); }
+    atomic_store(&_tc_tls_release, 1);
+    sandhi_conn_close(c);
+    thread_join(th);
+    sock_close(_tc_tls_lfd);
+    return 0;
+    #endif
+}
+
 # 1.14.11 — an https:// request, an alloc_reset(), 2 MB the program then takes
 # and fills, and the same request again: it is answered, and no byte of the
 # program's memory changed. Through 1.14.10 the second drew its connection from
@@ -5548,6 +5616,8 @@ fn main() {
     test_head_through_303();
     test_group("client/11411/sse_watch_asks_once");
     test_sse_watch_asks_once();
+    test_group("client/11412/conn_nodelay");
+    test_conn_nodelay();
     test_group("client/11411/tls_silence_under_total_ms");
     test_tls_silence_under_total_ms();
 
