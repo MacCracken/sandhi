@@ -88,7 +88,9 @@ fn sandhi_http_err_message(r): i64 { if (r == 0) { return 0; } return load64(r +
 # It tells a POST that met a connection the server had closed from one that failed on
 # a new connection. Neither is sent again: whether the server had acted on it is not
 # known. The error kind says how it failed, a timeout included. A request that was sent
-# again on a new connection and failed there reads 0. 1.14.12 (filed by hoosh)
+# again on a new connection and failed there reads 0, and so does one sandhi refused
+# itself or had no memory for: that is not the connection's failure. 1.14.12 (filed by
+# hoosh)
 fn sandhi_http_err_reused(r): i64 { if (r == 0) { return 0; } return load64(r + SANDHI_RESP_OFF_ERR_REUSED); }
 
 # Set the word `sandhi_http_err_reused` reads on the response or stream result `r`

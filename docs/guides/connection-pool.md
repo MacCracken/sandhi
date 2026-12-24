@@ -92,7 +92,8 @@ if (sandhi_http_err_reused(r) == 1) {
 ```
 
 It is `0` for an answered request, for a failure on a new connection (the second try's
-included), and once an answer had begun. A `SANDHI_ERR_TIMEOUT` with nothing received on a
+included), once an answer had begun, and for a request sandhi refused itself or had no memory
+for, which a new connection would not help. A `SANDHI_ERR_TIMEOUT` with nothing received on a
 reused connection is `1` too: read it with the error kind, since the server may still be at
 work. It answers for an `_auto` request on a pooled h2 connection as well.
 

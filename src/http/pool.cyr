@@ -609,6 +609,15 @@ fn _sandhi_pool_resend_ok(reused, n, sent, got, retry_ok): bool {
     return false;
 }
 
+# 1 when a request that failed did so with its reused conn (`reused`) and before any byte
+# of an answer (`got`): what `sandhi_http_err_reused` says, for the buffered verbs and the
+# streams. `n` is how it failed, as for `_sandhi_pool_resend_ok`; a timeout counts. Want of
+# memory does not: a new conn would not help it. 1.14.12
+fn _sandhi_pool_failed_reused(reused, n, got): bool {
+    if (reused != 1 || got != 0 || n == 0 - _SANDHI_RECV_OOM) { return false; }
+    return true;
+}
+
 # ================================================================
 # Framing-aware response read for keep-alive
 # ================================================================

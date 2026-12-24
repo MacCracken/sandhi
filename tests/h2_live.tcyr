@@ -1024,8 +1024,17 @@ fn test_h2l_closed_while_idle() {
     return 0;
 }
 
-# Read the request, then close the conn (`arg` 0), or send a 103 first (1), or answer it (2).
+# Read the request, then close the conn (`arg` 0), or send a 103 first (1), or answer it
+# (2), or send HEADERS on stream 0 (3), or nothing (4). 5 and 6 wait for a request that
+# never comes.
 fn _l_peer_dropped(arg) {
+    if (arg >= 3) {
+        var s = 0;
+        if (arg < 5) { s = _l_read_request(); }
+        if (arg == 3 && s >= 0) { _l_send(SANDHI_H2_FRAME_HEADERS, SANDHI_H2_FLAG_END_HEADERS, 0, "\x88", 1); }
+        _l_eof = _l_await_eof();
+        return 0;
+    }
     var sid = _l_read_request();
     if (sid >= 0 && arg == 1) {
         var hb[16];
@@ -1046,23 +1055,53 @@ fn _l_peer_dropped(arg) {
 
 # 1.14.12 — `sandhi_http_err_reused` answers for an `_auto` request on a pooled h2 conn
 # too: 1 for a POST whose conn the server closed before any of an answer (0), and 0 once
-# one had begun (1) or for an answered one (2). Mutation: the auto dispatch not setting
-# it fails 0, setting it without looking at the stream 1.
+# one had begun (1) or for an answered one (2). A frame that breaks the protocol is 0 (3),
+# no answer in time 1 (4). A request sandhi does not send is 0, and its conn stays in the
+# pool: a header list over the peer's limit (5), no memory (6). Mutation: the auto
+# dispatch not setting it fails 0, setting it without looking at the stream 1, setting it
+# for every failure before the stream 3, 5 and 6, and not for a timeout 4.
 fn test_h2l_err_reused() {
+    var big = sandhi_headers_new();
+    var hv = alloc(400);
+    memset(hv, 97, 399);
+    store8(hv + 399, 0);
+    sandhi_headers_add(big, "X-Big", hv);
     var which = 0;
-    while (which < 3) {
+    while (which < 7) {
         var port = 29944 + which;
         if (_l_setup(port) != 0) { _l_skip("h2 reused: loopback or threads unavailable — skipped"); return 0; }
         var h2c = sandhi_h2_conn_new(_l_conn(_l_cfd));
-        var o = _l_opts(port, h2c, 3000);
+        var total = 3000;
+        if (which == 4) { total = 200; }
+        var o = _l_opts(port, h2c, total);
         var peer = thread_create(&_l_peer_dropped, which);
-        var a = arena_allocator(2400000);
+        var room = 2400000;
+        if (which == 6) { room = 3500; }
+        var a = arena_allocator(room);
+        var hs = 0;
+        if (which == 5) {
+            hs = big;
+            store64(h2c + SANDHI_H2_CONN_OFF_PEER_HDR_LIST, 200);
+        }
         var url = alloc(64);
         memcpy(url, "http://127.0.0.1:", 17);
         var e = fmt_int_buf(port, url + 17);
         memcpy(url + 17 + e, "/r", 3);
-        var r = sandhi_http_post_auto_a(a, url, 0, "x", 1, o);
-        if (which == 0) {
+        var r = sandhi_http_post_auto_a(a, url, hs, "x", 1, o);
+        if (which == 3) {
+            assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_PROTOCOL, "h2 reused: HEADERS on stream 0 is PROTOCOL");
+            assert_eq(sandhi_http_err_reused(r), 0, "h2 reused: and 0, the server did answer something");
+        } elif (which == 4) {
+            assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_TIMEOUT, "h2 reused: no answer in time is TIMEOUT");
+            assert_eq(sandhi_http_err_reused(r), 1, "h2 reused: and 1, as on HTTP/1.1");
+        } elif (which >= 5) {
+            var ek = SANDHI_ERR_PROTOCOL;
+            if (which == 6) { ek = SANDHI_ERR_INTERNAL; }
+            assert(r != 0, "h2 reused: a request sandhi does not send has a response");
+            assert_eq(sandhi_http_err_kind(r), ek, "h2 reused: a header list over the limit is PROTOCOL, no memory INTERNAL");
+            assert_eq(sandhi_http_err_reused(r), 0, "h2 reused: and 0, a new conn would not help");
+            assert_eq(_sandhi_h2_conn_retired(h2c), 0, "h2 reused: its conn stays in the pool");
+        } elif (which == 0) {
             assert(sandhi_http_err_kind(r) != SANDHI_OK, "h2 reused: a POST whose conn the server closed fails");
             assert_eq(sandhi_http_err_reused(r), 1, "h2 reused: on a reused conn, before any of an answer");
         } elif (which == 1) {

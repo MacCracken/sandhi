@@ -2665,8 +2665,9 @@ fn _tk_idle(ctx, silent_ms): i64 {
 # on a new connection, a resent request's included, and a 0 response. A timeout before
 # any byte is 1 and is not sent again. Mutations: `_sandhi_pool_resend_ok` without its
 # method test sends the POST twice; without its `got` test resends the stream's /early; answering
-# false always fails the GET rows; `_sandhi_resp_set_reused` left out, or called whatever
-# `got` or `reused` is, fails the accessor's.
+# false always fails the GET rows; `_sandhi_resp_set_reused` left out, or
+# `_sandhi_pool_failed_reused` without its `got`, `reused` or memory test, fails the
+# accessor's.
 fn test_request_on_dropped_conn() {
     var th = _tk_start(23204, 0);
     if (th == 0) { assert_eq(1, 1, "dropped conn: loopback or threads unavailable — skipped"); return 0; }
@@ -2724,6 +2725,20 @@ fn test_request_on_dropped_conn() {
         sandhi_http_pool_close(p);
         k = k + 1;
     }
+    # An arena without room for the receive buffer: nothing is sent (the peer's next request
+    # is the GET after it), and that is not the connection's failure. The stream asks the
+    # same function.
+    var pm = sandhi_http_pool_new(4, 60000);
+    _tk_seed(pm, 23204);
+    var n0 = atomic_load(&_tk_reqs);
+    var rm = sandhi_http_post_opts_a(arena_allocator(8192), _tk_url(23204, "/get"), 0, "x", 1, _tk_opts(pm, 3000));
+    assert(rm != 0, "dropped conn: a POST with no memory has a response");
+    assert_eq(sandhi_http_err_kind(rm), SANDHI_ERR_INTERNAL, "dropped conn: it is INTERNAL");
+    assert_eq(sandhi_http_err_reused(rm), 0, "dropped conn: and not the reused connection's failure");
+    rm = sandhi_http_get_opts(_tk_url(23204, "/get"), 0, _tk_opts(pm, 3000));
+    assert_eq(sandhi_http_status(rm), 200, "dropped conn: a GET after it is answered");
+    assert_eq(atomic_load(&_tk_reqs) - n0, 1, "dropped conn: and is all the peer read");
+    sandhi_http_pool_close(pm);
     _tk_end(th);
     assert_eq(sandhi_http_err_reused(0), 0, "dropped conn: a 0 response is 0");
     return 0;

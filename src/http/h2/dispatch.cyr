@@ -575,6 +575,20 @@ fn _h2_retry_ok(r, info, reused, idem): bool {
     return false;
 }
 
+# 1 when the h2 exchange behind `r` failed with its conn (`info`, `_SANDHI_H2X_*`) before
+# any frame of the request's stream: the conn failed, could not take the request, did not
+# process it, timed out, or its TLS layer refused. Not a request sandhi refused itself (a
+# header list over the peer's limit) or had no memory for, which a new conn would not help,
+# nor a frame that breaks the protocol, as bytes that do not parse are not on HTTP/1.1.
+# 1.14.12
+fn _h2_conn_failed_unanswered(r, info): bool {
+    var ek = sandhi_http_err_kind(r);
+    if (ek == SANDHI_OK || (info & _SANDHI_H2X_STREAM_SEEN) != 0) { return false; }
+    if (ek == SANDHI_ERR_TIMEOUT || ek == SANDHI_ERR_TLS) { return true; }
+    if ((info & (_SANDHI_H2X_CONN_FAILED | _SANDHI_H2X_UNPROCESSED | _SANDHI_H2X_NOT_SENT)) != 0) { return true; }
+    return false;
+}
+
 # Per-hop dispatch — try h2 from pool, then ALPN-promote (TLS+pool
 # only), else 1.1 single-shot. 1.1 fallback calls `_sandhi_http_do`
 # directly rather than `_sandhi_http_dispatch` so a single hop is
@@ -680,8 +694,7 @@ fn _sandhi_http_auto_once_a(a, method, url, user_headers, body, body_len, opts, 
                     var r = _sandhi_h2_exchange_ex_a(a, h2c, method, url, user_headers, body, body_len, tm, &info);
                     if (attempt == 1 || _h2_retry_ok(r, load64(&info), reused, idem) == 0) {
                         # 1.14.12 — for `sandhi_http_err_reused`, as on the 1.1 path.
-                        if (reused == 1 && sandhi_http_err_kind(r) != SANDHI_OK
-                          && (load64(&info) & _SANDHI_H2X_STREAM_SEEN) == 0) {
+                        if (reused == 1 && _h2_conn_failed_unanswered(r, load64(&info)) == 1) {
                             _sandhi_resp_set_reused(r);
                         }
                         return r;
