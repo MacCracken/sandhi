@@ -6,7 +6,8 @@
 > [`proposals/`](proposals/README.md); bugs + consumer-coordination in
 > [`issues/`](issues/README.md). When an item ships it moves out of this file
 > (into the CHANGELOG), so everything here is still to-do. Last swept clean of
-> completed work on **2026-12-22** at 1.14.11: the pin moved to cyrius 6.8.0 and the
+> completed work on **2026-12-23** at 1.14.12: streams on the pool, `TCP_NODELAY` and
+> `sandhi_http_err_reused`, filed by hoosh, and the pin to cyrius 6.8.1. At 1.14.11 the pin moved to cyrius 6.8.0 and the
 > sixteen stdlib asks of the 1.14.1 audit closed, `run_async` cooperative I/O (S2-06) among
 > what they unblocked, with the client and server defects a review of the fold found and
 > the repairs of each. 1.14.10 and 1.14.9 took what cyrius 6.7.19 and 6.7.21 found; 1.14.8 the JSON
@@ -25,7 +26,7 @@ sandhi folded into Cyrius stdlib at **v5.7.0 / sandhi 1.0.0**
 **post-fold maintenance**: patches land here first, `dist/sandhi.cyr` is
 regenerated, and a small cyrius-side slot refreshes `lib/sandhi.cyr`. The public
 surface is no longer frozen (ADR 0005's freeze applied only 0.9.2 → 1.0.0). Pin
-is currently **cyrius 6.8.0** (since 1.14.11; the full trail is in `state.md`).
+is currently **cyrius 6.8.1** (since 1.14.12; the full trail is in `state.md`).
 
 **How the lines work.**
 - Each line is a minor release (1.11.0, 1.12.0, …) followed by its patches; items
@@ -47,6 +48,13 @@ is currently **cyrius 6.8.0** (since 1.14.11; the full trail is in `state.md`).
 No numbered item is open on this line. What is left is optional, waits on another repo, or
 is held for a consumer ask. The finding ids are the CHANGELOG [1.14.1] ones.
 
+- **`write_ms` over TLS when `total_ms` is set** (`src/http/client.cyr`, `_sandhi_conn_send_dl`; the
+  write half of stdlib ask 6; no patch yet). Reads have the TLS layer's idle timeout beside the
+  deadline since 1.14.11. Writes do not: through cyrius 6.8.0 it ended a write whose peer was reading
+  steadily, because its wait for POLLOUT needs about a third of the send buffer free on Linux (220 ms
+  at 4 MB/s). So a peer that stops reading an HTTPS upload holds it until `total_ms`. **Unblocked by
+  cyrius 6.8.1**, which tries the write again at the bound. Adopting it raises the bundles' floor from
+  6.7.22 to 6.8.1. The row `client/1141/tls_upload_write_ms` holds the slow but live upload.
 - **What the 1.14.1 audit left open** (no patch yet).
   - **`programs/_policy_runtime_probe.cyr` has no libssl trust-store row** (S6-03; optional,
     moot at 2.0). The fail-closed refusal is covered offline by `tests/stream.tcyr`.
@@ -154,19 +162,6 @@ move a sandhi pin.
 
 ## Blocked on another repo (no line until it moves)
 
-- **`write_ms` over TLS when `total_ms` is set** (`src/http/client.cyr`,
-  `_sandhi_conn_send_dl`; the write half of stdlib ask 6). Reads have the TLS layer's idle
-  timeout beside the deadline since 1.14.11; writes do not, because on cyrius 6.8.0 it ends a
-  write whose peer is reading steadily: its wait for POLLOUT is Linux's, which needs about a
-  third of the send buffer free, 220 ms at 4 MB/s. So a peer that stops reading an HTTPS
-  upload holds it until `total_ms`. Takes a patch once a cyrius release tries the write again
-  at the bound (reported to cyrius 2026-12-22, with a repro); the row
-  `client/1141/tls_upload_write_ms` holds the slow but live upload.
-- **An `https://` request after `alloc_reset()`, once a thread has started** (`lib/tls`, reported to
-  cyrius 2026-12-22 with a repro). The parsed system roots are `alloc()` memory held by a global, so
-  the next request under the default trust crashes. Without threads sandhi's handshake runs over the
-  freelist and they survive; a trust-store policy does not use them. No sandhi change is needed once
-  cyrius keeps them elsewhere.
 - **Daimon resolver context: auth token + timeouts** (`src/discovery/daimon.cyr`).
   The resolver ctx reserves a +8 slot (held 0) for an auth token / per-request
   timeouts, but daimon's registry contract defines no auth surface, and its

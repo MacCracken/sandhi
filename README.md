@@ -21,9 +21,9 @@ at 1.0.0 / Cyrius v5.7.0 ([ADR 0002](docs/adr/0002-clean-break-fold-at-cyrius-v5
 Patches land here first; `dist/sandhi.cyr` is regenerated each release and a
 small cyrius slot re-folds it.
 
-Current: **1.14.11**, pinned to **Cyrius 6.8.0**. **5,715 test assertions green** across ten
+Current: **1.14.12**, pinned to **Cyrius 6.8.1**. **6,082 test assertions green** across ten
 suites (sandhi, h2, alloc, rpc, server, client, h2_live, stream, discovery, raw-include) on
-Linux. CI also runs the suites on macOS and on Windows (5,592 under wine, where rows that
+Linux. CI also runs the suites on macOS and on Windows (5,960 under wine, where rows that
 need fork, signals or AF_UNIX skip), plus a `cyrius fuzz` harness suite (15
 parser-robustness harnesses). Builds clean for x86_64,
 aarch64, and the **AGNOS** target.
@@ -157,15 +157,15 @@ end-to-end on the native backend. The last cyrius-side dependency closed at
 ```sh
 cyrius deps                                                 # resolve stdlib deps
 cyrius build programs/smoke.cyr build/sandhi-smoke          # smoke link proof (native, no flag)
-cyrius test  tests/sandhi.tcyr                              # core (1,122 assertions)
-cyrius test  tests/h2.tcyr                                  # h2-specific (1,794 assertions)
-cyrius test  tests/alloc.tcyr                               # allocator / arena (631 assertions)
-cyrius test  tests/rpc.tcyr                                 # RPC dialects + JSON (397 assertions)
-cyrius test  tests/server.tcyr                              # server (270 assertions)
-cyrius test  tests/client.tcyr                              # client over loopback (642 assertions)
-cyrius test  tests/h2_live.tcyr                             # h2 over loopback (227 assertions)
-cyrius test  tests/stream.tcyr                              # SSE / stream / download (265 assertions)
-cyrius test  tests/discovery.tcyr                           # discovery (67 assertions)
+cyrius test  tests/sandhi.tcyr                              # core (1,137 assertions)
+cyrius test  tests/h2.tcyr                                  # h2-specific (1,798 assertions)
+cyrius test  tests/alloc.tcyr                               # allocator / arena (643 assertions)
+cyrius test  tests/rpc.tcyr                                 # RPC dialects + JSON (500 assertions)
+cyrius test  tests/server.tcyr                              # server (309 assertions)
+cyrius test  tests/client.tcyr                              # client over loopback (720 assertions)
+cyrius test  tests/h2_live.tcyr                             # h2 over loopback (281 assertions)
+cyrius test  tests/stream.tcyr                              # SSE / stream / download (616 assertions)
+cyrius test  tests/discovery.tcyr                           # discovery (77 assertions)
 cyrius fuzz                                                 # parser-robustness harnesses (fuzz/*.fcyr + tests/sandhi.fcyr)
 cyrius lint  $(find src -name '*.cyr')                      # static checks (warn-as-fail in CI; recurses into src/http/h2/)
 CYRIUS_DCE=1 cyrius build programs/smoke.cyr build/sandhi-smoke              # release-parity (native)

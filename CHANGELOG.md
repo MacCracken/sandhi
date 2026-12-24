@@ -4,6 +4,95 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.14.12] — 2026-12-23
+
+**HTTP/1.1 loses its spare round trips: streams use the pool, a POST does not wait for itself, and a failure says
+when it was a reused connection's.** Filed by hoosh 2.15.5, all three asks. One new public verb,
+`sandhi_http_err_reused`; nothing renamed or removed. The pin moves to cyrius 6.8.1. The bundles still need cyrius
+6.7.22 or later.
+
+Post-fold, none of this reaches a consumer until a cyrius release re-vendors `lib/sandhi.cyr` from this
+`dist/sandhi.cyr`.
+
+Measured over a loopback that delays each direction by 20 ms (a round trip of 40 ms), 1 KB bodies, medians of nine:
+
+| | 1.14.11 | 1.14.12 |
+|---|---:|---:|
+| POST or stream, new connection, plaintext | 120 ms | 80 ms |
+| POST or stream, new connection, TLS 1.3 | 207 ms | 126 ms |
+| POST, pooled connection, plaintext and TLS | 121 ms | 40 ms |
+| stream, a pool in its options, plaintext | 120 ms | 40 ms |
+| stream, a pool in its options, TLS | 207 ms | 40 ms |
+
+**Visible to a consumer:**
+- **A stream uses the pool in its options.** `sandhi_http_options_pool` was read by the buffered verbs only, so a
+  program that set one on its streams will see them share its connections now, `sandhi_rpc_mcp_stream` through its
+  endpoint's registered options included. A stream whose callback answers `0` closes its connection, so a callback that
+  stops at the last event it wants should answer `1` there and let the stream end.
+- **A stream leaves an idle HTTP/1.1 connection in the pool,** and an `_auto` request to that host uses it instead of
+  trying HTTP/2, as after any pooled HTTP/1.1 request. An h2 connection already pooled is still used first.
+- **A POST stream can fail on a connection the server closed while it was idle,** as a pooled buffered POST can
+  (`SANDHI_ERR_CONNECT` or `SANDHI_ERR_TLS`; `sandhi_http_err_reused` is 1). It is not sent again. A GET stream is,
+  once, before its callback has run.
+- **Every connection the client opens has `TCP_NODELAY`,** `sandhi_conn_open*` ones too.
+- **Struct sizes:** `SANDHI_RESP_STRUCT_SIZE` 48 → 56; `SANDHI_STREAM_RESULT_SIZE` 32 → 56.
+
+### Added
+
+- **http: `sandhi_http_err_reused(r)`** is 1 when the request failed on a connection its pool handed out and no byte of an
+  answer had come; else 0, and 0 for a 0 response. It answers for a response and for a stream result, over HTTP/1.1 and
+  for an `_auto` request on a pooled h2 connection. A timeout before any answer is 1 too, so read it with the error kind.
+  A request sent again on a new connection that fails there is 0.
+- **http/stream: streams on a pool.** The request asks the server to keep the connection, an idle one is taken before the
+  host is resolved, and it goes back once the body has ended as its framing says: the last chunk and its trailers read, or
+  `Content-Length` met. The rules are the buffered verbs', in one place for both: a 2xx or 3xx, no `Connection: close`, no
+  byte past the answer, nothing held in the TLS layer. A stream that is stopped, cut, timed out or read to the server's
+  close closes its connection. The end of the trailers is waited for 250 ms at most, never past `total_ms`: the consumer
+  has its events by then. An `https://` stream with a TLS policy passes the pool by. Without a pool the request's bytes
+  are what they were.
+
+### Changed
+
+- **Pin: cyrius 6.8.0 → 6.8.1** (`cyrius.lock` relocked, 79 files; `syscalls_riscv64_linux` is new). The suites ran on it
+  before any source change: 5,714 of 5,714.
+  - It closes one limit of 1.14.11: `alloc_reset()` in a program that has started a thread no longer breaks the next
+    `https://` request under the default trust (cyrius 6.8.1 keeps the system roots out of its reach; checked: a crash on
+    6.8.0, none on 6.8.1). `write_ms` over TLS under `total_ms` still does nothing, but nothing blocks it any more:
+    roadmap, 1.14.x.
+- **http/conn: `TCP_NODELAY` on every HTTP/1.1 connection**, set once where it is opened, as h2 has done since 1.13.6. A
+  POST is two writes, its head and its body, and Nagle's algorithm held the second until the server had acknowledged the
+  first: a round trip on a new connection, and up to 40 ms more on a pooled one. Over TLS it also held the request behind
+  the client's last handshake flight. A socket that refuses the option goes on without it, and agnos has none.
+  - **One write for a small body was measured too, and left out.** With the option alone every case above is at its round
+    trips, and adding one write changed none of them. One write alone left a new TLS connection at 207 ms and a 40 KB body
+    on a pooled one at 121 ms.
+
+### Fixed
+
+- **http/stream: the answer to a HEAD has no body.** A stream made with `HEAD` waited for the body its answer's
+  `Content-Length` spoke of, and ended `SANDHI_ERR_PROTOCOL` when the server closed or `SANDHI_ERR_TIMEOUT` when it did not.
+
+### Docs
+
+- `docs/guides/connection-pool.md` has *Streams* and *When a reused connection fails*; getting-started, timeouts and
+  http2-manual follow. hoosh's filing is archived with what it can drop.
+
+### Verification
+
+- **6,082 assertions** on Linux, all passing: sandhi 1,137, h2 1,798, alloc 643, rpc 500, server 309, client 720, h2_live
+  281, stream 616, discovery 77, raw include 1. Each new test was run on 1.14.11's sources and fails there. 40 mutants made by
+  hand, one for each rule of the put-back, the resend, the accessor and the option: 39 fail a row, and the last changes
+  nothing (a response the parser refused has status 0, which already closes its connection).
+- Real hosts, cross-built with 6.8.1: macOS arm64 and Intel 6,032 each, aarch64 Linux (Raspberry Pi) 6,082, Windows 11
+  5,956; under wine 5,960. All passing.
+- `cyrius fuzz` 15/15, plain and `--poison=ab`; `programs-compile-check`, `surface-link-check`, lint (CI's allowlist), fmt
+  and vet clean; the smoke builds (DCE, libssl, aarch64) pass.
+- riscv64: cyrius 6.8.1 cannot build sandhi yet, as it could not 1.14.11 (sakshi 2.7.2 has no riscv64 arm, and three
+  emitters are not written). With sakshi 2.7.3 and the compiler of cyrius 6.8.2's riscv64 lane every suite compiles, and
+  the two that hold this release's rows pass on an Orange Pi RV2 (stream 616, client 720).
+- All five dist bundles regenerated with `cyrius distlib --all` (a second run changes nothing); the `.deps` files are the
+  same.
+
 ## [1.14.11] — 2026-12-22
 
 **The pin moves to cyrius 6.8.0, the sixteen stdlib asks close, and a review of the fold is repaired.** No public
