@@ -2110,6 +2110,726 @@ fn test_head_oom_never_ok_wrong() {
     return 0;
 }
 
+# ================================================================
+# 1.14.12: streams on a pool, and a failure on a reused connection
+# ================================================================
+#
+# A peer that keeps its connections: every one it accepts stays open and is read again,
+# over plaintext or TLS, until the client or an answer closes it. The rows count the
+# connections it took and ask which one carried a request. The answers, by path:
+#   /get     "ok", Content-Length: a plain request's
+#   /sse     two events, chunked           /len     two events, Content-Length
+#   /trail   /sse with two trailers, the last one's text a whole response
+#   /trail2  the same in five writes, 5 ms apart
+#   /trailno the last chunk's line, and never the end of the trailers
+#   /trailx  /trail and, in the same write, a response nobody asked for
+#   /lenx    /len and, in the same write, 5 bytes past its length
+#   /lenx2   the same, its head in a write of its own 20 ms before
+#   /late    /len, and 20 ms later a response nobody asked for
+#   /gap     /sse with 300 ms between its events
+#   /304     no body                       /302     Content-Length: 0
+#   /404     Content-Length                /close   /len with Connection: close
+#   /http10  /len as HTTP/1.0              /eof     two events, ended by the close
+#   /cut     one event, chunked, then the close
+#   /hang    one event, chunked, then nothing
+#   /json    one application/json body       /wide    one 200-byte event, Content-Length
+#   /mute    nothing at all, the conn left open
+#   /drop    on a conn that has answered before: closed without a byte; else /sse
+#   /gone    closed without a byte
+#   /early   a 103 head, then closed
+
+const _TK_MAX = 16;
+
+var _tk_lfd = 0 - 1;
+var _tk_tls = 0;
+var _tk_stop = 0;
+var _tk_conns = 0;            # connections accepted
+var _tk_last = 0 - 1;         # the connection (from 0) that carried the last request
+var _tk_reqs = 0;             # requests read
+var _tk_posts = 0;            # POSTs among them
+var _tk_late = 0;             # 1 once /late's second response is out
+var _tk_req: i64[128];        # the last request's first bytes, NUL-terminated
+var _tk_cert = 0;
+var _tk_cert_len = 0;
+var _tk_key = 0;
+var _tk_key_len = 0;
+
+# Read once, for the TLS peer: 1, or 0 when TLS or the fixtures are not there.
+fn _tk_tls_ready(): i64 {
+    if (tls_available() == 0) { return 0; }
+    if (_tk_cert != 0) { return 1; }
+    var c = alloc(8192);
+    var k = alloc(8192);
+    _tk_cert_len = file_read_all("programs/_tls_fixtures/cert.der", c, 8192);
+    _tk_key_len = file_read_all("programs/_tls_fixtures/key.pem", k, 8192);
+    if (_tk_cert_len <= 0 || _tk_key_len <= 0) { return 0; }
+    _tk_key = k;
+    _tk_cert = c;
+    return 1;
+}
+
+fn _tk_send(fd, t, s): i64 {
+    if (t != 0) { return tls_write(t, s, strlen(s)); }
+    return sock_send_all(fd, s, strlen(s));
+}
+
+# Read one request, its Content-Length body included, into `buf`: 1, or 0 when the
+# client has gone.
+fn _tk_read(fd, t, buf): i64 {
+    var have = 0;
+    while (have < 4000) {
+        var n = 0;
+        if (t != 0) {
+            n = tls_read(t, buf + have, 4000 - have);
+        } else {
+            var rt, rn = sock_recv(fd, buf + have, 4000 - have);
+            n = rn;
+            if (is_err_result(rt) == 1) { n = 0 - 1; }
+        }
+        if (n <= 0) { return 0; }
+        have = have + n;
+        store8(buf + have, 0);
+        if (_ts_req_done(buf, have) == 1) { return 1; }
+    }
+    return 0;
+}
+
+var _tk_head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+var _tk_sse = "9\r\ndata: a\n\n\r\n9\r\ndata: b\n\n\r\n0\r\n";
+var _tk_trl = "X-A: 1\r\nX-B: HTTP/1.1 200 OK\r\n\r\n";
+var _tk_len = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 18\r\n\r\ndata: a\n\ndata: b\n\n";
+var _tk_stale = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nstale";
+
+fn _tk_is(buf, path): i64 {
+    var i = 0;
+    while (load8(buf + i) != 32) { i = i + 1; }
+    var n = strlen(path);
+    if (memeq(buf + i + 1, path, n) == 1 && load8(buf + i + 1 + n) == 32) { return 1; }
+    return 0;
+}
+
+# Answer the request in `buf`, number `nth` (from 0) on its connection: 1 when the
+# connection stays, 0 when it is to be closed.
+fn _tk_answer(fd, t, buf, nth): i64 {
+    if (_tk_is(buf, "/mute") == 1) { return 1; }
+    if (_tk_is(buf, "/gone") == 1) { return 0; }
+    if (_tk_is(buf, "/drop") == 1 && nth > 0) { return 0; }
+    if (_tk_is(buf, "/get") == 1) {
+        _tk_send(fd, t, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        return 1;
+    }
+    if (_tk_is(buf, "/early") == 1) {
+        _tk_send(fd, t, "HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n");
+        return 0;
+    }
+    if (_tk_is(buf, "/304") == 1) { _tk_send(fd, t, "HTTP/1.1 304 Not Modified\r\nETag: x\r\n\r\n"); return 1; }
+    if (_tk_is(buf, "/302") == 1) {
+        _tk_send(fd, t, "HTTP/1.1 302 Found\r\nLocation: /get\r\nContent-Length: 0\r\n\r\n");
+        return 1;
+    }
+    if (_tk_is(buf, "/404") == 1) { _tk_send(fd, t, "HTTP/1.1 404 No\r\nContent-Length: 2\r\n\r\nno"); return 1; }
+    if (_tk_is(buf, "/json") == 1) {
+        _tk_send(fd, t, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}");
+        return 1;
+    }
+    if (_tk_is(buf, "/wide") == 1) {
+        var ev = _ts_cat(_ts_cat("data: ", _ts_repeat("w", 192)), "\n\n");
+        _tk_send(fd, t, _ts_resp_cl("200 OK", "text/event-stream", ev));
+        return 1;
+    }
+    if (_tk_is(buf, "/close") == 1) {
+        _tk_send(fd, t, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 18\r\n\r\ndata: a\n\ndata: b\n\n");
+        return 1;
+    }
+    if (_tk_is(buf, "/http10") == 1) {
+        _tk_send(fd, t, "HTTP/1.0 200 OK\r\nContent-Length: 18\r\n\r\ndata: a\n\ndata: b\n\n");
+        return 1;
+    }
+    if (_tk_is(buf, "/eof") == 1) { _tk_send(fd, t, "HTTP/1.1 200 OK\r\n\r\ndata: a\n\ndata: b\n\n"); return 0; }
+    if (_tk_is(buf, "/len") == 1) { _tk_send(fd, t, _tk_len); return 1; }
+    if (_tk_is(buf, "/lenx") == 1) { _tk_send(fd, t, _ts_cat(_tk_len, "extra")); return 1; }
+    if (_tk_is(buf, "/lenx2") == 1) {
+        var bs = strstr(_tk_len, "\r\n\r\n") + 4;
+        var hd[128];
+        memcpy(&hd, _tk_len, bs);
+        store8(&hd + bs, 0);
+        _tk_send(fd, t, &hd);
+        sleep_ms(20);
+        _tk_send(fd, t, _ts_cat(_tk_len + bs, "extra"));
+        return 1;
+    }
+    if (_tk_is(buf, "/late") == 1) {
+        _tk_send(fd, t, _tk_len);
+        sleep_ms(20);
+        _tk_send(fd, t, _tk_stale);
+        atomic_store(&_tk_late, 1);
+        return 1;
+    }
+    if (_tk_is(buf, "/trail") == 1) { _tk_send(fd, t, _ts_cat(_ts_cat(_tk_head, _tk_sse), _tk_trl)); return 1; }
+    if (_tk_is(buf, "/trailx") == 1) {
+        _tk_send(fd, t, _ts_cat(_ts_cat(_ts_cat(_tk_head, _tk_sse), _tk_trl), _tk_stale));
+        return 1;
+    }
+    _tk_send(fd, t, _tk_head);
+    if (_tk_is(buf, "/cut") == 1 || _tk_is(buf, "/hang") == 1) {
+        _tk_send(fd, t, "9\r\ndata: a\n\n\r\n");
+        if (_tk_is(buf, "/cut") == 1) { return 0; }
+        return 1;
+    }
+    if (_tk_is(buf, "/gap") == 1) {
+        _tk_send(fd, t, "9\r\ndata: a\n\n\r\n");
+        sleep_ms(300);
+        _tk_send(fd, t, "9\r\ndata: b\n\n\r\n0\r\n\r\n");
+        return 1;
+    }
+    _tk_send(fd, t, _tk_sse);
+    if (_tk_is(buf, "/trailno") == 1) { return 1; }
+    if (_tk_is(buf, "/trail2") == 1) {
+        sleep_ms(5);
+        _tk_send(fd, t, "X-A: 1");
+        sleep_ms(5);
+        _tk_send(fd, t, "\r\nX-B: HTTP/1.1 200 OK\r");
+        sleep_ms(5);
+        _tk_send(fd, t, "\n\r");
+        sleep_ms(5);
+        _tk_send(fd, t, "\n");
+        return 1;
+    }
+    _tk_send(fd, t, "\r\n");
+    return 1;
+}
+
+fn _tk_peer(arg) {
+    var fds: i64[16];
+    var tcs: i64[16];
+    var nths: i64[16];
+    var ids: i64[16];
+    var n = 0;
+    var buf[4096];
+    while (atomic_load(&_tk_stop) == 0) {
+        if (n < _TK_MAX && fd_wait_ready(_tk_lfd, 0, 1) == 1) {
+            var at, c = sock_accept(_tk_lfd);
+            if (is_err_result(at) == 0) {
+                sock_set_recv_timeout(c, 3, 0);
+                sock_set_nodelay(c, 1);
+                var t = 0;
+                if (_tk_tls == 1) { t = tls_accept(c, _tk_cert, _tk_cert_len, _tk_key, _tk_key_len); }
+                if (_tk_tls == 1 && t == 0) {
+                    sock_close(c);
+                } else {
+                    store64(&fds + n * 8, c);
+                    store64(&tcs + n * 8, t);
+                    store64(&nths + n * 8, 0);
+                    store64(&ids + n * 8, atomic_fetch_add(&_tk_conns, 1));
+                    n = n + 1;
+                }
+            }
+        }
+        var i = 0;
+        while (i < n) {
+            var fd = load64(&fds + i * 8);
+            var tc = load64(&tcs + i * 8);
+            if (fd_wait_ready(fd, 0, 0) != 1) {
+                i = i + 1;
+                continue;
+            }
+            var stay = _tk_read(fd, tc, &buf);
+            if (stay == 1) {
+                memcpy(&_tk_req, &buf, 1000);
+                store8(&_tk_req + 1000, 0);
+                atomic_store(&_tk_last, load64(&ids + i * 8));
+                atomic_fetch_add(&_tk_reqs, 1);
+                if (memeq(&buf, "POST ", 5) == 1) { atomic_fetch_add(&_tk_posts, 1); }
+                stay = _tk_answer(fd, tc, &buf, load64(&nths + i * 8));
+                store64(&nths + i * 8, load64(&nths + i * 8) + 1);
+            }
+            if (stay == 1) {
+                i = i + 1;
+                continue;
+            }
+            if (tc != 0) { tls_close(tc); }
+            sock_close(fd);
+            n = n - 1;
+            store64(&fds + i * 8, load64(&fds + n * 8));
+            store64(&tcs + i * 8, load64(&tcs + n * 8));
+            store64(&nths + i * 8, load64(&nths + n * 8));
+            store64(&ids + i * 8, load64(&ids + n * 8));
+        }
+    }
+    while (n > 0) {
+        n = n - 1;
+        if (load64(&tcs + n * 8) != 0) { tls_close(load64(&tcs + n * 8)); }
+        sock_close(load64(&fds + n * 8));
+    }
+    return 0;
+}
+
+# Start the peer on `port` (`tls` 1: over TLS): its thread, or 0 (the row then skips).
+fn _tk_start(port, tls): i64 {
+    if (_ts_threads() == 0) { return 0; }
+    if (tls == 1 && _tk_tls_ready() == 0) { return 0; }
+    _tk_lfd = _ts_listen(port);
+    if (_tk_lfd < 0) { return 0; }
+    _tk_tls = tls;
+    _tk_conns = 0;
+    _tk_last = 0 - 1;
+    _tk_reqs = 0;
+    _tk_posts = 0;
+    atomic_store(&_tk_stop, 0);
+    var th = thread_create(&_tk_peer, 0);
+    if (th == 0) { sock_close(_tk_lfd); }
+    return th;
+}
+
+fn _tk_end(th): i64 {
+    atomic_store(&_tk_stop, 1);
+    thread_join(th);
+    sock_close(_tk_lfd);
+    return 0;
+}
+
+# "http(s)://127.0.0.1:<port><path>" on the heap.
+fn _tk_url(port, path): i64 {
+    var b = "http://127.0.0.1:";
+    if (_tk_tls == 1) { b = "https://127.0.0.1:"; }
+    var d[24];
+    var n = fmt_int_buf(port, &d);
+    store8(&d + n, 0);
+    return _ts_cat(_ts_cat(b, &d), path);
+}
+
+# Put one connection to the peer in `pool`, as a request that opened it would leave it
+# there. Over TLS it trusts the fixture through a hook armed by hand: a request with a
+# policy is not pooled, and one without does not trust it.
+fn _tk_seed(pool, port): i64 {
+    var a = default_alloc();
+    var ctx = _sandhi_reqctx_new_a(a);
+    if (_tk_tls == 1) {
+        _sandhi_policy_pre_open_a(a, sandhi_tls_policy_new_trust_store("programs/_tls_fixtures/cert.pem"), ctx);
+    }
+    var oe[8];
+    var conn = _sandhi_http_open_a(a, sandhi_url_parse_a(a, _tk_url(port, "/")), "GET", 0, 0, 3000, 3000, 0, 0, ctx, &oe);
+    if (conn == 0) { return 0; }
+    # One answered request, so that the peer has seen the connection answer.
+    var r = _sandhi_http_exchange_keepalive_a(a, conn, _tk_plain_req(a, port), 0, 0, 0, 3000, 3000, 0,
+      pool, "127.0.0.1", port, _tk_tls, 0, 0);
+    if (sandhi_http_status(r) != 200) { return 0; }
+    return sandhi_http_pool_idle_count(pool);
+}
+
+fn _tk_plain_req(a, port): i64 {
+    var u = sandhi_url_parse_a(a, _tk_url(port, "/get"));
+    return _sandhi_client_build_request_va(a, "GET", "/get", _sandhi_client_host_header_a(a, u), 0, 0, 1);
+}
+
+# The rows' transport, in their messages.
+var _tk_name = 0;
+
+fn _tk_msg(what): i64 { return _ts_cat(_tk_name, what); }
+
+var _tk_events = 0;
+var _tk_stop_at = 0;
+
+# Count the event, and stop the stream at number `_tk_stop_at` (0: never).
+fn _tk_on(ctx, ev): i64 {
+    _tk_events = _tk_events + 1;
+    if (_tk_events == _tk_stop_at) { return 0; }
+    return 1;
+}
+
+# Options with the pool `p` and `read_ms`.
+fn _tk_opts(p, read_ms): i64 {
+    var o = sandhi_http_options_new();
+    sandhi_http_options_pool(o, p);
+    sandhi_http_options_read_ms(o, read_ms);
+    return o;
+}
+
+# A stream of `path` on the one idle connection of a pool, by `method`, stopped at event
+# `stop` (0: never): it runs on that connection, ends with `err` after `events` events,
+# and leaves the connection in the pool when `back` is 1, closed when it is 0. A
+# buffered GET after it is answered "ok", on the same connection when it was left there
+# and on a new one when it was not.
+fn _tk_case(port, method, path, read_ms, stop, err, events, back): i64 {
+    var p = sandhi_http_pool_new(4, 60000);
+    if (_tk_seed(p, port) != 1) {
+        assert_eq(0, 1, _tk_msg(_ts_cat(path, ": a pooled connection (the setup holds)")));
+        return 0;
+    }
+    var c0 = atomic_load(&_tk_conns);
+    _tk_events = 0;
+    _tk_stop_at = stop;
+    atomic_store(&_tk_late, 0);
+    var o = _tk_opts(p, read_ms);
+    var body = 0;
+    if (streq(method, "POST") == 1) { body = "x"; }
+    var bl = 0;
+    if (body != 0) { bl = 1; }
+    var r = sandhi_http_stream_opts(_tk_url(port, path), method, 0, body, bl, &_tk_on, 0, o);
+    assert_eq(sandhi_stream_err(r), err, _tk_msg(_ts_cat(path, ": the stream's outcome")));
+    assert_eq(_tk_events, events, _tk_msg(_ts_cat(path, ": its events")));
+    assert_eq(atomic_load(&_tk_conns), c0, _tk_msg(_ts_cat(path, ": it runs on the pooled connection")));
+    assert_eq(sandhi_http_err_reused(r), 0, _tk_msg(_ts_cat(path, ": an answer had begun")));
+    if (back == 1) {
+        assert_eq(sandhi_http_pool_idle_count(p), 1, _tk_msg(_ts_cat(path, ": which goes back")));
+    } else {
+        assert_eq(sandhi_http_pool_idle_count(p), 0, _tk_msg(_ts_cat(path, ": which is closed")));
+    }
+    if (_tk_tls == 0 || back == 1) {
+        if (streq(path, "/late") == 1) {
+            var end = clock_now_ms() + 3000;
+            while (atomic_load(&_tk_late) == 0 && clock_now_ms() < end) { sleep_ms(2); }
+            sleep_ms(20);
+        }
+        var g = sandhi_http_get_opts(_tk_url(port, "/get"), 0, _tk_opts(p, 3000));
+        var ok = 0;
+        if (sandhi_http_body_len(g) == 2 && memeq(sandhi_http_body(g), "ok", 2) == 1) { ok = 1; }
+        var want = c0;
+        if (back == 0 || streq(path, "/late") == 1) { want = c0 + 1; }
+        if (_tk_tls == 1 && want > c0) {
+            assert_eq(sandhi_http_err_kind(g), SANDHI_ERR_TLS, _tk_msg(_ts_cat(path, ": the next GET opens a new one")));
+        } else {
+            assert_eq(ok, 1, _tk_msg(_ts_cat(path, ": the next GET has its own answer")));
+            assert_eq(atomic_load(&_tk_conns), want, _tk_msg(_ts_cat(path, ": on the connection it should")));
+        }
+    }
+    sandhi_http_pool_close(p);
+    return 0;
+}
+
+# Every way a stream on a pool ends, over plaintext and TLS: the connection goes back
+# after a body that ended as its framing says, trailers read, and is closed by anything
+# else. Through 1.14.11 a stream took no pool, so each row's "runs on the pooled
+# connection" failed. Mutations, each failing its rows here: `must_close` left out of
+# `_sandhi_pool_settle` (/stop, /cut, /close and more), its status test (/404), the
+# trailers not read (/trail, /trail2), the bytes after them not seen (/trailx), those
+# after a Content-Length (/lenx, /lenx2), `_sandhi_pool_resp_closes` (/close, /http10),
+# the stopped stream (/sse stopped), the framing's end (/eof), the stream's timeouts not
+# set on the connection it took (/hang).
+fn test_stream_pool_put_back() {
+    var tls = 0;
+    while (tls < 2) {
+        var port = 23200 + tls;
+        var th = _tk_start(port, tls);
+        _tk_name = "pooled stream: ";
+        if (tls == 1) { _tk_name = "pooled TLS stream: "; }
+        if (th == 0) { assert_eq(1, 1, _tk_msg("loopback, threads or TLS unavailable — skipped")); return 0; }
+        _tk_case(port, "GET", "/sse", 3000, 0, SANDHI_OK, 2, 1);
+        _tk_case(port, "POST", "/sse", 3000, 0, SANDHI_OK, 2, 1);
+        _tk_case(port, "POST", "/len", 3000, 0, SANDHI_OK, 2, 1);
+        _tk_case(port, "GET", "/trail", 3000, 0, SANDHI_OK, 2, 1);
+        _tk_case(port, "GET", "/trail2", 3000, 0, SANDHI_OK, 2, 1);
+        _tk_case(port, "GET", "/304", 3000, 0, SANDHI_ERR_REMOTE, 0, 1);
+        _tk_case(port, "GET", "/302", 3000, 0, SANDHI_ERR_REMOTE, 0, 1);
+        _tk_case(port, "GET", "/late", 3000, 0, SANDHI_OK, 2, 1);
+        _tk_case(port, "GET", "/trailx", 3000, 0, SANDHI_OK, 2, 0);
+        _tk_case(port, "GET", "/lenx", 3000, 0, SANDHI_OK, 2, 0);
+        _tk_case(port, "GET", "/lenx2", 3000, 0, SANDHI_OK, 2, 0);
+        _tk_case(port, "GET", "/sse", 3000, 1, SANDHI_OK, 1, 0);
+        _tk_case(port, "GET", "/len", 3000, 2, SANDHI_OK, 2, 0);
+        _tk_case(port, "GET", "/404", 3000, 0, SANDHI_ERR_REMOTE, 0, 0);
+        _tk_case(port, "GET", "/close", 3000, 0, SANDHI_OK, 2, 0);
+        _tk_case(port, "GET", "/http10", 3000, 0, SANDHI_OK, 2, 0);
+        _tk_case(port, "GET", "/eof", 3000, 0, SANDHI_OK, 2, 0);
+        _tk_case(port, "GET", "/cut", 3000, 0, SANDHI_ERR_PROTOCOL, 1, 0);
+        # Its own read_ms, not the 3 s of the request that opened the connection.
+        var t0 = clock_now_ms();
+        _tk_case(port, "GET", "/hang", 400, 0, SANDHI_ERR_TIMEOUT, 1, 0);
+        assert_lt(clock_now_ms() - t0, 2000, _tk_msg("/hang: the stream ends at its read_ms"));
+        # The trailers' end never comes: the stream is whole and says so within the wait.
+        t0 = clock_now_ms();
+        _tk_case(port, "GET", "/trailno", 5000, 0, SANDHI_OK, 2, 0);
+        assert_lt(clock_now_ms() - t0, 2000, _tk_msg("/trailno: it does not wait read_ms for them"));
+        _tk_end(th);
+        tls = tls + 1;
+    }
+    return 0;
+}
+
+# What a pool changes and what it does not: two streams, then a GET, on one connection
+# (three through 1.14.11); a request with a pool asks the server to keep the
+# connection and one without still asks for the close; idle turns run on a pooled
+# connection; an https stream with a TLS policy passes the pool by, as a buffered request
+# does; total_ms ends a stream on a reused connection. Mutation: a policied stream on
+# the pool fails its rows.
+fn test_stream_pool_shared() {
+    var th = _tk_start(23202, 0);
+    if (th == 0) { assert_eq(1, 1, "stream pool: loopback or threads unavailable — skipped"); return 0; }
+    var p = sandhi_http_pool_new(4, 60000);
+    var o = _tk_opts(p, 3000);
+    _tk_events = 0;
+    _tk_stop_at = 0;
+    var u = _tk_url(23202, "/sse");
+    sandhi_http_stream_opts(u, "POST", 0, "x", 1, &_tk_on, 0, o);
+    assert(strstr(&_tk_req, "\r\nConnection: TE\r\n") > 0, "stream pool: the request asks to keep the connection");
+    sandhi_http_stream_opts(u, "POST", 0, "x", 1, &_tk_on, 0, o);
+    var g = sandhi_http_get_opts(_tk_url(23202, "/get"), 0, o);
+    assert_eq(sandhi_http_status(g), 200, "stream pool: a GET after two streams is answered");
+    assert_eq(_tk_events, 4, "stream pool: both streams had their events");
+    assert_eq(atomic_load(&_tk_conns), 1, "stream pool: all three on one connection");
+    sandhi_http_stream_opts(u, "POST", 0, "x", 1, &_tk_on, 0, o);
+    assert_eq(atomic_load(&_tk_conns), 1, "stream pool: and a stream after the GET");
+
+    _tk_idle_turns = 0;
+    sandhi_http_options_idle_ms(o, 100);
+    sandhi_http_options_idle_cb(o, &_tk_idle);
+    var r = sandhi_http_stream_opts(_tk_url(23202, "/gap"), "GET", 0, 0, 0, &_tk_on, 0, o);
+    assert_eq(sandhi_stream_err(r), SANDHI_OK, "stream pool: a stream with idle turns is OK");
+    assert(_tk_idle_turns >= 1, "stream pool: and has them on a pooled connection");
+    assert_eq(atomic_load(&_tk_conns), 1, "stream pool: the same connection");
+    assert_eq(sandhi_http_pool_idle_count(p), 1, "stream pool: which went back");
+
+    var od = _tk_opts(p, 0);
+    sandhi_http_options_total_ms(od, 300);
+    var t0 = clock_now_ms();
+    r = sandhi_http_stream_opts(_tk_url(23202, "/hang"), "GET", 0, 0, 0, &_tk_on, 0, od);
+    assert_eq(sandhi_stream_err(r), SANDHI_ERR_TIMEOUT, "stream pool: total_ms ends a stream on a reused connection");
+    assert_lt(clock_now_ms() - t0, 2000, "stream pool: in its time");
+    assert_eq(atomic_load(&_tk_conns), 1, "stream pool: still the same connection");
+    assert_eq(sandhi_http_pool_idle_count(p), 0, "stream pool: which is closed now");
+
+    # A body read to its end whose event is over the cap: an error closes the connection.
+    var ow = _tk_opts(p, 3000);
+    sandhi_http_options_max_response_bytes(ow, 128);
+    r = sandhi_http_stream_opts(_tk_url(23202, "/wide"), "GET", 0, 0, 0, &_tk_on, 0, ow);
+    assert_eq(sandhi_stream_err(r), SANDHI_ERR_PROTOCOL, "stream pool: an event over the cap is PROTOCOL");
+    assert_eq(sandhi_http_pool_idle_count(p), 0, "stream pool: and its connection is not pooled");
+
+    var none = sandhi_http_stream_opts(u, "POST", 0, "x", 1, &_tk_on, 0, 0);
+    assert_eq(sandhi_stream_err(none), SANDHI_OK, "stream pool: a stream without one is OK");
+    assert(strstr(&_tk_req, "\r\nConnection: close, TE\r\n") > 0, "stream pool: and still asks for the close");
+    assert_eq(atomic_load(&_tk_conns), 3, "stream pool: on its own connection");
+    _tk_end(th);
+    sandhi_http_pool_close(p);
+
+    th = _tk_start(23203, 1);
+    if (th == 0) { assert_eq(1, 1, "stream pool: TLS unavailable — skipped"); return 0; }
+    p = sandhi_http_pool_new(4, 60000);
+    assert_eq(_tk_seed(p, 23203), 1, "stream pool: a pooled TLS connection (the setup holds)");
+    o = _tk_opts(p, 3000);
+    sandhi_http_options_tls_policy(o, sandhi_tls_policy_new_trust_store("programs/_tls_fixtures/cert.pem"));
+    r = sandhi_http_stream_opts(_tk_url(23203, "/sse"), "GET", 0, 0, 0, &_tk_on, 0, o);
+    assert_eq(sandhi_stream_err(r), SANDHI_OK, "stream pool: a stream with a TLS policy is OK");
+    assert_eq(atomic_load(&_tk_conns), 2, "stream pool: on a connection of its own");
+    assert_eq(sandhi_http_pool_idle_count(p), 1, "stream pool: which is not pooled");
+    assert(strstr(&_tk_req, "\r\nConnection: close, TE\r\n") > 0, "stream pool: it asks for the close");
+    o = _tk_opts(p, 3000);
+    r = sandhi_http_stream_opts(_tk_url(23203, "/sse"), "GET", 0, 0, 0, &_tk_on, 0, o);
+    assert_eq(sandhi_stream_err(r), SANDHI_OK, "stream pool: one without a policy is OK");
+    assert_eq(atomic_load(&_tk_conns), 2, "stream pool: on the pooled one");
+    _tk_end(th);
+    sandhi_http_pool_close(p);
+    return 0;
+}
+
+var _tk_idle_turns = 0;
+
+fn _tk_idle(ctx, silent_ms): i64 {
+    _tk_idle_turns = _tk_idle_turns + 1;
+    return 1;
+}
+
+# A request on a connection the server closes without a byte: a GET is sent again, once,
+# on a new connection, and its callback sees one answer; a POST is not, and
+# `sandhi_http_err_reused` says why, for a stream and a buffered request alike. It is 0
+# for an answered request, a failure once an answer had begun (a 103 counts), a failure
+# on a new connection, a resent request's included, and a 0 response. A timeout before
+# any byte is 1 and is not sent again. Mutations: `_sandhi_pool_resend_ok` without its
+# method test sends the POST twice; without its `got` test resends the stream's /early; answering
+# false always fails the GET rows; `_sandhi_resp_set_reused` left out, or called whatever
+# `got` or `reused` is, fails the accessor's.
+fn test_request_on_dropped_conn() {
+    var th = _tk_start(23204, 0);
+    if (th == 0) { assert_eq(1, 1, "dropped conn: loopback or threads unavailable — skipped"); return 0; }
+    var k = 0;
+    while (k < 2) {
+        _tk_name = "dropped conn, buffered: ";
+        if (k == 1) { _tk_name = "dropped conn, stream: "; }
+        var p = sandhi_http_pool_new(4, 60000);
+        var out[24];
+
+        _tk_seed(p, 23204);
+        _tk_go(k, p, "GET", "/drop", 3000, &out);
+        assert_eq(load64(&out), SANDHI_OK, _tk_msg("a GET is answered"));
+        assert_eq(load64(&out + 8), 0, _tk_msg("and answered is not reused"));
+        assert_eq(load64(&out + 16), 2, _tk_msg("it was sent twice, no more"));
+        if (k == 1) { assert_eq(_tk_events, 2, _tk_msg("the callback saw one answer")); }
+
+        _tk_seed(p, 23204);
+        var posts = atomic_load(&_tk_posts);
+        _tk_go(k, p, "POST", "/drop", 3000, &out);
+        assert_eq(load64(&out), SANDHI_ERR_CONNECT, _tk_msg("a POST is CONNECT"));
+        assert_eq(load64(&out + 8), 1, _tk_msg("on a reused connection, no answer begun"));
+        assert_eq(atomic_load(&_tk_posts) - posts, 1, _tk_msg("and was sent once"));
+        assert_eq(_tk_events, 0, _tk_msg("the callback did not run"));
+        sandhi_http_pool_close(p);
+
+        _tk_go(k, p, "POST", "/gone", 3000, &out);
+        assert(load64(&out) != SANDHI_OK, _tk_msg("a POST on a new connection fails"));
+        assert_eq(load64(&out + 8), 0, _tk_msg("and that is not a reused one"));
+        assert_eq(load64(&out + 16), 1, _tk_msg("sent once"));
+
+        _tk_seed(p, 23204);
+        _tk_go(k, p, "GET", "/gone", 3000, &out);
+        assert(load64(&out) != SANDHI_OK, _tk_msg("a GET dropped twice fails"));
+        assert_eq(load64(&out + 8), 0, _tk_msg("on a new connection the second time"));
+        assert_eq(load64(&out + 16), 2, _tk_msg("sent twice, no more"));
+
+        _tk_seed(p, 23204);
+        _tk_go(k, p, "GET", "/early", 3000, &out);
+        assert(load64(&out) != SANDHI_OK, _tk_msg("a GET dropped after a 103 fails"));
+        assert_eq(load64(&out + 8), 0, _tk_msg("an answer had begun"));
+        assert_eq(load64(&out + 16), 1, _tk_msg("so it was sent once"));
+
+        _tk_seed(p, 23204);
+        _tk_go(k, p, "GET", "/cut", 3000, &out);
+        assert_eq(load64(&out), SANDHI_ERR_PROTOCOL, _tk_msg("a GET whose answer is cut short is PROTOCOL"));
+        assert_eq(load64(&out + 8), 0, _tk_msg("an answer had begun there too"));
+        assert_eq(load64(&out + 16), 1, _tk_msg("and it was sent once"));
+
+        _tk_seed(p, 23204);
+        _tk_go(k, p, "GET", "/mute", 200, &out);
+        assert_eq(load64(&out), SANDHI_ERR_TIMEOUT, _tk_msg("a GET nobody answers is TIMEOUT"));
+        assert_eq(load64(&out + 8), 1, _tk_msg("on a reused connection too"));
+        assert_eq(load64(&out + 16), 1, _tk_msg("never sent again"));
+        sandhi_http_pool_close(p);
+        k = k + 1;
+    }
+    _tk_end(th);
+    assert_eq(sandhi_http_err_reused(0), 0, "dropped conn: a 0 response is 0");
+    return 0;
+}
+
+# One request on the pool `p`, buffered (`k` 0) or a stream: its error kind, what
+# `sandhi_http_err_reused` says and how many requests the peer read, in the three words
+# at `out`.
+fn _tk_go(k, p, method, path, read_ms, out): i64 {
+    var n0 = atomic_load(&_tk_reqs);
+    var o = _tk_opts(p, read_ms);
+    var u = _tk_url(23204, path);
+    var body = 0;
+    var bl = 0;
+    if (streq(method, "POST") == 1) {
+        body = "x";
+        bl = 1;
+    }
+    _tk_events = 0;
+    _tk_stop_at = 0;
+    var r = 0;
+    if (k == 0) {
+        if (bl == 1) { r = sandhi_http_post_opts(u, 0, body, bl, o); }
+        else { r = sandhi_http_get_opts(u, 0, o); }
+        store64(out, sandhi_http_err_kind(r));
+    } else {
+        r = sandhi_http_stream_opts(u, method, 0, body, bl, &_tk_on, 0, o);
+        store64(out, sandhi_stream_err(r));
+    }
+    store64(out + 8, sandhi_http_err_reused(r));
+    store64(out + 16, atomic_load(&_tk_reqs) - n0);
+    return 0;
+}
+
+# An MCP stream uses the pool of its endpoint's registered options, for an event stream
+# and for a JSON answer.
+fn test_mcp_stream_pooled() {
+    var th = _tk_start(23205, 0);
+    if (th == 0) { assert_eq(1, 1, "mcp pool: loopback or threads unavailable — skipped"); return 0; }
+    var p = sandhi_http_pool_new(4, 60000);
+    sandhi_rpc_set_default_options("http://127.0.0.1:23205/", _tk_opts(p, 3000));
+    _tk_stop_at = 0;
+    _tk_events = 0;
+    var r = sandhi_rpc_mcp_stream(_tk_url(23205, "/sse"), "tools/call", "{}", &_tk_on, 0);
+    assert_eq(sandhi_stream_err(r), SANDHI_OK, "mcp pool: an event stream is OK");
+    r = sandhi_rpc_mcp_stream(_tk_url(23205, "/json"), "tools/call", "{}", &_tk_on, 0);
+    assert_eq(sandhi_stream_err(r), SANDHI_OK, "mcp pool: a JSON answer is OK");
+    r = sandhi_rpc_mcp_stream(_tk_url(23205, "/sse"), "tools/call", "{}", &_tk_on, 0);
+    assert_eq(_tk_events, 5, "mcp pool: every event came");
+    assert_eq(atomic_load(&_tk_conns), 1, "mcp pool: on one connection");
+    sandhi_rpc_set_default_options("http://127.0.0.1:23205/", 0);
+    _tk_end(th);
+    sandhi_http_pool_close(p);
+    return 0;
+}
+
+var _tk_mt_pool = 0;
+var _tk_mt_ok = 0;
+
+fn _tk_mt_on(ctx, ev): i64 {
+    atomic_fetch_add(ctx, 1);
+    return 1;
+}
+
+fn _tk_mt_worker(arg) {
+    var i = 0;
+    while (i < 10) {
+        var got[8];
+        store64(&got, 0);
+        var r = sandhi_http_stream_opts("http://127.0.0.1:23206/trail", "POST", 0, "x", 1, &_tk_mt_on, &got,
+          _tk_opts(_tk_mt_pool, 5000));
+        if (sandhi_stream_err(r) == SANDHI_OK && load64(&got) == 2) { atomic_fetch_add(&_tk_mt_ok, 1); }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Four threads, ten streams each, on one pool: every one is answered in full, on no more
+# connections than there are threads.
+fn test_stream_pool_threads() {
+    var th = _tk_start(23206, 0);
+    if (th == 0) { assert_eq(1, 1, "stream pool threads: loopback or threads unavailable — skipped"); return 0; }
+    _tk_mt_pool = sandhi_http_pool_new(8, 60000);
+    _tk_mt_ok = 0;
+    var ws: i64[4];
+    var i = 0;
+    while (i < 4) { store64(&ws + i * 8, thread_create(&_tk_mt_worker, 0)); i = i + 1; }
+    i = 0;
+    while (i < 4) { thread_join(load64(&ws + i * 8)); i = i + 1; }
+    assert_eq(_tk_mt_ok, 40, "stream pool threads: all 40 streams had both events");
+    assert(atomic_load(&_tk_conns) <= 4, "stream pool threads: on at most four connections");
+    _tk_end(th);
+    sandhi_http_pool_close(_tk_mt_pool);
+    return 0;
+}
+
+# The pool owns its connections, not the stream's allocator: a stream through an arena
+# leaves nothing of the arena in the pool (its bytes overwritten, the next request is
+# answered on the same connection), and with a pool on the freelist neither does one on
+# the global heap (an alloc_reset(), and 1 MB the program then fills). Runs last: the
+# reset takes everything the suite allocated. Mutation: the route's key made in the
+# request's allocator fails it.
+fn test_stream_pool_owns_conn() {
+    var th = _tk_start(23207, 0);
+    if (th == 0) { assert_eq(1, 1, "stream pool memory: loopback or threads unavailable — skipped"); return 0; }
+    var p = sandhi_http_pool_new_a(fl_allocator(), 4, 60000);
+    var a = arena_allocator(262144);
+    _tk_events = 0;
+    _tk_stop_at = 0;
+    var r = sandhi_http_stream_opts_a(a, "http://127.0.0.1:23207/sse", "POST", 0, "x", 1, &_tk_on, 0, _tk_opts(p, 3000));
+    assert_eq(sandhi_stream_err(r), SANDHI_OK, "stream pool memory: a stream through an arena is OK");
+    reset_via(a);
+    memset(alloc_via(a, 200000), 0x55, 200000);
+    r = sandhi_http_stream_opts("http://127.0.0.1:23207/sse", "POST", 0, "x", 1, &_tk_on, 0, _tk_opts(p, 3000));
+    assert_eq(sandhi_stream_err(r), SANDHI_OK, "stream pool memory: the arena reused, the next one is OK");
+    assert_eq(atomic_load(&_tk_conns), 1, "stream pool memory: on the same connection");
+    alloc_reset();
+    var m = alloc(1000000);
+    memset(m, 0x55, 1000000);
+    r = sandhi_http_stream_opts("http://127.0.0.1:23207/sse", "POST", 0, "x", 1, &_tk_on, 0, _tk_opts(p, 3000));
+    assert_eq(sandhi_stream_err(r), SANDHI_OK, "stream pool memory: after alloc_reset(), one more is OK");
+    assert_eq(_tk_events, 6, "stream pool memory: with every event");
+    assert_eq(atomic_load(&_tk_conns), 1, "stream pool memory: still on it");
+    var bad = 0;
+    var i = 0;
+    while (i < 1000000) {
+        if (load8(m + i) != 0x55) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "stream pool memory: and nothing was written over the program's");
+    _tk_end(th);
+    sandhi_http_pool_close(p);
+    return 0;
+}
+
 fn main() {
     _ts_sink_buf = alloc(65537);
     _ts_last_data = alloc(4096);
@@ -2212,6 +2932,19 @@ fn main() {
 
     test_group("stream/1141/head_oom_never_ok_wrong");
     test_head_oom_never_ok_wrong();
+
+    test_group("stream/11412/pool_put_back");
+    test_stream_pool_put_back();
+    test_stream_pool_shared();
+    test_mcp_stream_pooled();
+    test_stream_pool_threads();
+
+    test_group("stream/11412/request_on_dropped_conn");
+    test_request_on_dropped_conn();
+
+    # Last: it resets the global heap.
+    test_group("stream/11412/pool_owns_conn");
+    test_stream_pool_owns_conn();
 
     return assert_summary();
 }

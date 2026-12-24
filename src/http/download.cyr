@@ -179,7 +179,7 @@ fn _sandhi_dl_open_drain_a(a, url, headers, opts): i64 {
 
     var deadline_ms = _sandhi_stream_deadline(opts);
     store64(hop + SANDHI_DL_HOP_DEADLINE, deadline_ms);
-    var req = _sandhi_stream_build_req_a(a, u, "GET", headers, 0);
+    var req = _sandhi_stream_build_req_a(a, u, "GET", headers, 0, 0);
     if (req == 0) { return hop; }
 
     # TLS policy — the same pre/post-open bracketing as the stream path.
@@ -233,7 +233,7 @@ fn _sandhi_dl_drain_headers_dl_a(a, hop, conn, read_ms, deadline_ms): i64 {
         store64(hop + SANDHI_DL_HOP_ERR, SANDHI_ERR_INTERNAL);
         return hop;
     }
-    var he = _sandhi_stream_read_head(conn, buf, scratch, _SANDHI_DL_WORK_CAP, read_ms, deadline_ms);
+    var he = _sandhi_stream_read_head(conn, buf, scratch, _SANDHI_DL_WORK_CAP, read_ms, deadline_ms, 0);
     fl_free(scratch);
     var hd[24];
     var status = 0;

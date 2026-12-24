@@ -1127,6 +1127,11 @@ fn sandhi_http_options_total_ms(opts, ms): i64 {
 # closed and the request sent once more on a fresh conn, when its method is
 # idempotent (GET, HEAD, OPTIONS, TRACE, PUT, DELETE) or none of it was
 # written. A request with a TLS policy never uses the pool. 1.14.0
+#
+# 1.14.12 — a stream (`sandhi_http_stream_opts`, `sandhi_rpc_mcp_stream`) uses the pool
+# by the same rules, over HTTP/1.1. Its conn goes back once the body has ended as its
+# framing says, trailers read; a stream the callback stopped, or that was cut, timed
+# out or ran to the server's close, closes it. Downloads take no pool.
 fn sandhi_http_options_pool(opts, pool): i64 {
     store64(opts + SANDHI_HTTP_OPT_OFF_POOL, pool);
     return 0;
