@@ -48,6 +48,54 @@ When the pool is attached, sandhi:
 4. Puts the conn back on 2xx/3xx **and** no server `Connection: close` header;
    otherwise closes it.
 
+## Streams
+
+Since 1.14.12 a stream (`sandhi_http_stream_opts`, and `sandhi_rpc_mcp_stream` through its
+endpoint's registered options) uses the pool in its options by the same rules, so streams
+and buffered requests to one host share connections. Through 1.14.11 a stream opened a
+connection of its own and closed it, whatever its options said.
+
+```
+var opts = sandhi_http_options_new();
+sandhi_http_options_pool(opts, pool);
+
+var r1 = sandhi_http_stream_opts(url, "POST", hdrs, body, body_len, &on_event, ctx, opts);
+var r2 = sandhi_http_stream_opts(url, "POST", hdrs, body, body_len, &on_event, ctx, opts);
+# r2 runs on r1's connection: no DNS lookup, no TCP and no TLS handshake.
+```
+
+- **The conn goes back once the body has ended as its framing says:** the last chunk and its
+  trailers read, or `Content-Length` met. The trailers are dropped. If their end does not
+  come within 250 ms the conn is closed, and the stream's result is what it was.
+- **It is closed when the stream did not end that way:** the callback (or an idle turn)
+  stopped it, it was cut, timed out or failed, or its body ran to the server's close. A
+  callback that answers `0` at the last event it wants costs the next request a handshake;
+  let it answer `1` and the stream ends by itself.
+- Streams speak HTTP/1.1. A pooled h2 connection is not used by one, and is left as it is.
+- A stream with a TLS policy on an `https://` URL passes the pool by, as a buffered request
+  with one does. Downloads take no pool.
+
+## When a reused connection fails
+
+A server may close an idle connection just as a request goes out on it. When the conn fails
+before any byte of an answer, sandhi closes it and sends the request once more on a new
+one, if the method is idempotent (`GET`, `HEAD`, `OPTIONS`, `TRACE`, `PUT`, `DELETE`) or none of
+it had been written. A `POST` the server may have read is never sent again: it comes back as
+`SANDHI_ERR_CONNECT` or `SANDHI_ERR_TLS`. Since 1.14.12 one accessor says that this is what
+happened, for a response and for a stream result alike:
+
+```
+if (sandhi_http_err_reused(r) == 1) {
+    # The request failed on a connection the pool handed out, and nothing of an
+    # answer had come. The endpoint may be fine: a new connection is a new try.
+}
+```
+
+It is `0` for an answered request, for a failure on a new connection (the second try's
+included), and once an answer had begun. A `SANDHI_ERR_TIMEOUT` with nothing received on a
+reused connection is `1` too: read it with the error kind, since the server may still be at
+work. It answers for an `_auto` request on a pooled h2 connection as well.
+
 ## Take / evict semantics
 
 - **LIFO take** — freshest conn for the route comes out first. Keeps recent TCP /
@@ -81,6 +129,7 @@ leaks into the other. TLS-to-TLS-same-host-different-port is also its own route.
 - HTTP/1.0 response without `Connection: keep-alive`, or a close-delimited body.
 - Server sent bytes past the end of the response (the conn is out of step), held by the
   TLS layer ones included (since 1.14.11).
+- A stream ended before its body did (see [Streams](#streams)).
 
 Idle conns past the idle timeout are closed wherever they sit in a route's list: a
 take or put on the route closes its stale ones, and once per idle timeout a put closes

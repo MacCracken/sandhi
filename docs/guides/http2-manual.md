@@ -64,6 +64,11 @@ promotion described above, and caches the h2 conn when the peer picks h2. Redire
 are followed per hop on either protocol, and the `_retry` verbs send every attempt
 through `sandhi_http_request_auto`.
 
+An idle HTTP/1.1 connection of the route stops the promotion: the request uses it instead.
+Since 1.14.12 a stream on the pool leaves one there, as the plain pooled verbs always have. A
+program that streams and wants h2 for its `_auto` requests to the same host gives the
+streams a pool of their own. An h2 connection already in the pool is still used first.
+
 Convenience verbs: `sandhi_http_get_auto`, `_head_auto`, `_post_auto`, `_put_auto`,
 `_patch_auto`, `_delete_auto` — all mirror the 1.1 signatures.
 

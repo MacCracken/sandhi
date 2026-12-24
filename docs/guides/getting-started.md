@@ -64,6 +64,7 @@ Every public verb returns a `sandhi_response*`. The accessors live in
 | `sandhi_http_headers(r)`    | `sandhi_headers*` block (never 0)               |
 | `sandhi_http_err_kind(r)`   | `SandhiErrorKind` — `SANDHI_OK` on success      |
 | `sandhi_http_err_message(r)`| Optional context cstr, or 0                     |
+| `sandhi_http_err_reused(r)` | 1 when it failed on a reused connection before any answer (1.14.12; see [connection-pool.md](connection-pool.md#when-a-reused-connection-fails)) |
 
 Always check `sandhi_http_err_kind` first — on a transport failure (`CONNECT`,
 `TLS`, `TIMEOUT`, `PARSE`, `DISCOVERY`, `PROTOCOL`) `status` will be 0 and

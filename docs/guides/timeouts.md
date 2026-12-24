@@ -108,8 +108,8 @@ handshake) is also bounded as a whole by what is left of the deadline. Since 1.1
 off at `total_ms` only, so a request with a short `read_ms` and a long `total_ms` now ends
 `SANDHI_ERR_TIMEOUT` at `read_ms` over HTTPS, as it always has over HTTP. `write_ms` still
 applies over TLS only without `total_ms`: with it, a peer that stops reading holds an
-upload until `total_ms` (the TLS layer's idle timeout ends a write whose peer is reading,
-see the roadmap).
+upload until `total_ms` (through cyrius 6.8.0 the TLS layer's idle timeout ended a write
+whose peer was reading; see the roadmap).
 
 Signals: a connect, read or write that a signal interrupts (`EINTR`: on Linux any signal, a
 stop and continue of the process included, while the socket has a receive or send timeout;
@@ -146,7 +146,9 @@ end-to-end bound across hops, lower `max_hops` or measure externally.
 
 Pool interaction: when a connection is taken from the pool, the connect phase is
 skipped entirely (and its timeout doesn't apply). `read_ms` / `write_ms` still
-apply normally — they're set on the fd. `total_ms` still bounds the outer loop.
+apply normally — they're set on the fd. `total_ms` still bounds the outer loop. The same
+holds for a stream on a pool (since 1.14.12). After a chunked stream's last chunk it waits up
+to 250 ms, never past `total_ms`, for the end of the trailers, to keep the connection.
 
 ## Typical settings
 
