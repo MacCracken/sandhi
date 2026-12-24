@@ -41,7 +41,11 @@ put on its roadmap.
 
 ## Sandhi-side defects
 
-**Open:** none.
+**Open:**
+
+| Doc | Reporter | State |
+|-----|----------|-------|
+| [`2026-12-23-hoosh-streams-take-no-pool-and-a-post-is-two-writes.md`](2026-12-23-hoosh-streams-take-no-pool-and-a-post-is-two-writes.md) | hoosh 2.15.5 | **Open.** Performance, no defect: the stream verbs take no pool, an HTTP/1.1 POST is two writes without `TCP_NODELAY`, and a failure does not say it was on a reused connection. Checked at 1.14.11. |
 
 The last eight closed together at **1.14.0**, all consumer-filed between 2026-11-02 and 2026-11-17
 (bote, hoosh, agnostic, agnosai, ushma, selah, pramana): see the top of the [Archived](#archived-resolved)
