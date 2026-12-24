@@ -4706,7 +4706,9 @@ fn sandhi_http_err_message(r): i64 { if (r == 0) { return 0; } return load64(r +
 # It tells a POST that met a connection the server had closed from one that failed on
 # a new connection. Neither is sent again: whether the server had acted on it is not
 # known. The error kind says how it failed, a timeout included. A request that was sent
-# again on a new connection and failed there reads 0. 1.14.12 (filed by hoosh)
+# again on a new connection and failed there reads 0, and so does one sandhi refused
+# itself or had no memory for: that is not the connection's failure. 1.14.12 (filed by
+# hoosh)
 fn sandhi_http_err_reused(r): i64 { if (r == 0) { return 0; } return load64(r + SANDHI_RESP_OFF_ERR_REUSED); }
 
 # Set the word `sandhi_http_err_reused` reads on the response or stream result `r`
@@ -7469,7 +7471,7 @@ fn _sandhi_http_exchange_keepalive_a(a, conn, req, body, body_len, max_bytes,
 # 1.14.12 — when it is sent again and when the conn goes back are the pool's rules,
 # shared with the streams (`_sandhi_pool_resend_ok`, `_sandhi_pool_settle`), and a
 # request that failed on a reused conn before any of an answer says so
-# (`sandhi_http_err_reused`).
+# (`sandhi_http_err_reused`, by `_sandhi_pool_failed_reused`).
 fn _sandhi_http_exchange_keepalive_rc_a(a, conn, req, body, body_len, max_bytes,
   read_ms, write_ms, deadline_ms, pool, host, port, use_tls, reused, retry_ok, again_cell, ctx): i64 {
     store64(again_cell, 0);
@@ -7488,7 +7490,7 @@ fn _sandhi_http_exchange_keepalive_rc_a(a, conn, req, body, body_len, max_bytes,
         var er = 0;
         if (nread < 0) { er = _sandhi_http_exchange_err_a(a, nread, &x, max_bytes); }
         else { er = _sandhi_resp_err_a(a, SANDHI_ERR_CONNECT); }
-        if (reused == 1 && got == 0) { _sandhi_resp_set_reused(er); }
+        if (_sandhi_pool_failed_reused(reused, nread, got) == 1) { _sandhi_resp_set_reused(er); }
         return er;
     }
     sandhi_prof_record_recv(load64(&x + _SANDHI_XCHG_OFF_CAP), nread);
@@ -8954,6 +8956,15 @@ fn _sandhi_pool_resend_ok(reused, n, sent, got, retry_ok): bool {
     if (n != 0 && n != 0 - 1 && n != 0 - _SANDHI_RECV_TLS) { return false; }
     if (retry_ok == 1 || sent == 0) { return true; }
     return false;
+}
+
+# 1 when a request that failed did so with its reused conn (`reused`) and before any byte
+# of an answer (`got`): what `sandhi_http_err_reused` says, for the buffered verbs and the
+# streams. `n` is how it failed, as for `_sandhi_pool_resend_ok`; a timeout counts. Want of
+# memory does not: a new conn would not help it. 1.14.12
+fn _sandhi_pool_failed_reused(reused, n, got): bool {
+    if (reused != 1 || got != 0 || n == 0 - _SANDHI_RECV_OOM) { return false; }
+    return true;
 }
 
 # ================================================================

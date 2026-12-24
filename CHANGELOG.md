@@ -42,7 +42,8 @@ Measured over a loopback that delays each direction by 20 ms (a round trip of 40
 - **http: `sandhi_http_err_reused(r)`** is 1 when the request failed on a connection its pool handed out and no byte of an
   answer had come; else 0, and 0 for a 0 response. It answers for a response and for a stream result, over HTTP/1.1 and
   for an `_auto` request on a pooled h2 connection. A timeout before any answer is 1 too, so read it with the error kind.
-  A request sent again on a new connection that fails there is 0.
+  A request sent again on a new connection that fails there is 0. So is one sandhi refused itself (a header list over the
+  h2 server's limit) or had no memory for: a new connection would not help it.
 - **http/stream: streams on a pool.** The request asks the server to keep the connection, an idle one is taken before the
   host is resolved, and it goes back once the body has ended as its framing says: the last chunk and its trailers read, or
   `Content-Length` met. The rules are the buffered verbs', in one place for both: a 2xx or 3xx, no `Connection: close`, no
@@ -79,17 +80,18 @@ Measured over a loopback that delays each direction by 20 ms (a round trip of 40
 
 ### Verification
 
-- **6,082 assertions** on Linux, all passing: sandhi 1,137, h2 1,798, alloc 643, rpc 500, server 309, client 720, h2_live
-  281, stream 616, discovery 77, raw include 1. Each new test was run on 1.14.11's sources and fails there. 40 mutants made by
-  hand, one for each rule of the put-back, the resend, the accessor and the option: 39 fail a row, and the last changes
+- **6,104 assertions** on Linux, all passing: sandhi 1,137, h2 1,798, alloc 643, rpc 500, server 309, client 720, h2_live
+  293, stream 626, discovery 77, raw include 1. Each new test was run on 1.14.11's sources and fails there. 46 mutants made by
+  hand, of the put-back, the trailers' wait, the resend, the accessor and the option: 45 fail a row, and the last changes
   nothing (a response the parser refused has status 0, which already closes its connection).
-- Real hosts, cross-built with 6.8.1: macOS arm64 and Intel 6,032 each, aarch64 Linux (Raspberry Pi) 6,082, Windows 11
-  5,956; under wine 5,960. All passing.
+- Real hosts, cross-built with 6.8.1: macOS arm64 and Intel 6,054 each, aarch64 Linux (Raspberry Pi) 6,104, Windows 11
+  5,978; under wine 5,982. All passing.
 - `cyrius fuzz` 15/15, plain and `--poison=ab`; `programs-compile-check`, `surface-link-check`, lint (CI's allowlist), fmt
   and vet clean; the smoke builds (DCE, libssl, aarch64) pass.
 - riscv64: cyrius 6.8.1 cannot build sandhi yet, as it could not 1.14.11 (sakshi 2.7.2 has no riscv64 arm, and three
-  emitters are not written). With sakshi 2.7.3 and the compiler of cyrius 6.8.2's riscv64 lane every suite compiles, and
-  the two that hold this release's rows pass on an Orange Pi RV2 (stream 616, client 720).
+  emitters are not written). With sakshi 2.7.3 and the compiler of cyrius 6.8.2's riscv64 lane all ten suites pass on an
+  Orange Pi RV2 (6,104). Two rows of `server.tcyr` send 150 KB now, not 300: the board decrypts about 200 KB a second, and
+  the server drains a refused peer for 1 s.
 - All five dist bundles regenerated with `cyrius distlib --all` (a second run changes nothing); the `.deps` files are the
   same.
 
