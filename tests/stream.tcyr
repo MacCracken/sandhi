@@ -2122,6 +2122,7 @@ fn test_head_oom_never_ok_wrong() {
 #   /trail   /sse with two trailers, the last one's text a whole response
 #   /trail2  the same in five writes, 5 ms apart
 #   /trailno the last chunk's line, and never the end of the trailers
+#   /trailbig /sse with one trailer of 100 KB, ended
 #   /trailx  /trail and, in the same write, a response nobody asked for
 #   /lenx    /len and, in the same write, 5 bytes past its length
 #   /lenx2   the same, its head in a write of its own 20 ms before
@@ -2288,6 +2289,10 @@ fn _tk_answer(fd, t, buf, nth): i64 {
     }
     _tk_send(fd, t, _tk_sse);
     if (_tk_is(buf, "/trailno") == 1) { return 1; }
+    if (_tk_is(buf, "/trailbig") == 1) {
+        _tk_send(fd, t, _ts_cat(_ts_cat("X-A: ", _ts_repeat("t", 100000)), "\r\n\r\n"));
+        return 1;
+    }
     if (_tk_is(buf, "/trail2") == 1) {
         sleep_ms(5);
         _tk_send(fd, t, "X-A: 1");
@@ -2554,8 +2559,10 @@ fn test_stream_pool_put_back() {
 # (three through 1.14.11); a request with a pool asks the server to keep the
 # connection and one without still asks for the close; idle turns run on a pooled
 # connection; an https stream with a TLS policy passes the pool by, as a buffered request
-# does; total_ms ends a stream on a reused connection. Mutation: a policied stream on
-# the pool fails its rows.
+# does; total_ms ends a stream on a reused connection. The trailers are not waited for
+# past total_ms, nor read past 64 KiB. Mutations: a policied stream on the pool fails its
+# rows; `_sandhi_strm_trailers` without its deadline, or without its size bound, fails
+# the row that names it.
 fn test_stream_pool_shared() {
     var th = _tk_start(23202, 0);
     if (th == 0) { assert_eq(1, 1, "stream pool: loopback or threads unavailable — skipped"); return 0; }
@@ -2603,6 +2610,25 @@ fn test_stream_pool_shared() {
     assert_eq(sandhi_stream_err(none), SANDHI_OK, "stream pool: a stream without one is OK");
     assert(strstr(&_tk_req, "\r\nConnection: close, TE\r\n") > 0, "stream pool: and still asks for the close");
     assert_eq(atomic_load(&_tk_conns), 3, "stream pool: on its own connection");
+
+    # total_ms is 100 here and the wait's own bound 250. The best of five, for a busy machine.
+    var ot = _tk_opts(p, 0);
+    sandhi_http_options_total_ms(ot, 100);
+    var best = 1000000;
+    var tries = 0;
+    while (tries < 5 && best >= 250) {
+        t0 = clock_now_ms();
+        r = sandhi_http_stream_opts(_tk_url(23202, "/trailno"), "GET", 0, 0, 0, &_tk_on, 0, ot);
+        var took = clock_now_ms() - t0;
+        if (sandhi_stream_err(r) == SANDHI_OK && took < best) { best = took; }
+        tries = tries + 1;
+    }
+    assert(best < 1000000, "stream pool: trailers that never end leave the stream OK under total_ms");
+    assert_lt(best, 250, "stream pool: and are not waited for past it");
+    assert_eq(sandhi_http_pool_idle_count(p), 0, "stream pool: the connection is closed");
+    r = sandhi_http_stream_opts(_tk_url(23202, "/trailbig"), "GET", 0, 0, 0, &_tk_on, 0, _tk_opts(p, 3000));
+    assert_eq(sandhi_stream_err(r), SANDHI_OK, "stream pool: a stream with a 100 KB trailer is OK");
+    assert_eq(sandhi_http_pool_idle_count(p), 0, "stream pool: and its connection is closed");
     _tk_end(th);
     sandhi_http_pool_close(p);
 
