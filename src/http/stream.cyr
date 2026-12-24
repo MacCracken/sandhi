@@ -726,7 +726,7 @@ fn _sandhi_stream_opts_mode_a(a, url, method, user_headers, body, body_len, cb, 
         _sandhi_conn_set_rw_ms(conn, sandhi_http_options_get_read_ms(opts), sandhi_http_options_get_write_ms(opts));
     }
     var cap = sandhi_http_options_bytes(opts);
-    var leg[64];
+    var leg[72];
     var got = 0;
     loop {
         if (conn == 0) {
@@ -769,7 +769,7 @@ fn _sandhi_stream_run_a(a, conn, req, body, body_len, cb, ctx, cap, deadline_ms,
 
 # The same in stream mode `mode` (`_sandhi_stream_opts_mode_a`). 1.14.1
 fn _sandhi_stream_run_mode_a(a, conn, req, body, body_len, cb, ctx, cap, deadline_ms, opts, mode): i64 {
-    var leg[64];
+    var leg[72];
     _sandhi_stream_leg_a(a, conn, req, body, body_len, cb, ctx, cap, deadline_ms, opts, mode, 0, &leg);
     sandhi_conn_close(conn);
     return _sandhi_stream_leg_result_a(a, &leg);
@@ -785,7 +785,8 @@ const _SANDHI_LEG_SENT    = 32;   # request bytes written
 const _SANDHI_LEG_GOT     = 40;   # answer bytes read up to the end of its head
 const _SANDHI_LEG_IO      = 48;   # what the last read of the head, or a failed write, returned
 const _SANDHI_LEG_CLOSE   = 56;   # 1 when the conn must not carry another request
-const _SANDHI_LEG_SIZE    = 64;
+const _SANDHI_LEG_HEAD    = 64;   # 1 when the request is a HEAD
+const _SANDHI_LEG_SIZE    = 72;
 
 # A new leg in the cell `leg`: nothing written or read, the conn to be closed.
 fn _sandhi_stream_leg_init(leg): i64 {
@@ -810,6 +811,7 @@ fn _sandhi_stream_leg_a(a, conn, req, body, body_len, cb, ctx, cap, deadline_ms,
     var req_data = 0;
     if (req != 0) { req_data = str_data(req); }
     if (req_data == 0) { return 0; }
+    if (_sandhi_req_is_head(req_data) == 1) { store64(leg + _SANDHI_LEG_HEAD, 1); }
     # 1.14.0 — the writes are bounded by the deadline too.
     var write_ms = sandhi_http_options_get_write_ms(opts);
     var sent = leg + _SANDHI_LEG_SENT;
@@ -1088,6 +1090,9 @@ fn _sandhi_strm_push(st, src, n): i64 {
 # Read the head, set up the body framing: the status, or `0 - SANDHI_ERR_*`.
 # A 204 or 304 has no body. In mode _SANDHI_STREAM_JSON_OK a 2xx
 # `application/json` head makes the body one event (1.14.1).
+#
+# 1.14.12 — nor does the answer to a HEAD, whatever its Content-Length says: the stream
+# waited for the body, and read the server's close as PROTOCOL.
 fn _sandhi_strm_head_a(a, st, deadline_ms, opts): i64 {
     var body = load64(st + _SANDHI_STRM_BODY);
     var he = _sandhi_stream_read_head(load64(st + _SANDHI_STRM_CONN), body,
@@ -1109,7 +1114,9 @@ fn _sandhi_strm_head_a(a, st, deadline_ms, opts): i64 {
     } else {
         store64(st + _SANDHI_STRM_LEFT, load64(&hd + 16));
     }
-    if (status == 204 || status == 304) {
+    var bodiless = 0;
+    if (load64(st + _SANDHI_STRM_LEG) != 0) { bodiless = load64(load64(st + _SANDHI_STRM_LEG) + _SANDHI_LEG_HEAD); }
+    if (status == 204 || status == 304 || bodiless == 1) {
         _sandhi_sb_free(load64(st + _SANDHI_STRM_DEC));
         store64(st + _SANDHI_STRM_DEC, 0);
         store64(st + _SANDHI_STRM_LEFT, 0);
@@ -1173,7 +1180,7 @@ fn _sandhi_stream_read_loop_a(a, conn, cb, ctx, cap, deadline_ms, opts): i64 {
 # _SANDHI_STREAM_JSON_OK a 2xx application/json body that ends cleanly is
 # handed to `cb` as one event once it has ended. 1.14.1
 fn _sandhi_stream_read_loop_mode_a(a, conn, cb, ctx, cap, deadline_ms, opts, mode): i64 {
-    var leg[64];
+    var leg[72];
     _sandhi_stream_leg_init(&leg);
     _sandhi_stream_read_leg_a(a, conn, cb, ctx, cap, deadline_ms, opts, mode, 0, &leg);
     return _sandhi_stream_leg_result_a(a, &leg);
