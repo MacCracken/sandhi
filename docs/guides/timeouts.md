@@ -144,11 +144,14 @@ plaintext read is still bounded by `SO_RCVTIMEO` alone.
 that does not list it), `clock_now_ms()` is 0 and no deadline passes on it. Since 1.14.13 (with
 cyrius 6.8.3 or later) each wait there ends with the kernel's own timed wait, so a silent peer is
 let go at the time you set, by the client, by a stream with idle turns and by the server's
-`request_ms`. A wait that a signal ends goes on for half of what it had left, so signals make it
-shorter there, never endless. Two things are not covered: a peer that keeps sending something,
-however slowly, is not ended by `total_ms` or `request_ms`, for nothing says how long it took; and
-`sandhi_server_run_async` lets a silent client go only with cyrius 6.8.4 or later, whose
-`lib/async.cyr` has the other half of the repair.
+`request_ms`. A wait that a signal ends goes on for half of the time it was begun with, so a signal
+can make it shorter or, when it comes late, longer, up to twice its time, but never endless.
+`total_ms` bounds each wait there and not the request as a whole. A DNS lookup that gets no answer
+takes half as long again for each address family, so a name whose nameserver never answers fails
+`SANDHI_ERR_DISCOVERY` after about three times `total_ms`, at most about 15 s. Two things are not
+covered: a peer that keeps sending something, however slowly, is not ended by `total_ms` or
+`request_ms`, for nothing says how long it took; and `sandhi_server_run_async` lets a silent client
+go only with cyrius 6.8.4 or later, whose `lib/async.cyr` has the other half of the repair.
 
 Per-hop reset: when redirect following is enabled, each redirect hop gets a **fresh
 `total_ms` budget** — the deadline is recomputed per hop. If you want a hard

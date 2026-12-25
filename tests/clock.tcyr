@@ -199,6 +199,11 @@ fn _ck_wait(what, fd): i64 {
         memset(load64(shim), 0, 65536);
         return _sandhi_server_tls_drain(shim, fd, &buf, 4096) == 0;
     }
+    if (what == 13) {                                        # as 10, through sandhi_conn_send_all and SO_SNDTIMEO
+        var whole = alloc(4194304);
+        _sandhi_conn_set_timeout_ms(fd, 300, _SANDHI_SO_SNDTIMEO);
+        return sandhi_conn_send_all(_ck_conn(fd), whole, 4194304) == 0 - _SANDHI_EAGAIN;
+    }
     return 0;
 }
 
@@ -278,6 +283,8 @@ fn test_waits_without_a_clock() {
     # A query's send has no timeout of its own: only a signal ever had it look at the clock.
     var ms = _ck_run(11, 20);
     assert(ms >= 0 && ms < 2000, "no clock: a query's send that signals interrupt ends");
+    ms = _ck_run(13, 20);
+    assert(ms >= 0 && ms < 2000, "no clock, signals: send_all ends");
     # SO_RCVTIMEO is kept in kernel ticks, 4 ms each where CONFIG_HZ is 250. What is left is halved in sandhi's own
     # count: halved as the socket gives it back it stays one tick, and a signal every ms holds the read for ever.
     ms = _ck_run(6, 1);

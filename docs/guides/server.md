@@ -56,12 +56,14 @@ if (sandhi_server_run_opts(INADDR_LOOPBACK(), 8080, &my_handler, 0, opts) == 1) 
 The record lives in the options struct, so give each server its own.
 `sandhi_server_run` passes no options and records nothing.
 
-A process that has run out of descriptors is not a failed server. `sandhi_server_run_async`
-makes a new runtime, which needs one descriptor, each time its last connection has ended. When
-there is none it asks again, after 1 ms at first and at most every 250 ms, for as long as it
-takes, and goes on serving when it gets one; the stop flag is read between two tries (since
-1.14.13). `_ALLOC` there means that its arena was out of room. An *accept* that keeps failing for want of a
-descriptor still ends a server after about 48 s (`_ACCEPT`), as before.
+`sandhi_server_run_async` makes a new runtime, which needs one descriptor, each time its last
+connection has ended. A server that is serving does not end when the process has none left for it:
+it asks again, after 1 ms at first and at most every 250 ms, for as long as it takes, and goes on
+serving when it gets one; the stop flag is read between two tries (since 1.14.13). From a server
+that was serving, `_ALLOC` means that its arena was out of room. The start is not repeated: without
+a descriptor for its first runtime `sandhi_server_run_async` returns `1` with `_ALLOC` and errno 0.
+An *accept* that keeps failing for want of a descriptor still ends a server after about 48 s
+(`_ACCEPT`), as before.
 
 ## Handler signature
 

@@ -4,6 +4,89 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.14.13] — 2026-12-25
+
+**Every wait ends on a host whose clock cannot be read, `sandhi_server_run_async` outlasts a process that is out of
+descriptors, and a connection pool can be ended.** One new public verb, `sandhi_http_pool_free` (filed by agnosai 2.9.0);
+nothing renamed or removed. The pin moves to cyrius 6.8.3. The bundles still need cyrius 6.7.22 or later.
+
+Post-fold, none of this reaches a consumer until a cyrius release re-vendors `lib/sandhi.cyr` from this
+`dist/sandhi.cyr`.
+
+**Visible to a consumer:**
+- **A pool made for one job can be given back.** Call `sandhi_http_pool_free(p)` where you closed and dropped it. It must be
+  yours alone: no other thread, no options that name it, no h2 connection shared with another pool.
+- **On a host that refuses `clock_gettime`** (a seccomp filter that does not list it) a silent peer no longer holds a server's
+  worker, a stream with idle turns or `sandhi_conn_recv_all_deadline` for ever, and signals no longer hold a request or a
+  lookup. Each wait ends at about the time you set. A signal can end one sooner, and a signal that comes late makes it
+  longer, up to twice its time. A DNS lookup that gets no answer takes half as long again for each address family: with
+  `total_ms` 300 a request to a name whose nameserver is silent failed after 913 ms there, 302 ms with a clock.
+- **⚠ A silent client of `sandhi_server_run_async` on such a host is let go only with cyrius 6.8.4 or later.** That server
+  waits in the stdlib's `lib/async.cyr`, which is repaired there. On this release's own pin, 6.8.3, the client still holds
+  its connection.
+- **`sandhi_server_run_async` goes on when the process has no descriptor left** at the moment it needs one for itself.
+- **Struct size:** `SANDHI_HPACK_TABLE_STRUCT_SIZE` 48 → 72.
+
+### Added
+
+- **http/pool: `sandhi_http_pool_free(p)`** closes a pool, as `sandhi_http_pool_close` does, and gives back everything it
+  made: each HTTP/1.1 route's key and list, the h2 routes and the connections their promotions built, both maps, the lock
+  and the struct. 0, for a null pool too. No call ended a pool before: a close keeps the routes for the pool's next put, so a
+  pool closed and dropped with its arena left three freelist blocks a route, for the life of the process. The reporter's
+  100 jobs left 300 blocks and leave none. An h2 connection you made yourself and stored is closed and stays yours.
+
+### Changed
+
+- **Pin: cyrius 6.8.1 → 6.8.3** (`cyrius.lock` relocked, 81 files; `overflow` and `sha1` are new). The suites of 1.14.12 ran on
+  it before any source change: 6,104 of 6,104. cyrius 6.8.3 also builds sandhi for riscv64, which 6.8.1 could not.
+
+### Fixed
+
+- **Waits where the clock cannot be read.** `clock_now_ms()` is 0 there since cyrius 6.8.3 (it was whatever the stack held),
+  so no deadline ever passed on it. Each wait now ends with the kernel's own timed wait, and one that a signal ended goes on
+  for half of the time it was begun with, so signals that keep coming cannot hold it for ever: the rule cyrius's `lib/`
+  follows. One helper, `_sandhi_wait_blind`.
+  - **A silent peer held these for ever:** `sandhi_conn_recv_all_deadline`; the server's wait for a request (`run_opts`,
+    `run_pooled` and the TLS loops, past `request_ms`); a stream with idle turns, which gave none and never timed out; a
+    pooled server's wait for its workers at start.
+  - **Signals held these for ever:** every plaintext read and write of the client; `sandhi_conn_recv_all` and
+    `sandhi_conn_send_all` with a socket timeout; the DNS and mDNS lookups; the drain of a refused peer, plain and TLS.
+  - `sandhi_http_pool_close` left the connections open that were put while the clock could still be read.
+  - **Not covered, as in cyrius's `lib/`:** a peer that keeps sending something, a byte at a time, is not ended by `total_ms`
+    or `request_ms` there. Nothing says how long it took.
+- **server: `sandhi_server_run_async` asks again for its runtime.** It makes one, with an epoll set, each time its last
+  connection has ended. Since cyrius 6.8.3 that answers 0 when the process has no descriptor left (it answered a runtime
+  that could not wait), and the server stopped with `SANDHI_SERVER_FAIL_ALLOC`. It waits now, 1 ms doubling to 250, and asks
+  again for as long as it takes; the stop flag is read between two tries. It stops only when its arena is what refused.
+  A start without a descriptor for the first runtime still fails, `SANDHI_SERVER_FAIL_ALLOC`.
+  `SANDHI_ACCEPT_GIVEUP` does not count these tries: it still ends a server whose accepts keep failing.
+- **http/h2: an HPACK table that outgrew its first 16 entries kept what it left.** Before the program's first thread each
+  growth left two buffers behind in the table's allocator; after it the lists moved to the global heap, for good. The old
+  buffers go back now, and with threads the lists are freelist blocks, given back when the connection is retired.
+
+### Docs
+
+- `docs/guides/connection-pool.md` has *Ending a pool*, with what the call asks of threads, of options and of h2 connections
+  that two pools hold; `server.md` says what a server without descriptors does, and `timeouts.md` what a host without a clock
+  does. agnosai's filing is archived with what it can change.
+
+### Verification
+
+- **6,172 assertions** on Linux, all passing: sandhi 1,137, h2 1,798, alloc 677, rpc 500, server 314, client 720, h2_live
+  293, stream 626, discovery 77, raw include 1, and the new `tests/clock.tcyr` 29. In that suite each row runs one wait in a child
+  that has refused itself the clock; CI and the release run it on Linux, and elsewhere it is skipped by name.
+- Red on 1.14.12's sources: 22 of the 29 clock rows, and 4 of the 5 new server rows. The pool rows do not compile there. 38
+  mutants made by hand, of each wait, the runtime's retry, the pool's end and the table's growth: every one fails a row or
+  crashes the suite. One more, a socket's timeout halved as the socket gives it back, fails its row only where the kernel's
+  tick is 4 ms (the riscv64 board). One wait has no row: the mDNS query's send, which does not block.
+- Real hosts, cross-built with 6.8.3: macOS arm64 and Intel 6,088 each, aarch64 Linux (Raspberry Pi) 6,172, riscv64 Linux
+  (Orange Pi RV2) 6,172, Windows 11 6,012; under wine 6,016. All passing.
+- With the `lib/async.cyr` prepared for cyrius 6.8.4, `run_async` answers a silent client 408 after 300 ms on a host with no
+  readable clock; with 6.8.3's it had not after 4 s.
+- `cyrius fuzz` 15/15, plain and `--poison=ab`; `programs-compile-check`, `surface-link-check` (1,392 fns), lint (CI's
+  allowlist), fmt and vet clean; the smoke builds (DCE, libssl, aarch64, riscv64, agnos) pass.
+- All five dist bundles regenerated with `cyrius distlib --all` (a second run changes nothing); the `.deps` files are the same.
+
 ## [1.14.12] — 2026-12-23
 
 **HTTP/1.1 loses its spare round trips: streams use the pool, a POST does not wait for itself, and a failure says
