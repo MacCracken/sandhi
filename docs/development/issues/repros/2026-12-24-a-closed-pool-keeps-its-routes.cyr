@@ -1,0 +1,57 @@
+# sandhi 1.14.12: a pool made for one job and dropped with its arena leaves three freelist blocks for each route:
+# the key, the list and the list's room (`_sandhi_pool_route_key_fl`, `_sandhi_pool_route_list_new`). `close` keeps
+# them for the next put, and only a later put's sweep gives them back, which a dropped pool never has. There is no
+# call that ends a pool. Exits 1 while a hundred such jobs leave blocks behind (300 today, 0 expected).
+#
+# A server that keeps its connections open:
+#   python3 - <<'PY' &
+#   import http.server
+#   class H(http.server.BaseHTTPRequestHandler):
+#       protocol_version = "HTTP/1.1"
+#       def do_GET(self):
+#           self.send_response(200); self.send_header("Content-Length", "2")
+#           self.end_headers(); self.wfile.write(b"ok")
+#   http.server.ThreadingHTTPServer(("127.0.0.1", 18733), H).serve_forever()
+#   PY
+#   cyrius build docs/development/issues/repros/2026-12-24-a-closed-pool-keeps-its-routes.cyr /tmp/r
+#   /tmp/r; echo "exit=$?"
+
+include "dist/sandhi.cyr"
+
+# One pool in the arena `a`, one request on it, the pool closed and the arena given back. 1 when it went as it should.
+fn one_job(a): i64 {
+    var p = sandhi_http_pool_new_a(a, 1, 60000);
+    var opts = sandhi_http_options_new_a(a);
+    sandhi_http_options_pool(opts, p);
+    var r = sandhi_http_get_opts_a(a, "http://127.0.0.1:18733/", sandhi_headers_new_a(a), opts);
+    var ok = 0;
+    if (sandhi_http_status(r) == 200 && sandhi_http_pool_idle_count(p) == 1) { ok = 1; }
+    sandhi_http_pool_close(p);      # the call that ends a pool goes here, once there is one
+    reset_via(a);
+    return ok;
+}
+
+fn main(): i64 {
+    alloc_init();
+    var a = arena_allocator_growable(65536);
+    # fl_live_count() counts nothing without it.
+    fl_poison_enable();
+    # The first job takes what sandhi keeps for the process.
+    if (one_job(a) != 1) {
+        println("no answer on 127.0.0.1:18733, or its connection was not kept");
+        return 2;
+    }
+    var before = fl_live_count();
+    for (var i = 0; i < 100; i = i + 1) {
+        if (one_job(a) != 1) { println("a job failed"); return 2; }
+    }
+    var left = fl_live_count() - before;
+    print("blocks left by 100 jobs: ", 25);
+    print_num(left);
+    println("");
+    if (left != 0) { return 1; }
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

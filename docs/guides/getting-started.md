@@ -115,7 +115,7 @@ iterate with `sandhi_headers_count` + `sandhi_headers_name_at` + `sandhi_headers
 ## Where to go next
 
 - `timeouts.md` — bounding every phase with `connect_ms`/`read_ms`/`write_ms`/`total_ms`
-- `connection-pool.md` — keep-alive reuse when you hit the same host repeatedly
+- `connection-pool.md` — keep-alive reuse when you hit the same host repeatedly, and how a pool ends (`sandhi_http_pool_free`)
 - `redirects-and-security.md` — opt-in redirect following with 0.9.0 security model
 - `tls-policy.md` — pinning, mTLS, custom trust stores
 - `server.md` — running an HTTP server with `sandhi_server_run`

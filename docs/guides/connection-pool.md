@@ -154,7 +154,9 @@ hands back to the caller — you don't have to do anything.
   given back when the once-per-idle-timeout sweep finds the route empty (since 1.14.5;
   before, they were kept for the pool's life). A close keeps them until that sweep, so a
   pool reused after `sandhi_http_pool_close` does not make them again (since 1.14.1;
-  through 1.14.0 each close dropped them and the route's next put made new ones). An HTTP/2 route that an
+  through 1.14.0 each close dropped them and the route's next put made new ones). They are
+  freelist blocks whatever the pool's allocator is, so resetting the pool's arena does not
+  take them: `sandhi_http_pool_free` does (see [Ending a pool](#ending-a-pool)). An HTTP/2 route that an
   `_auto` promotion used also keeps a list of the connections the promotion built for it,
   about 150 bytes from the pool's allocator, made by its first promotion (since 1.14.1).
 - **Per idle conn:** a 64-byte conn record (`SANDHI_CONN_STRUCT_SIZE`; a freelist block
@@ -204,6 +206,33 @@ route's next promotion reuses it (since 1.14.1).
 Through 1.14.0 the generic close cleared the h2 map without closing its conns, so it had
 to be called first; calling it first is still harmless.
 
+## Ending a pool
+
+```
+sandhi_http_pool_free(pool);
+```
+
+Since 1.14.13. Closes the pool as `sandhi_http_pool_close` does and gives back everything it
+holds: each route, the h2 connections its promotions built, the maps, the lock and the struct.
+`pool` is no pool afterwards. Call it for a pool you are done with, a pool made for one job
+above all. Through 1.14.12 there was no such call, and a pool closed and dropped with its arena
+left three small freelist blocks for each HTTP/1.1 route, for the life of the process.
+
+- An arena, or the global heap, keeps the pool's own blocks until its own reset, as it keeps
+  everything; the routes are given back at once. With `fl_allocator()`, or an allocator of your
+  own that frees, all of it is given back at once.
+- Free the pool before you reset its arena, not after.
+- **Threads:** the pool must be yours alone, as with any free. No request, stream, download or
+  close may be running on it in another thread, and none may start on it afterwards. The pool's
+  lock does not help here: it goes too. Join the threads that use the pool first.
+- **Options that name it:** a request with options that still carry the pool reads freed memory.
+  That goes for the options registered for an RPC endpoint
+  (`sandhi_rpc_set_default_options`) too: register others, or none, first.
+- **An h2 connection shared between pools:** one an `_auto` promotion built belongs to the
+  pool that built it, wherever else you stored it. Close or free the *other* pool first: if the
+  building pool goes first, the other one holds freed memory. An h2 connection you made yourself
+  and stored with `sandhi_http_pool_put_h2` is closed and stays yours.
+
 ## Observability
 
 - `sandhi_http_pool_idle_count(pool)` — current number of idle conns across all routes.
@@ -238,3 +267,6 @@ reuses its memory, and an `_auto` request waits for a shared connection only wit
 
 One pool per thread still works everywhere and avoids any contention, if that suits the
 program better.
+
+`sandhi_http_pool_free` is the one call that must have the pool to itself: see
+[Ending a pool](#ending-a-pool).

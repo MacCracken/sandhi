@@ -190,6 +190,17 @@ fn _h2_conn_new_owned(a): i64 {
     return c;
 }
 
+# Give a retired conn a promotion built back to the allocator it came from (its tables name it): the global heap
+# when the pool's had no room (`_h2_conn_new_owned`). 1.14.13
+fn _h2_conn_free(c): i64 {
+    var a = load64(sandhi_h2_conn_enc_table(c) + _SANDHI_HPACK_TBL_OFF_ALLOC);
+    _hpack_table_free(sandhi_h2_conn_enc_table(c));
+    _hpack_table_free(sandhi_h2_conn_dec_table(c));
+    free_via(a, load64(c + SANDHI_H2_CONN_OFF_MUTEX));
+    free_via(a, c);
+    return 0;
+}
+
 # 1 when the promotion built `c` (see `_h2_conn_new_owned`).
 fn _h2_conn_owned(c): bool {
     if (load64(c + SANDHI_H2_CONN_OFF_MAGIC) == _SANDHI_H2_CONN_MAGIC_OWNED) { return true; }

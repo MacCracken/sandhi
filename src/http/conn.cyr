@@ -175,14 +175,6 @@ fn _sandhi_grow_alloc(a, used): i64 {
     return _sandhi_heap_allocator();
 }
 
-# Make default_alloc() draw from `a`, an object's `_sandhi_grow_alloc`, until
-# `_sandhi_kept_leave` is given what this returned. Once a thread has started no
-# scope routes, and it is the global heap, which has a lock where `a` may not.
-fn _sandhi_grow_enter(a): i64 {
-    if (a == default_alloc()) { return 0 - 1; }
-    return alloc_push(a);
-}
-
 # The vtable of a kept arena: lib/alloc.cyr's arena, whose new chunks come from
 # `_sandhi_kept_enter`'s heap. A request the current chunk holds takes no chunk
 # (but a block of its own under CYRIUS_POISON).

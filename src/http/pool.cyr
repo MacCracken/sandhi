@@ -49,6 +49,7 @@ var SANDHI_POOL_STRUCT_SIZE      = 64;
 # once it has stored one.
 var _sandhi_pool_h2_close_fp = 0;
 var _sandhi_pool_h2_reap_fp = 0;
+var _sandhi_pool_h2_free_fp = 0;                 # and what gives its h2 routes back (1.14.13)
 var SANDHI_POOL_DEFAULT_MAX_PER_HOST     = 8;
 var SANDHI_POOL_DEFAULT_IDLE_TIMEOUT_MS  = 90000;  # 90 s — Go default
 
@@ -216,6 +217,49 @@ fn sandhi_http_pool_close(p): i64 {
         _sandhi_pool_close_doomed(&doomed, n);
         if (n < _SANDHI_POOL_REAP_BATCH) { return 0; }
     }
+    return 0;
+}
+
+# Give back map `m` (lib/hashmap.cyr, from `a`; 0: none), emptied first: where `a` frees nothing, an ended pool then
+# has no route left that could be given back twice.
+fn _sandhi_pool_map_free(a, m): i64 {
+    if (m == 0) { return 0; }
+    map_clear(m);
+    free_via(a, map_entries(m));
+    free_via(a, m);
+    return 0;
+}
+
+# End pool `p`: close its connections (`sandhi_http_pool_close`), then give back what it holds: each HTTP/1.1
+# route's key and list, freelist blocks whatever the pool's allocator is; and the h2 routes, the connections their
+# promotions built, the maps, the lock and the struct, to the pool's allocator, which keeps them until its own reset
+# when it is an arena or the global heap. `p` is no pool afterwards. 0 for a null pool too; always 0.
+#
+# The pool must be the caller's alone, as with any free: no request, stream or close on it in another thread, no h2
+# connection taken from it in use, and no options (a registered RPC policy's included) that name it used again. An
+# h2 connection it built that was also stored in another pool goes with it: end that pool, or close it, first.
+#
+# 1.14.13 (agnosai): there was no call that ended a pool. `close` keeps each route for its next put and only a
+# later put's sweep gives an empty one back, so a pool dropped with its arena left three freelist blocks a route.
+fn sandhi_http_pool_free(p): i64 {
+    if (p == 0) { return 0; }
+    sandhi_http_pool_close(p);
+    var a = _sandhi_pool_alloc(p);
+    var h2free = _sandhi_pool_h2_free_fp;
+    if (h2free != 0) { fncall1(h2free, p); }
+    var m = load64(p + SANDHI_POOL_OFF_MAP);
+    var slots = map_entries(m);
+    var cap = map_cap(m);
+    var i = 0;
+    while (i < cap) {
+        var ep = slots + i * 24;
+        if (load64(ep + 16) == 1) { _sandhi_pool_route_free(load64(ep), load64(ep + 8)); }
+        i = i + 1;
+    }
+    _sandhi_pool_map_free(a, m);
+    _sandhi_pool_map_free(a, load64(p + SANDHI_POOL_OFF_H2_MAP));
+    free_via(a, load64(p + SANDHI_POOL_OFF_MUTEX));
+    free_via(a, p);
     return 0;
 }
 

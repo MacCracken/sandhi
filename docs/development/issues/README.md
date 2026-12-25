@@ -43,11 +43,16 @@ put on its roadmap.
 
 **Open:** none.
 
-The last one closed at **1.14.12**: [`archive/2026-12-23-hoosh-streams-take-no-pool-and-a-post-is-two-writes.md`](archive/2026-12-23-hoosh-streams-take-no-pool-and-a-post-is-two-writes.md)
+The last one closed at **1.14.13**: [`archive/2026-12-24-agnosai-a-closed-pool-keeps-its-routes.md`](archive/2026-12-24-agnosai-a-closed-pool-keeps-its-routes.md)
+(agnosai 2.9.0; a pool closed and dropped with its arena left three freelist blocks a route, and no call ended one:
+`sandhi_http_pool_free`). It reaches agnosai only once a cyrius release re-vendors `lib/sandhi.cyr` from the 1.14.13
+`dist/sandhi.cyr`.
+
+Before it, one closed at **1.14.12**: [`archive/2026-12-23-hoosh-streams-take-no-pool-and-a-post-is-two-writes.md`](archive/2026-12-23-hoosh-streams-take-no-pool-and-a-post-is-two-writes.md)
 (hoosh 2.15.5; performance: streams on a pool, `TCP_NODELAY`, and whether a failure was a reused connection's).
 It reaches hoosh only once a cyrius release re-vendors `lib/sandhi.cyr` from the 1.14.12 `dist/sandhi.cyr`.
 
-Before it, eight closed together at **1.14.0**, all consumer-filed between 2026-11-02 and 2026-11-17
+Before those, eight closed together at **1.14.0**, all consumer-filed between 2026-11-02 and 2026-11-17
 (bote, hoosh, agnostic, agnosai, ushma, selah, pramana): see the top of the [Archived](#archived-resolved)
 table. None reaches those consumers until a cyrius release re-vendors `lib/sandhi.cyr` from the 1.14.0
 `dist/sandhi.cyr`; a ninth filing from the same sweep (pramana's static-data advisory) was not a sandhi
@@ -120,6 +125,7 @@ stdlib primitive are tracked in [`../roadmap.md`](../roadmap.md)
 
 | Doc | Closed at | Summary |
 |-----|-----------|---------|
+| [`archive/2026-12-24-agnosai-a-closed-pool-keeps-its-routes.md`](archive/2026-12-24-agnosai-a-closed-pool-keeps-its-routes.md) | sandhi 1.14.13 | agnosai 2.9.0: no call ended a pool, so one made for a job, closed and dropped with its arena left each HTTP/1.1 route's key and list behind, three freelist blocks a route. **Fixed**: `sandhi_http_pool_free` closes a pool and gives back all it made. The repro leaves 0 blocks with it, 300 with the close alone. |
 | [`archive/2026-12-23-hoosh-streams-take-no-pool-and-a-post-is-two-writes.md`](archive/2026-12-23-hoosh-streams-take-no-pool-and-a-post-is-two-writes.md) | sandhi 1.14.12 | hoosh 2.15.5, performance: the stream verbs took no pool, an HTTP/1.1 POST waited a round trip between its head and its body, and a failure did not say it was on a reused connection. **Shipped**, all three asks: streams on a pool, `TCP_NODELAY` on every connection the client opens, `sandhi_http_err_reused`. A pooled POST 40 ms away took 121 ms and takes 40; a TLS stream 207 and 40. |
 | [`archive/2026-12-07-stdlib-asks-from-the-1-14-1-audit.md`](archive/2026-12-07-stdlib-asks-from-the-1-14-1-audit.md) | cyrius 6.7.19 – 6.7.22 / sandhi 1.14.11 | sandhi's 1.14.1 audit: sixteen verbs it needed from the stdlib and must not reimplement. All shipped; **ten adopted** (a bounded DNS lookup on Windows, the public resolver scanners, a timed lock, `fl_fail_after`, the TLS idle timeout and `tls_pending`, the timeout getters, `map_get_key`, a park with a deadline, `sock_sendto`, `chan_free`), five needed no change, one (an arena that gives its memory back) is not adopted, with the measurement. The doc's *Outcome* table has each. |
 | [`archive/2026-11-17-static-data-fills-the-compilers-advisory.md`](archive/2026-11-17-static-data-fills-the-compilers-advisory.md) | cyrius 6.7.21 / sandhi 1.14.11 | pramana 2.0.1: beside one sandhi call a consumer with a few KB of tables crossed cyrius's 128 KiB static-data advisory. The static data was the stdlib's: on cyrius 6.8.0 a program with sandhi's stdlib has 54,312 B of `.bss` (123,872 B on 6.7.18), a sandhi call adds 3,152 B, and `CYRIUS_DCE=1` drops what nothing reachable uses. |

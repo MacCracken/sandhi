@@ -245,6 +245,7 @@ fn sandhi_http_pool_put_h2(pool, host, port, tls, h2c): i64 {
     # allocator, under the lock (1.14.0; it was the global heap).
     _sandhi_pool_h2_close_fp = &sandhi_http_pool_close_h2_conns;
     _sandhi_pool_h2_reap_fp = &_h2_pool_reap;
+    _sandhi_pool_h2_free_fp = &_h2_pool_free;
     _sandhi_pool_lock(pool);                 # 1.13.0
     var prior = map_get(h2m, &kb);
     var key = _h2_pool_entry_key(h2m, &kb);
@@ -305,6 +306,7 @@ fn _sandhi_h2_pool_install(pool, host, port, tls, hs, conn): i64 {
     var spare = 0;
     _sandhi_pool_h2_close_fp = &sandhi_http_pool_close_h2_conns;
     _sandhi_pool_h2_reap_fp = &_h2_pool_reap;
+    _sandhi_pool_h2_free_fp = &_h2_pool_free;
     _sandhi_pool_lock(pool);
     var e = map_get(h2m, &kb);
     if (e != 0 && _sandhi_h2_conn_retired(e) == 0 && sandhi_h2_conn_underlying(e) != 0) {
@@ -452,3 +454,35 @@ fn sandhi_http_pool_close_h2_conns(pool): i64 {
     return 0;
 }
 
+# Give back the closed h2 routes of a pool that is being ended (`sandhi_http_pool_free`): each route's record, its
+# spare list and the conns its promotions built. A conn a caller stored is the caller's. 1.14.13
+fn _h2_pool_free(pool): i64 {
+    var h2m = load64(pool + SANDHI_POOL_OFF_H2_MAP);
+    if (h2m == 0) { return 0; }
+    var a = _sandhi_pool_alloc(pool);
+    var slots = map_entries(h2m);
+    var cap = map_cap(h2m);
+    var slot = 0;
+    while (slot < cap) {
+        var ep = slots + slot * 24;
+        if (load64(ep + 16) == 1) {
+            var key = load64(ep);
+            var v = load64(key - 8);
+            var c = load64(ep + 8);
+            # The close let go of a caller's conn and put the route's own among its spares; it left it here only
+            # when there was no memory for that.
+            if (c != 0) { _h2_conn_free(c); }
+            if (v != 0) {
+                var i = 0;
+                while (i < vec_len(v)) {
+                    _h2_conn_free(vec_get(v, i));
+                    i = i + 1;
+                }
+                vec_free_a(a, v);
+            }
+            free_via(a, key - 8);
+        }
+        slot = slot + 1;
+    }
+    return 0;
+}

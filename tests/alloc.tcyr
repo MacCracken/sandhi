@@ -5531,7 +5531,7 @@ fn _t_keep_arenas_clear_of(p, n): i64 {
 # An HPACK table with an allocator of its own keeps its entries too.
 # Mutation: `default_alloc()` for `fl_allocator()` at any table or where the
 # session cache grows, an arena made without `_sandhi_kept_enter`, or an HPACK
-# entry added without `_sandhi_grow_enter`, fails its row or crashes it.
+# table that grows through default_alloc(), fails its row or crashes it.
 fn test_kept_memory_survives_reset() {
     var policy[8];
     var k = 0;
@@ -5617,9 +5617,192 @@ fn test_kept_memory_after_threads() {
     return 0;
 }
 
+# 1.14.13 (agnosai) — `sandhi_http_pool_free` ends a pool. `close` keeps each route's key and list, freelist blocks
+# whatever the pool's allocator is, for a next put, and only a later put's sweep gives them back: a pool closed and
+# dropped with its arena left three a route (`by` 0 shows them). Counted with fl_live_count, which needs
+# fl_poison_enable, so this group is the suite's last.
+
+# A handshaken h2 state for `_sandhi_h2_pool_install`.
+fn _t_pf_hs(): i64 {
+    var hs = alloc(SANDHI_H2_CONN_STRUCT_SIZE);
+    memset(hs, 0, SANDHI_H2_CONN_STRUCT_SIZE);
+    store64(hs + SANDHI_H2_CONN_OFF_PEER_FRAME, 16384);
+    store64(hs + SANDHI_H2_CONN_OFF_PEER_WINDOW, 65535);
+    store64(hs + SANDHI_H2_CONN_OFF_SEND_WINDOW, 65535);
+    return hs;
+}
+
+# A pool from `a` with `h1` HTTP/1.1 routes and `h2` promoted ones, each with entries in its HPACK decode table and
+# a second conn that replaced the first while an exchange held it; ended with a close (`by` 0) or a free (1). The
+# sockets left open, or -1 when none could be made. `recs` holds 40 conn records.
+fn _t_pf_job(a, h1, h2, by, hs, recs): i64 {
+    var p = sandhi_http_pool_new_a(a, 8, 90000);
+    if (p == 0) { return 0 - 1; }
+    var hb[16];
+    var used = 0;
+    var i = 0;
+    while (i < h1) {
+        var r = load64(recs + used * 8);
+        if (_t_r3_conn(r) == 0) { return 0 - 1; }
+        _sandhi_pool_put(p, _t_r3_host(&hb, i), 80, 0, r);
+        used += 1;
+        i += 1;
+    }
+    i = 0;
+    while (i < h2) {
+        var k = 0;
+        while (k < 2) {
+            var r2 = load64(recs + used * 8);
+            if (_t_r3_conn(r2) == 0) { return 0 - 1; }
+            var c = _sandhi_h2_pool_install(p, _t_r3_host(&hb, i), 443, 1, hs, r2);
+            if (c == 0) { return 0 - 1; }
+            # 40 entries: both vecs outgrow their 16 twice.
+            for (var e = 0; e < 40; e += 1) { sandhi_hpack_table_add(sandhi_h2_conn_dec_table(c), "x-row", "two"); }
+            # A graceful GOAWAY under an exchange: the next promotion builds a second conn, and this one is a spare.
+            if (k == 0) { store64(c + SANDHI_H2_CONN_OFF_GOAWAY, 1); }
+            used += 1;
+            k += 1;
+        }
+        i += 1;
+    }
+    if (by == 0) { sandhi_http_pool_close(p); }
+    else { sandhi_http_pool_free(p); }
+    var open = 0;
+    i = 0;
+    while (i < used) {
+        if (_t_r3_closed(load64(recs + i * 8)) == 0) { open += 1; }
+        i += 1;
+    }
+    return open;
+}
+
+# 40 conn records for `_t_pf_job`.
+fn _t_pf_recs(): i64 {
+    var recs = alloc(40 * 8);
+    for (var i = 0; i < 40; i += 1) { store64(recs + i * 8, _t_r3_record()); }
+    return recs;
+}
+
+# An Allocator over the freelist whose state counts its blocks in use (@0) and the requests made of it (@8).
+fn _t_cnt_alloc(state, size): i64 {
+    var p = fl_alloc(size);
+    if (p != 0) { store64(state, load64(state) + 1); }
+    store64(state + 8, load64(state + 8) + 1);
+    return p;
+}
+
+fn _t_cnt_free(state, ptr): i64 {
+    if (ptr != 0) { store64(state, load64(state) - 1); }
+    return fl_free(ptr);
+}
+
+fn _t_cnt_realloc(state, old, old_size, new_size): i64 {
+    var p = _t_cnt_alloc(state, new_size);
+    if (p == 0) { return 0; }
+    if (new_size < old_size) { memcpy(p, old, new_size); }
+    else { memcpy(p, old, old_size); }
+    _t_cnt_free(state, old);
+    return p;
+}
+
+fn _t_cnt_reset(state): i64 { return 0; }
+
+# 1.14.13 — what an HPACK table and a pool take from an Allocator that frees goes back to it, however often a table
+# grew: run before the suite's first thread, and after it, when a table grows in freelist blocks (`threads` 1).
+# Through 1.14.12 a table grew through default_alloc(): each growth left two of its allocator's blocks behind, or,
+# with threads, moved the vecs to the global heap. With threads the allocator is asked for nothing either: it may have
+# no lock, and an exchange does not hold the pool's. Mutations: growing so again fails the first row, or, with
+# threads, the last, or crashes it; the vecs' first buffers not put back at the free fails the fourth.
+fn _t_pf_counted(threads) {
+    var entered = _sandhi_kept_enter();
+    _sandhi_kept_leave(entered);
+    assert_eq(entered == 0, threads == 0, "pool free: a thread has started, or has not (the setup holds)");
+    var n: i64[2];
+    n[0] = 0;
+    n[1] = 0;
+    var a = allocator_new(&_t_cnt_alloc, &_t_cnt_realloc, &_t_cnt_free, &_t_cnt_reset, &n);
+    var t = sandhi_hpack_table_new_a(a, 0);
+    var val[8];
+    var ok = 0;
+    # Filled, emptied as a retired conn's is, and filled again as a revived one's.
+    for (var round = 0; round < 2; round += 1) {
+        _hpack_table_clear(t);
+        for (var i = 0; i < 80; i += 1) {
+            fmt_int_buf(i, &val);
+            sandhi_hpack_table_add(t, "x-row", &val);
+        }
+        for (var j = 0; j < 80; j += 1) {
+            var nm[8];
+            var vl[8];
+            fmt_int_buf(79 - j, &val);
+            if (sandhi_hpack_lookup(t, 62 + j, &nm, &vl) == 0) { ok += streq(load64(&vl), &val); }
+        }
+    }
+    assert_eq(n[0], 5, "pool free: a table that grew three times has five blocks of its allocator's");
+    if (threads == 0) { assert_eq(n[1], 11, "pool free: and asked it for two more each time"); }
+    else { assert_eq(n[1], 5, "pool free: and asked it for no more once a thread had started"); }
+    assert_eq(ok, 160, "pool free: and its 80 entries in order, twice");
+    _hpack_table_free(t);
+    assert_eq(n[0], 0, "pool free: and gives all five back");
+    var open = _t_pf_job(a, 20, 10, 1, _t_pf_hs(), _t_pf_recs());
+    if (open < 0) { assert_eq(1, 1, "pool free: no sockets — skipped"); return 0; }
+    assert_eq(open, 0, "pool free: 20 routes and ten h2 ones with a spare each: every conn is closed");
+    assert_eq(n[0], 0, "pool free: and the pool's allocator has every block back");
+    return 0;
+}
+
+fn test_11413_pool_free() {
+    _t_pf_counted(1);
+    fl_poison_enable();
+    _t_pf_counted(1);
+    var hs = _t_pf_hs();
+    var recs = _t_pf_recs();
+    var i = 0;
+    var a = arena_allocator_growable(262144);
+    if (_t_pf_job(a, 1, 1, 1, hs, recs) < 0) { assert_eq(1, 1, "pool free: no sockets — skipped"); return 0; }
+    reset_via(a);
+    var b = fl_live_count();
+    assert_eq(_t_pf_job(a, 10, 0, 0, hs, recs), 0, "pool free: a close closes ten routes' conns");
+    assert_eq(fl_live_count() - b, 30, "pool free: and keeps three blocks a route, for the next put");
+    reset_via(a);
+    b = fl_live_count();
+    var open = 0;
+    i = 0;
+    while (i < 100) {
+        open += _t_pf_job(a, 10, 0, 1, hs, recs);
+        reset_via(a);
+        i += 1;
+    }
+    assert_eq(open, 0, "pool free: 100 pools of ten routes freed: every conn is closed");
+    assert_eq(fl_live_count() - b, 0, "pool free: and none leaves a freelist block");
+    open = _t_pf_job(a, 0, 5, 1, hs, recs);
+    reset_via(a);
+    assert_eq(open, 0, "pool free: five h2 routes with a spare each: every conn is closed");
+    assert_eq(fl_live_count() - b, 0, "pool free: and their HPACK entries are given back");
+    # A pool on an allocator that frees: its maps (grown past 16 routes), its lock, the h2 routes and their conns.
+    open = _t_pf_job(fl_allocator(), 20, 10, 1, hs, recs);
+    assert_eq(open, 0, "pool free: on fl_allocator(), 20 routes and ten h2 ones: every conn is closed");
+    assert_eq(fl_live_count() - b, 0, "pool free: and the pool leaves nothing there");
+    assert_eq(sandhi_http_pool_free(0), 0, "pool free: no pool is no work");
+    # An h2 conn a caller stored is closed, and its memory stays the caller's.
+    var p = sandhi_http_pool_new_a(fl_allocator(), 8, 90000);
+    var own = sandhi_h2_conn_new_a(fl_allocator(), _t_r3_conn(load64(recs)));
+    b = fl_live_count();
+    sandhi_http_pool_put_h2(p, "own.test", 443, 1, own);
+    sandhi_http_pool_free(p);
+    assert_eq(sandhi_h2_conn_underlying(own), 0, "pool free: a caller's h2 conn is detached");
+    assert_eq(_t_r3_closed(load64(recs)), 1, "pool free: and closed");
+    assert_eq(b - fl_live_count(), 6, "pool free: only the pool's own six blocks are given back");
+    assert_eq(fl_poison_violations(), 0, "pool free: nothing was given back twice, or was not the freelist's");
+    return 0;
+}
+
 fn main() {
     test_group("alloc/11411/kept_memory_survives_reset");
     test_kept_memory_survives_reset();
+
+    test_group("alloc/11413/pool_free_before_threads");
+    _t_pf_counted(0);
 
     test_group("alloc/batch1/url_arena_reset");
     test_alloc_batch1_url_arena_reset();
@@ -6039,6 +6222,9 @@ fn main() {
 
     test_group("alloc/11411/kept_memory_after_threads");
     test_kept_memory_after_threads();
+
+    test_group("alloc/11413/pool_free");
+    test_11413_pool_free();
 
     return assert_summary();
 }
