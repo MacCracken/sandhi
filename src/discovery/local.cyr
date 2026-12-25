@@ -405,6 +405,7 @@ fn _sandhi_local_recv_for_id_tmo(fd, qname, id, tmo_ms): i64 {
         var rr_tag, rlen = sock_recv(fd, &rbuf, 9000);
         if (is_err_result(rr_tag) == 1) {
             if (rlen != _SANDHI_RESOLVE_EINTR) { return 0; }
+            if (clock_now_ms() == 0) { deadline = _sandhi_wait_blind(left, 0 - _SANDHI_RESOLVE_EINTR); }      # 1.14.13
         } else {
             seen = seen + 1;
             var mine = 1;
@@ -504,7 +505,9 @@ fn _sandhi_local_oneshot_open(group, port, iface, q, qlen, until_ms): i64 {
     loop {
         var n = sock_sendto(fd, q, qlen, group, port);
         if (n == qlen) { return fd; }
-        if (n != 0 - _SANDHI_RESOLVE_EINTR || clock_now_ms() >= until_ms) {
+        var now = clock_now_ms();
+        if (now == 0) { until_ms = _sandhi_wait_blind(until_ms, n); }           # no clock (1.14.13)
+        if (n != 0 - _SANDHI_RESOLVE_EINTR || now >= until_ms) {
             sock_close(fd);
             return 0 - 1;
         }

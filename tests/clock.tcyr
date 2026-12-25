@@ -1,0 +1,405 @@
+# sandhi clock suite (1.14.13): a host whose clock cannot be read
+#
+# Where the kernel refuses clock_gettime (a seccomp filter that does not list it) clock_now_ms() is 0 (cyrius
+# 6.8.3), and no deadline ever passes on it: a client that said nothing held run_opts, run_pooled and the TLS loops for
+# ever, sandhi_conn_recv_all_deadline never returned, and a stream with idle turns gave none and never timed out.
+# Each wait now ends with the kernel's own timed wait, and one a signal ends early goes on for half its time, so
+# signals that keep coming cannot hold it either (`_sandhi_wait_blind`). Each row runs one wait in a child that has
+# refused the call to itself, and the suite, whose clock is good, times it: a row fails when the child is still waiting
+# after 4 s. Linux only (no other target has such a filter), and qemu-user has no seccomp: named as not run there.
+# No row for run_async: its waits are lib/async.cyr's, which lets a silent client go from cyrius 6.8.4 on, and not on
+# this release's pin. Ports 20300-20302.
+
+include "src/version_str.cyr"
+include "src/error.cyr"
+include "src/obs/trace.cyr"
+include "src/obs/prof.cyr"
+include "src/http/headers.cyr"
+include "src/http/url.cyr"
+include "src/tls_policy/session_cache.cyr"
+include "src/http/conn.cyr"
+include "src/tls_policy/policy.cyr"
+include "src/tls_policy/fingerprint.cyr"
+include "src/tls_policy/apply.cyr"
+include "src/http/response.cyr"
+include "src/net/resolve.cyr"
+include "src/http/client.cyr"
+include "src/http/pool.cyr"
+include "src/http/h2/huffman.cyr"
+include "src/http/h2/hpack.cyr"
+include "src/http/h2/frame.cyr"
+include "src/http/h2/conn.cyr"
+include "src/http/h2/request.cyr"
+include "src/http/h2/response.cyr"
+include "src/http/h2/pool_glue.cyr"
+include "src/http/h2/dispatch.cyr"
+include "src/http/sse.cyr"
+include "src/http/stream.cyr"
+include "src/http/retry.cyr"
+include "src/tls_policy/alpn.cyr"
+include "src/rpc/json.cyr"
+include "src/rpc/dispatch.cyr"
+include "src/rpc/webdriver.cyr"
+include "src/rpc/appium.cyr"
+include "src/rpc/mcp.cyr"
+include "src/discovery/service.cyr"
+include "src/discovery/chain.cyr"
+include "src/discovery/daimon.cyr"
+include "src/discovery/local.cyr"
+include "src/server/mod.cyr"
+include "src/main.cyr"
+
+#ifdef CYRIUS_TARGET_LINUX
+# clock_gettime as the kernel numbers it.
+#ifdef CYRIUS_ARCH_X86
+const _CK_NR_CLOCK_GETTIME = 228;
+#else
+const _CK_NR_CLOCK_GETTIME = 113;
+#endif
+
+fn _ck_ins(p, i, code, jt, jf, k): i64 {
+    store16(p + i * 8, code);
+    store8(p + i * 8 + 2, jt);
+    store8(p + i * 8 + 3, jf);
+    store32(p + i * 8 + 4, k);
+    return 0;
+}
+
+# This process's clock_gettime answers -1 from here on: 0, or why not.
+fn _ck_refuse(): i64 {
+    var prog[32];
+    _ck_ins(&prog, 0, 0x20, 0, 0, 0);                        # ld [0]: the call's number
+    _ck_ins(&prog, 1, 0x15, 0, 1, _CK_NR_CLOCK_GETTIME);
+    _ck_ins(&prog, 2, 0x06, 0, 0, 0x00050001);               # ERRNO | EPERM
+    _ck_ins(&prog, 3, 0x06, 0, 0, 0x7FFF0000);               # ALLOW
+    var fprog[16];
+    store64(&fprog, 4);
+    store64(&fprog + 8, &prog);
+    var r = sys_prctl(38, 1, 0, 0, 0);                       # PR_SET_NO_NEW_PRIVS
+    if (r < 0) { return r; }
+    return sys_seccomp(1, 0, &fprog);                        # SECCOMP_SET_MODE_FILTER
+}
+
+# SIGALRM caught with no SA_RESTART, every `ms` from a child that ends with this process.
+fn _ck_on_alarm(): i64 { return 0; }
+
+#ifdef CYRIUS_ARCH_X86
+#naked
+fn _ck_restorer() {
+    asm {
+        0x48; 0xC7; 0xC0; 0x0F; 0x00; 0x00; 0x00;            # mov rax, 15   (rt_sigreturn)
+        0x0F; 0x05;                                          # syscall
+    }
+}
+#endif
+
+fn _ck_alarms(ms): i64 {
+    var act[32];
+    memset(&act, 0, 32);
+    store64(&act, &_ck_on_alarm);
+    #ifdef CYRIUS_ARCH_X86
+    store64(&act + 8, 0x04000000);                           # SA_RESTORER
+    store64(&act + 16, &_ck_restorer);
+    if (syscall(13, 14, &act, 0, 8) != 0) { return 0 - 1; }
+    #endif
+    #ifdef CYRIUS_ARCH_AARCH64
+    if (syscall(134, 14, &act, 0, 8) != 0) { return 0 - 1; }
+    #endif
+    #ifdef CYRIUS_ARCH_RISCV64
+    if (syscall(1134, 14, &act, 0, 8) != 0) { return 0 - 1; }                            # 1000 + riscv64's own number
+    #endif
+    var me = sys_getpid();
+    var pid = sys_fork();
+    if (pid == 0) {
+        while (me > 1 && sys_getppid() == me) {
+            sys_kill(me, 14);
+            sleep_ms(ms);
+        }
+        sys_exit(0);
+    }
+    return pid;
+}
+
+var _ck_turns = 0;
+
+fn _ck_turn(ctx, silent): i64 {
+    _ck_turns += 1;
+    return 1;
+}
+
+fn _ck_event(ctx, ev): i64 { return 1; }
+
+fn _ck_handler(ctx, cfd, buf, blen): i64 { return sandhi_server_send_status(cfd, 200, "OK"); }
+
+fn _ck_conn(fd): i64 {
+    var c = alloc(SANDHI_CONN_STRUCT_SIZE);
+    memset(c, 0, SANDHI_CONN_STRUCT_SIZE);
+    store64(c + SANDHI_CONN_OFF_KIND, SANDHI_CONN_PLAIN);
+    store64(c + SANDHI_CONN_OFF_FD, fd);
+    return c;
+}
+
+fn _ck_timed(c): i64 {
+    _sandhi_conn_set_timeout_ms(sandhi_conn_fd(c), 300, _SANDHI_SO_RCVTIMEO);
+    return c;
+}
+
+fn _ck_idle_opts(): i64 {
+    var o = sandhi_http_options_new();
+    sandhi_http_options_read_ms(o, 300);
+    sandhi_http_options_idle_ms(o, 100);
+    sandhi_http_options_idle_cb(o, &_ck_turn);
+    return o;
+}
+
+# The waits, each for 300 ms on `fd`, whose peer says nothing: 1 when it ended as a wait that ran out does.
+fn _ck_wait(what, fd): i64 {
+    var buf[4096];
+    var dl = clock_now_ms() + 300;
+    if (what == 1) { return sandhi_conn_recv_all_deadline(_ck_conn(fd), &buf, 32, dl) == 0 - _SANDHI_EAGAIN; }
+    if (what == 2) { return _sandhi_server_wait_request(fd, dl) == 0; }
+    if (what == 3) {
+        var w = _sandhi_stream_idle_wait(_ck_conn(fd), _ck_idle_opts(), 0, clock_now_ms(), 0);
+        return w == _SANDHI_STREAM_WAIT_TIMEOUT && _ck_turns == 2;
+    }
+    if (what == 4) {
+        var st[16];
+        store64(&st, SANDHI_POOL_START_READY);
+        store64(&st + 8, SANDHI_POOL_START_PENDING);
+        SANDHI_SERVER_POOL_START_MS = 300;
+        return _sandhi_server_pool_await_start(&st, 2) == 1;
+    }
+    if (what == 5) { return _sandhi_conn_recv_dl(_ck_conn(fd), &buf, 32, 0, dl) == 0 - _SANDHI_EAGAIN; }
+    if (what == 6) { return sandhi_conn_recv_all(_ck_timed(_ck_conn(fd)), &buf, 32) == 0 - _SANDHI_EAGAIN; }
+    if (what == 7) {
+        memset(&buf, 0, 16);
+        return _sandhi_resolve_exchange(fd, &buf, 12, &buf + 512, 512, 300) == 0 - 1;
+    }
+    if (what == 8) { return _sandhi_server_drain_refused(fd, &buf, 4096) == 0; }
+    if (what == 9) { return _sandhi_local_recv_for_id_tmo(fd, 0, 0 - 1, 300) == 0; }
+    if (what == 10) {                                        # a peer that reads nothing
+        var big = alloc(4194304);
+        var sent[8];
+        store64(&sent, 0);
+        return _sandhi_conn_send_all_dl(_ck_conn(fd), big, 4194304, 0, dl, &sent) == 0 - _SANDHI_EAGAIN;
+    }
+    if (what == 11) {                                        # the same, and a socket with no timeout of its own
+        fd_set_nonblocking(fd);
+        loop {
+            var ft, fnn = sock_send(fd, &buf, 1);
+            if (is_err_result(ft) == 1) { break; }
+        }
+        sys_fcntl(fd, 4, 0);                                 # F_SETFL: blocking again
+        return _sandhi_resolve_send(fd, &buf, 1, dl) == 0 - 1;
+    }
+    if (what == 12) {                                        # a session of zeros: nothing is read from it here
+        var shim = alloc(64);
+        memset(shim, 0, 64);
+        store64(shim, alloc(65536));
+        memset(load64(shim), 0, 65536);
+        return _sandhi_server_tls_drain(shim, fd, &buf, 4096) == 0;
+    }
+    return 0;
+}
+
+# Run wait `what` in a child whose clock is refused, with a signal every `sig` ms (0: none): the ms it took. -1 when
+# its answer was wrong, -2 when it was still waiting after 4 s, -97 where there is no seccomp, -99 when the row could
+# not be set up.
+fn _ck_run(what, sig): i64 {
+    var pr[16];
+    if (sys_socketpair(1, 1, 0, &pr) != 0) { return 0 - 99; }
+    var fd = load32(&pr);
+    var t0 = clock_now_ms();
+    var pid = sys_fork();
+    if (pid == 0) {
+        if (sig > 0) {
+            if (_ck_alarms(sig) < 0) { sys_exit(99); }
+        }
+        if (_ck_refuse() != 0) { sys_exit(97); }
+        if (clock_now_ms() != 0) { sys_exit(97); }
+        if (_ck_wait(what, fd) == 1) { sys_exit(0); }
+        sys_exit(1);
+    }
+    var ms = _ck_reap(pid, t0);
+    sys_close(fd);
+    sys_close(load32(&pr + 4));
+    return ms;
+}
+
+fn _ck_reap(pid, t0): i64 {
+    var st[8];
+    store64(&st, 0);
+    while (clock_now_ms() - t0 < 4000) {
+        if (sys_waitpid(pid, &st, 1) != 0) {
+            var code = (load32(&st) >> 8) & 255;
+            if (code == 0 && (load32(&st) & 127) == 0) { return clock_now_ms() - t0; }
+            if (code >= 97) { return 0 - code; }
+            return 0 - 1;
+        }
+        sleep_ms(2);
+    }
+    sys_kill(pid, 9);
+    sys_waitpid(pid, &st, 0);
+    return 0 - 2;
+}
+
+# A wait that ran out: at about its 300 ms with no signal, sooner under signals, and never still at it.
+fn _ck_row(what, least, name, sig_name) {
+    var ms = _ck_run(what, 0);
+    assert(ms >= least && ms < 2000, name);
+    ms = _ck_run(what, 20);
+    assert(ms >= 0 && ms < 2000, sig_name);
+    return 0;
+}
+
+fn test_waits_without_a_clock() {
+    _ck_row(1, 280, "no clock: recv_all_deadline ends at its deadline",
+      "no clock, signals: recv_all_deadline ends");
+    _ck_row(2, 280, "no clock: a silent client ends the server's request wait",
+      "no clock, signals: the server's request wait ends");
+    _ck_row(3, 280, "no clock: a stream has its two idle turns, then its read timeout",
+      "no clock, signals: a stream has its idle turns and times out");
+    _ck_row(4, 280, "no clock: a pool's start-up wait ends",
+      "no clock, signals: a pool's start-up wait ends");
+    _ck_row(5, 280, "no clock: a read under a deadline ends",
+      "no clock, signals: a read under a deadline ends");
+    _ck_row(6, 280, "no clock: recv_all ends at SO_RCVTIMEO",
+      "no clock, signals: recv_all ends");
+    _ck_row(7, 280, "no clock: a DNS exchange ends",
+      "no clock, signals: a DNS exchange ends");
+    _ck_row(8, 80, "no clock: a refused peer's drain ends",
+      "no clock, signals: a refused peer's drain ends");
+    _ck_row(12, 80, "no clock: a refused TLS peer's drain ends",
+      "no clock, signals: a TLS peer's drain ends");
+    _ck_row(9, 280, "no clock: an mDNS read ends",
+      "no clock, signals: an mDNS read ends");
+    _ck_row(10, 280, "no clock: a send to a peer that reads nothing ends",
+      "no clock, signals: a send ends");
+    # A query's send has no timeout of its own: only a signal ever had it look at the clock.
+    var ms = _ck_run(11, 20);
+    assert(ms >= 0 && ms < 2000, "no clock: a query's send that signals interrupt ends");
+    # SO_RCVTIMEO is kept in kernel ticks, 4 ms each where CONFIG_HZ is 250. What is left is halved in sandhi's own
+    # count: halved as the socket gives it back it stays one tick, and a signal every ms holds the read for ever.
+    ms = _ck_run(6, 1);
+    assert(ms >= 0 && ms < 2000, "no clock: recv_all ends under signals faster than the kernel's tick");
+    return 0;
+}
+
+# A pool whose conns were put while the clock could be read is closed after it no longer can: the close takes the
+# conns put before it began, and by a clock of 0 none was.
+fn test_pool_close_without_a_clock() {
+    var pid = sys_fork();
+    if (pid == 0) {
+        var pr[16];
+        if (sys_socketpair(1, 1, 0, &pr) != 0) { sys_exit(99); }
+        var p = sandhi_http_pool_new(4, 60000);
+        _sandhi_pool_put(p, "h.test", 80, 0, _ck_conn(load32(&pr)));
+        if (sandhi_http_pool_idle_count(p) != 1) { sys_exit(99); }
+        if (_ck_refuse() != 0) { sys_exit(97); }
+        sandhi_http_pool_close(p);
+        if (sandhi_http_pool_idle_count(p) == 0) { sys_exit(0); }
+        sys_exit(1);
+    }
+    assert(_ck_reap(pid, clock_now_ms()) >= 0, "no clock: a pool's close closes what was put while there was one");
+    return 0;
+}
+
+# The public paths. `kind` 0 run_opts, 1 run_pooled: a client that says nothing is answered 408 by the 300 ms request
+# budget. 2: a stream over a server that goes silent after one event ends as TIMEOUT.
+fn _ck_public(kind, port): i64 {
+    var t0 = 0;
+    var l = 0 - 1;
+    if (kind == 2) {                                         # the stream's server is this process
+        var lt, ls = tcp_socket();
+        sock_reuse(ls);
+        sock_bind(ls, INADDR_LOOPBACK(), port);
+        if (is_err_result(sock_listen(ls, 1)) == 1) { return 0 - 99; }
+        l = ls;
+    }
+    var pid = sys_fork();
+    if (pid == 0) {
+        if (_ck_refuse() != 0) { sys_exit(97); }
+        if (kind == 2) {
+            var u[64];
+            memcpy(&u, "http://127.0.0.1:", 17);
+            var n = 17 + fmt_int_buf(port, &u + 17);
+            memcpy(&u + n, "/", 2);
+            var r = sandhi_http_stream_opts(&u, "GET", sandhi_headers_new(), 0, 0, &_ck_event, 0, _ck_idle_opts());
+            if (sandhi_stream_err(r) != SANDHI_ERR_TIMEOUT || sandhi_stream_events(r) != 1) { sys_exit(1); }
+            if (_ck_turns != 2) { sys_exit(1); }
+            sys_exit(0);
+        }
+        var o = sandhi_server_options_new();
+        sandhi_server_options_request_ms(o, 300);
+        sandhi_server_options_idle_ms(o, 60000);
+        if (kind == 0) { sandhi_server_run_opts(INADDR_LOOPBACK(), port, &_ck_handler, 0, o); }
+        if (kind == 1) { sandhi_server_run_pooled(INADDR_LOOPBACK(), port, &_ck_handler, 0, o); }
+        sys_exit(1);
+    }
+    var buf[2048];
+    store8(&buf, 0);
+    if (kind == 2) {
+        if (fd_wait_ready(l, 0, 4000) != 1) { return 0 - 1; }
+        var at, c = sock_accept(l);
+        var rt, rn = sock_recv(c, &buf, 2000);
+        var head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: one\n\n";
+        sock_send_all(c, head, strlen(head));
+        var got = _ck_reap(pid, clock_now_ms());
+        sock_close(c);
+        sock_close(l);
+        return got;
+    }
+    # The server listens within 2 s, or the row fails.
+    var s = 0 - 1;
+    for (var tries = 0; tries < 40 && s < 0; tries += 1) {
+        sleep_ms(50);
+        var ct, cs = tcp_socket();
+        if (is_err_result(sock_connect(cs, INADDR_LOOPBACK(), port)) == 0) { s = cs; }
+        else { sock_close(cs); }
+    }
+    t0 = clock_now_ms();
+    _sandhi_conn_set_timeout_ms(s, 4000, _SANDHI_SO_RCVTIMEO);
+    var st, sn = sock_recv(s, &buf, 2000);
+    var ms = clock_now_ms() - t0;
+    sock_close(s);
+    sys_kill(pid, 9);
+    var ws[8];
+    sys_waitpid(pid, &ws, 0);
+    if (is_err_result(st) == 1) { return 0 - 2; }
+    if (sn < 12) { return 0 - 1; }
+    if (memeq(&buf, "HTTP/1.1 408", 12) == 0) { return 0 - 1; }
+    return ms;
+}
+
+fn test_public_paths_without_a_clock() {
+    var ms = _ck_public(0, 20300);
+    assert(ms >= 0 && ms < 2000, "no clock: run_opts answers a silent client 408 and is free again");
+    ms = _ck_public(1, 20301);
+    assert(ms >= 0 && ms < 2000, "no clock: and so does run_pooled");
+    ms = _ck_public(2, 20302);
+    assert(ms >= 0 && ms < 2000, "no clock: a stream whose server goes silent gets its idle turns and ends as TIMEOUT");
+    return 0;
+}
+#endif
+
+fn main() {
+    alloc_init();
+    #ifdef CYRIUS_TARGET_LINUX
+    if (_ck_run(5, 0) == 0 - 97) {
+        assert_skip("no seccomp filter here (qemu-user, or a kernel without one)");
+        return assert_summary();
+    }
+    test_group("clock/11413/waits");
+    test_waits_without_a_clock();
+    test_group("clock/11413/pool_close");
+    test_pool_close_without_a_clock();
+    test_group("clock/11413/public");
+    test_public_paths_without_a_clock();
+    #else
+    assert_skip("only Linux can refuse a process its clock");
+    #endif
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);

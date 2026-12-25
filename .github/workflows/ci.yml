@@ -275,6 +275,13 @@ jobs:
         # 1.14.1: RPC-registry, mDNS and daimon resolver rows.
         run: cyrius test tests/discovery.tcyr
 
+      - name: Test (clock)
+        # 1.14.13: every wait on a host whose clock cannot be read. Each row's
+        # child refuses itself clock_gettime with a seccomp filter, which needs
+        # no privilege. Linux only: the suite is not run in the macOS and
+        # Windows jobs, where it would skip by name.
+        run: cyrius test tests/clock.tcyr
+
       - name: Test (raw include of dist/sandhi.cyr)
         # 1.10.8 (cyrius 6.6.18): every dist bundle carries a compile-verified
         # `# Requires` block, so `include "dist/sandhi.cyr"` alone compiles.

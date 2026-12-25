@@ -110,6 +110,7 @@ jobs:
           cyrius test tests/h2_live.tcyr
           cyrius test tests/stream.tcyr
           cyrius test tests/discovery.tcyr
+          cyrius test tests/clock.tcyr
 
       - name: Regenerate dist bundles (base + the four profiles)
         # `--all` (cyrius 6.5.x) = base + every `[lib.<profile>]`, and emits

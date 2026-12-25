@@ -784,7 +784,9 @@ fn _sandhi_conn_send_dl(conn, buf, len, armed, write_ms, deadline_ms): i64 {
         _sandhi_conn_tls_bound(conn, 0, 0);
         if (n != 0 - _SANDHI_EINTR) { break; }
         if (armed > 0) {
-            var left = armed - (clock_now_ms() - t0);
+            var now = clock_now_ms();
+            if (now == 0) { armed = _sandhi_wait_blind(armed, n); }      # no clock (1.14.13)
+            var left = armed - (now - t0);
             if (left <= 0) {
                 n = 0 - _SANDHI_EAGAIN;
                 break;

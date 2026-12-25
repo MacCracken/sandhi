@@ -181,6 +181,7 @@ fn sandhi_http_pool_close(p): i64 {
     var h2close = _sandhi_pool_h2_close_fp;
     if (h2close != 0) { fncall1(h2close, p); }
     var t0 = clock_now_ms();
+    if (t0 == 0) { t0 = 0x7FFFFFFFFFFFFFFF; }    # no clock to read (1.14.13): every conn, whenever it was put
     var doomed[128];
     loop {
         var n = 0;
@@ -1005,7 +1006,9 @@ fn _sandhi_conn_recv_dl(conn, buf, max, read_ms, deadline_ms): i64 {
         _sandhi_conn_tls_bound(conn, 0, 0);
         if (n != 0 - _SANDHI_EINTR) { break; }
         if (armed > 0) {
-            var left = armed - (clock_now_ms() - t0);
+            var now = clock_now_ms();
+            if (now == 0) { armed = _sandhi_wait_blind(armed, n); }      # no clock (1.14.13)
+            var left = armed - (now - t0);
             if (left <= 0) {
                 n = 0 - _SANDHI_EAGAIN;
                 break;
