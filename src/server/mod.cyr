@@ -3238,6 +3238,28 @@ fn _sandhi_server_async_arena_size(max_conns, max_req): i64 {
     return max_conns * per_conn + RT_SIZE + 4096;
 }
 
+# The next epoch's runtime, or 0 when the arena refused it or the server is told to stop. While the process has no
+# descriptor for it (each runtime has an epoll set), it is asked for again after the accept's back-off, 1 ms doubling
+# to 250, for as long as that lasts: another part of the program holds them all, and the listener is as good as
+# before. SANDHI_ACCEPT_GIVEUP does not count here: it is for accepts that fail, and no client may be waiting.
+# 1.14.13: cyrius 6.8.3's async_new_in answers 0 without a descriptor (it answered a runtime that could not wait),
+# and the server stopped at once, SANDHI_SERVER_FAIL_ALLOC.
+fn _sandhi_async_next_rt(srv): i64 {
+    var arena = load64(srv + _SANDHI_ASRV_ARENA);
+    var ms = 0;
+    loop {
+        var rt = async_new_in(arena);
+        if (rt != 0) { return rt; }
+        # The arena, rewound before the call, says whether it was what refused.
+        if (alloc_via(arena, RT_SIZE) == 0) { return 0; }
+        reset_via(arena);
+        if (_sandhi_server_stop_requested(load64(srv + _SANDHI_ASRV_STOP)) == 1) { return 0; }
+        ms = _sandhi_accept_backoff_next(ms);
+        sleep_ms(ms);
+    }
+    return 0;
+}
+
 # Epoll-cooperative accept loop. `max_conns` (server options, default 128) is
 # how many connections it serves at once; more wait in the listen backlog.
 # `idle_ms` bounds a silent peer and `request_ms` a request, each connection's
@@ -3386,8 +3408,9 @@ fn sandhi_server_run_async(addr, port, handler_fp, ctx, opts): i64 {
             fail = SANDHI_SERVER_FAIL_ACCEPT;
             break;
         }
-        if (made == 1) { rt = async_new_in(arena); }
+        if (made == 1) { rt = _sandhi_async_next_rt(&srv); }
         if (rt == 0) {
+            if (_sandhi_server_stop_requested(stop_ptr) == 1) { break; }
             fail = SANDHI_SERVER_FAIL_ALLOC;
             break;
         }

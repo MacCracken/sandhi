@@ -1143,6 +1143,80 @@ fn test_11411_async_out_of_descriptors() {
     return 0;
 }
 
+# 1.14.13: with no descriptor left at the moment run_async makes its next epoch's runtime, it asks again on the
+# accept's back-off schedule, for as long as it takes, and goes on serving; from cyrius 6.8.3, whose async_new_in
+# answers 0 there, the server stopped (SANDHI_SERVER_FAIL_ALLOC). The handler lowers the process's descriptor limit
+# under every free number, so the answered connection's and the old runtime's do not serve. The second round allows
+# three failed accepts (SANDHI_ACCEPT_GIVEUP), and the wait makes some fifteen tries, 20 ms apart: they are not
+# accepts. Mutations: `async_new_in(arena)` in place of `_sandhi_async_next_rt` fails all but the one before the last;
+# `_sandhi_accept_step` in it, which gives up, the two of the second round; no stop check in it, the one after them.
+#ifdef CYRIUS_TARGET_LINUX
+#ifdef CYRIUS_ARCH_X86
+const _SV_NR_SETRLIMIT = 160;
+#endif
+#ifdef CYRIUS_ARCH_AARCH64
+const _SV_NR_SETRLIMIT = 164;
+#endif
+#ifdef CYRIUS_ARCH_RISCV64
+const _SV_NR_SETRLIMIT = 1164;                               # 1000 + riscv64's own number
+#endif
+var _sv_nofile: i64[2];
+
+fn _sv_no_fd_handler(ctx, cfd, buf, blen): i64 {
+    var low: i64[2];
+    low[0] = 3;
+    low[1] = _sv_nofile[1];
+    if (load64(ctx) == 1) { syscall(_SV_NR_SETRLIMIT, 7, &low); }                        # RLIMIT_NOFILE
+    store64(ctx, 0);
+    sandhi_server_send_response(cfd, 200, "OK", "text/plain", "ok", 2, 0);
+    return 0;
+}
+
+# One request whose handler takes every descriptor away, 300 ms without one, then the limit put back and a request
+# more: 0, or 1 when the server had stopped by the end of the 300 ms, 2 when the last request had no answer.
+fn _sv_no_fd_round(s, port, out): i64 {
+    store64(out, 1);
+    _sv_get_ms(port);
+    sleep_ms(300);
+    var early = load64(s + 40);
+    syscall(_SV_NR_SETRLIMIT, 7, &_sv_nofile);
+    if (early != 0 - 99) { return 1; }
+    sleep_ms(300);
+    if (_sv_get_ms(port) < 0) { return 2; }
+    return 0;
+}
+
+fn test_11413_async_runtime_without_a_descriptor() {
+    if (_sv_threads() == 0 || sys_getrlimit(7, &_sv_nofile) != 0) {
+        assert_eq(1, 1, "async runtime: no threads or no limits here — skipped");
+        return 0;
+    }
+    var out = alloc(8);
+    var s = _sv_start(1, 26236, &_sv_no_fd_handler, out, sandhi_server_options_new());
+    assert_eq(_sv_no_fd_round(s, 26236, out), 0, "async runtime: with no descriptor for a new one the server goes on, and serves once there is one");
+    var max = SANDHI_ACCEPT_BACKOFF_MAX_MS;
+    var giveup = SANDHI_ACCEPT_GIVEUP;
+    SANDHI_ACCEPT_BACKOFF_MAX_MS = 20;
+    SANDHI_ACCEPT_GIVEUP = 3;
+    var r3 = _sv_no_fd_round(s, 26236, out);
+    SANDHI_ACCEPT_BACKOFF_MAX_MS = max;
+    SANDHI_ACCEPT_GIVEUP = giveup;
+    assert_neq(r3, 1, "async runtime: it does not give up after SANDHI_ACCEPT_GIVEUP tries");
+    assert_eq(r3, 0, "async runtime: and serves after more tries than that");
+    store64(out, 1);
+    _sv_get_ms(26236);
+    sleep_ms(100);
+    # Stopped with the limit still low; it is put back after 1 s, so that a server that did not see the flag ends too.
+    store64(s + 56, 1);
+    for (var w = 0; w < 100 && load64(s + 40) == 0 - 99; w += 1) { sleep_ms(10); }
+    var seen = load64(s + 40);
+    syscall(_SV_NR_SETRLIMIT, 7, &_sv_nofile);
+    assert_neq(seen, 0 - 99, "async runtime: a stop is seen between two tries");
+    assert_eq(_sv_stop(s), 0, "async runtime: and is a stop, not a failure");
+    return 0;
+}
+#endif
+
 # 200 after 3 s.
 fn _sv208_handler(ctx, cfd, buf, blen): i64 {
     sleep_ms(3000);
@@ -3275,6 +3349,9 @@ fn main() {
     test_11411_async_slow_client();
     test_11411_async_caps_are_live();
     test_11411_async_out_of_descriptors();
+    #ifdef CYRIUS_TARGET_LINUX
+    test_11413_async_runtime_without_a_descriptor();
+    #endif
 
     test_group("server/1141/framing");
     test_s106_invalid_content_length();
