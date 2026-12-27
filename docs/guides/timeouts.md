@@ -150,7 +150,7 @@ can make it shorter or, when it comes late, longer, up to twice its time, but ne
 takes half as long again for each address family, so a name whose nameserver never answers fails
 `SANDHI_ERR_DISCOVERY` after about three times `total_ms`, at most about 15 s. Two things are not
 covered: a peer that keeps sending something, however slowly, is not ended by `total_ms` or
-`request_ms`, for nothing says how long it took; and `sandhi_server_run_async` lets a silent client
+`request_ms`, nor one that keeps reading by a server's `answer_ms`, for nothing says how long it took; and `sandhi_server_run_async` lets a silent client
 go only with cyrius 6.8.4 or later, whose `lib/async.cyr` has the other half of the repair.
 
 Per-hop reset: when redirect following is enabled, each redirect hop gets a **fresh

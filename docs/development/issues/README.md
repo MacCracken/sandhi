@@ -41,8 +41,13 @@ put on its roadmap.
 
 ## Sandhi-side defects
 
-**Open:** one, filed by yeo-cy-test on 2026-12-25:
-[`2026-12-25-yeo-cy-test-no-time-limit-on-an-answer.md`](2026-12-25-yeo-cy-test-no-time-limit-on-an-answer.md).
+**Open:** none.
+
+The last three closed at **1.14.14**, filed together by yeo-cy-test (secureyeoman's Cyrius probe) on 2026-12-25:
+[a TLS server that starts with credentials it cannot use](archive/2026-12-25-yeo-cy-test-tls-server-starts-with-unusable-credentials.md),
+[a 405 without `Allow`, and HEAD](archive/2026-12-25-yeo-cy-test-router-405-without-allow-and-no-answer-to-head.md), and
+[no limit on the time an answer takes](archive/2026-12-25-yeo-cy-test-no-time-limit-on-an-answer.md). They reach it only once a
+cyrius release re-vendors `lib/sandhi.cyr` from the 1.14.14 `dist/sandhi.cyr`.
 
 Before them, one closed at **1.14.13**: [`archive/2026-12-24-agnosai-a-closed-pool-keeps-its-routes.md`](archive/2026-12-24-agnosai-a-closed-pool-keeps-its-routes.md)
 (agnosai 2.9.0; a pool closed and dropped with its arena left three freelist blocks a route, and no call ended one:
@@ -126,6 +131,7 @@ stdlib primitive are tracked in [`../roadmap.md`](../roadmap.md)
 
 | Doc | Closed at | Summary |
 |-----|-----------|---------|
+| [`archive/2026-12-25-yeo-cy-test-no-time-limit-on-an-answer.md`](archive/2026-12-25-yeo-cy-test-no-time-limit-on-an-answer.md) | sandhi 1.14.14 | yeo-cy-test: a client that read a large answer slowly held `run_async`, `run_opts` and `run_tls` alone, and 128 of them a default pool, past `idle_ms`, `request_ms` and a stop. **Fixed, as an option**: `sandhi_server_options_answer_ms` bounds each write of an answer, off by default. The guide names it and `max_conns_per_peer`, and says what a stop waits for. |
 | [`archive/2026-12-25-yeo-cy-test-router-405-without-allow-and-no-answer-to-head.md`](archive/2026-12-25-yeo-cy-test-router-405-without-allow-and-no-answer-to-head.md) | sandhi 1.14.14 | yeo-cy-test: the routers' 405 had no `Allow`, and no sender built GET's head without its body. **Fixed**: `Allow` names the path's methods, each once, in both routers; `sandhi_server_send_head` and `sandhi_server_send_head_c` answer a HEAD route. |
 | [`archive/2026-12-25-yeo-cy-test-tls-server-starts-with-unusable-credentials.md`](archive/2026-12-25-yeo-cy-test-tls-server-starts-with-unusable-credentials.md) | sandhi 1.14.14 | yeo-cy-test: a TLS server given a certificate or key it could not use (a PEM certificate, another certificate's key) listened, dropped every client and said nothing. **Fixed**: `run_tls` and `run_pooled_tls` try the pair before the port is opened and return 1 with `SANDHI_SERVER_FAIL_CONFIG`. |
 | [`archive/2026-12-24-agnosai-a-closed-pool-keeps-its-routes.md`](archive/2026-12-24-agnosai-a-closed-pool-keeps-its-routes.md) | sandhi 1.14.13 | agnosai 2.9.0: no call ended a pool, so one made for a job, closed and dropped with its arena left each HTTP/1.1 route's key and list behind, three freelist blocks a route. **Fixed**: `sandhi_http_pool_free` closes a pool and gives back all it made. The repro leaves 0 blocks with it, 300 with the close alone. |

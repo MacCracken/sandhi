@@ -132,8 +132,9 @@ Every response verb returns `0` once all of its bytes are written, and a negativ
 value otherwise: `-errno` from the write (`-EPIPE` when the client has gone), or
 `-1` if building the response ran out of memory (since 1.14.1 nothing is written then:
 a head that cannot be built whole is not sent without its extra headers or its blank
-line), and the `_c` verbs return `-errno` on plaintext or a `TLS_ERR_*` on TLS. Writes
-go through `sock_send_all`,
+line), and the `_c` verbs return `-errno` on plaintext or a `TLS_ERR_*` on TLS. A write that ran out
+of time is `-EAGAIN`, or `TLS_ERR_TIMEOUT`: see [Clients that read slowly](#clients-that-read-slowly). Writes
+go through `sock_send_all`, or its like under `answer_ms`,
 so a short write is completed rather than leaving a response shorter than its own
 `Content-Length`. For a one-shot response there is usually nothing left to do on
 failure but return; for a stream, see [Chunked / streaming](#chunked--streaming).
@@ -217,8 +218,8 @@ response: send no chunks and no terminal chunk after it (since 1.14.1).
 All three return `0` once every byte is written, and a negative value otherwise
 (see [Responses](#responses)). Check the result and stop streaming on a negative one. A
 loop that feeds a stream from a subscription or a long job is otherwise held open,
-with its connection, until its own source ends. Writes go through `sock_send_all`,
-so a short write is completed rather than breaking the chunk framing (since 1.10.5;
+with its connection, until its own source ends. Writes go through `sock_send_all`, or its like
+under `answer_ms`, so a short write is completed rather than breaking the chunk framing (since 1.10.5;
 before that all three always returned 0).
 
 Every serve loop ignores SIGPIPE (Linux and macOS; Windows and agnos have no
@@ -271,10 +272,12 @@ The server exports the common codes: `HTTP_OK`, `HTTP_NO_CONTENT`,
 
 ## Slowloris guard
 
-Two bounds, both on by default:
+Two bounds on a client that sends its request slowly, both on by default. Neither limits one that
+reads its answer slowly: for that see [Clients that read slowly](#clients-that-read-slowly).
 
-- **Per read — `idle_ms`** (default 30 s, Go's `net/http.Server.IdleTimeout`):
-  `SO_RCVTIMEO` on each accepted connection. A peer that stops sending is dropped.
+- **With no byte moving — `idle_ms`** (default 30 s, Go's `net/http.Server.IdleTimeout`):
+  `SO_RCVTIMEO` on each accepted connection, and since 1.14.0 `SO_SNDTIMEO` too. A peer that
+  stops sending is dropped, and so is one that stops reading its answer.
 - **Whole request — `request_ms`** (default 60 s, since 1.10.7): from accept to a
   complete request, the TLS handshake included. A peer that keeps sending one byte
   just inside every read timeout never trips `idle_ms`, and through 1.10.6 it held
@@ -288,7 +291,7 @@ Two bounds, both on by default:
 
 ```
 var opts = sandhi_server_options_new();
-sandhi_server_options_idle_ms(opts, 10000);     # 10 s per read
+sandhi_server_options_idle_ms(opts, 10000);     # 10 s with no byte moving
 sandhi_server_options_request_ms(opts, 30000);  # 30 s for the whole request
 sandhi_server_run_opts(addr, port, handler_fp, ctx, opts);
 ```
@@ -315,15 +318,61 @@ Since 1.14.1:
   client holds its own connection only: up to `max_conns` connections are read, and
   drained when refused, side by side, each under its own `idle_ms` and `request_ms`.
   Through 1.14.10 one client that sent half a request held the server for up to
-  `request_ms`. A stop still waits for the connections already accepted, each for its own
-  `idle_ms` and `request_ms` at most. When the process is out of descriptors the loop goes
-  on with the connections it has and tries the accept again, up to 250 ms later. A handler,
-  and the write of its response, still run to completion on the one thread. (On agnos, where
-  a task cannot wait on a socket, connections are served one at a time.)
+  `request_ms`. When the process is out of descriptors the loop goes on with the connections
+  it has and tries the accept again, up to 250 ms later. A handler, and the write of its
+  response, still run to completion on the one thread, and every other connection waits for
+  them. (On agnos, where a task cannot wait on a socket, connections are served one at a time.)
+- **What a stop waits for.** `run_async` returns once the connections it has accepted are done, `run_opts`
+  and `run_tls` once the one they serve is; a pooled loop returns at once, and its workers finish
+  theirs. The reading of each one's request ends after its own `idle_ms` and `request_ms` at most. Its
+  handler is not bounded, and the write of its answer only as [Clients that read
+  slowly](#clients-that-read-slowly) says: without `answer_ms` a client that keeps reading holds it
+  for as long as it reads. (Through 1.14.13 this guide promised `idle_ms` and `request_ms` for the
+  whole of it.)
 - **Each server keeps its own settings.** One process may run several servers (an HTTP
   redirect port beside `run_tls`, say): `max_request`, `request_ms`, the request-arena
   size and the request buffers are each server's own. Through 1.14.0 they were process
   globals, so a server started later could make another read past its buffer.
+
+## Clients that read slowly
+
+`idle_ms` ends a write only when no byte moves for that long, and `request_ms` ends with the
+request. A client that takes a few thousand bytes now and then passes both, and holds what serves
+it until its answer is out. One such client holds `run`, `run_opts`, `run_tls` or `run_async`; as many
+as there are workers hold a pool. It takes an answer larger than what the kernel buffers. Measured by
+yeo-cy-test: with the segment size of an Ethernet path 64 KiB held a worker for 3 s, and 256 KiB for as
+long as the test ran; with loopback's own segments it took 1.4 MB and 2 MB.
+
+Two options are for a server that such clients can reach with no buffering proxy in front. Both are
+off by default:
+
+```
+sandhi_server_options_answer_ms(opts, 20000);          # 20 s for each write of an answer
+sandhi_server_options_max_conns_per_peer(opts, 8);     # 8 connections for one address
+```
+
+- **`answer_ms`** (since 1.14.14) is the longest one write of an answer may take. Then the send verb
+  returns a negative value (`-EAGAIN` on plaintext, `TLS_ERR_TIMEOUT` on TLS). Every later write on that
+  connection fails at once, with `-EAGAIN` again on plaintext and `TLS_ERR_PROTOCOL` on TLS: to know that it
+  was the time, look at each result and not only at the last. Your handler returns, and the connection is
+  closed. Choose it so that an honest client on the slowest link you serve can take your largest piece:
+  at 100 KB/s a body of 2 MB needs 20 s.
+  - It bounds a write, not the answer. An event stream that runs for hours is not cut as long as its
+    client takes each piece in time, and a handler that sends many pieces is not bounded in total.
+  - A verb makes up to three writes: a head and a body, or a chunk's length line, data and line end.
+  - It holds for the send verbs and for `sandhi_server_conn_write`. A handler that calls `sock_send`
+    itself is not covered, and over plaintext neither is one that sends from another thread than the
+    one it was called on.
+  - While such a write runs over plaintext its socket does not block, for any thread: a second thread
+    that waits in `sock_recv` to see its client go gets `EAGAIN` before its timeout. That is no
+    disconnect: wait with `fd_wait_ready`, or read again.
+  - Over TLS each write sets the session's deadline and clears it after, so one that the handler set
+    itself with `tls_set_deadline` is gone after its next write.
+- **`max_conns_per_peer`** (since 1.14.0) is how many connections one IPv4 address may hold in the
+  pooled loops and in `run_async`. One more is answered `503` over plaintext and closed over TLS. `answer_ms`
+  ends each hold, but the client can connect again, so a pool that is open to anyone needs this one
+  beside it. Clients behind one NAT or proxy share the number, and it does not help against many
+  addresses.
 
 ## Built-in smuggling defenses
 
@@ -359,9 +408,14 @@ coding the server cannot decode beneath it (`gzip, chunked`) is answered
 `sandhi_server_options_new()` gives every field its default; the `_run_opts` /
 `_run_async` / `_run_pooled` / `_run_tls` / `_run_pooled_tls` loops take the struct.
 
-- `sandhi_server_options_idle_ms(opts, ms)` — per-read timeout (default 30000).
+- `sandhi_server_options_idle_ms(opts, ms)` — how long a read, and since 1.14.0 a write, waits with
+  no byte moving (default 30000).
 - `sandhi_server_options_request_ms(opts, ms)` — whole-request budget from accept
   (default 60000; 0 disables). 1.10.7.
+- `sandhi_server_options_answer_ms(opts, ms)` — the longest one write of an answer may take
+  (default 0: no limit). 1.14.14. See [Clients that read slowly](#clients-that-read-slowly).
+- `sandhi_server_options_max_conns_per_peer(opts, n)` — connections one address may hold in
+  `_run_pooled`, `_run_pooled_tls` and `_run_async` (default 0: no limit). 1.14.0.
 - `sandhi_server_options_max_request(opts, n)` — largest request buffered, headers
   plus body (default 64 KiB; larger is answered 413, and since 1.14.1 a request of
   exactly `n` bytes is served: it was answered 413 too). A memory knob: one buffer per

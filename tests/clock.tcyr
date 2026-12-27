@@ -204,6 +204,10 @@ fn _ck_wait(what, fd): i64 {
         _sandhi_conn_set_timeout_ms(fd, 300, _SANDHI_SO_SNDTIMEO);
         return sandhi_conn_send_all(_ck_conn(fd), whole, 4194304) == 0 - _SANDHI_EAGAIN;
     }
+    if (what == 14) {                                        # a server's answer under answer_ms, no idle_ms
+        var answer = alloc(4194304);
+        return _sandhi_send_within(fd, answer, 4194304, 300) == 0 - _SANDHI_EAGAIN;
+    }
     return 0;
 }
 
@@ -280,6 +284,8 @@ fn test_waits_without_a_clock() {
       "no clock, signals: an mDNS read ends");
     _ck_row(10, 280, "no clock: a send to a peer that reads nothing ends",
       "no clock, signals: a send ends");
+    _ck_row(14, 280, "no clock: a server's answer that nobody reads ends at answer_ms",
+      "no clock, signals: a server's answer ends");
     # A query's send has no timeout of its own: only a signal ever had it look at the clock.
     var ms = _ck_run(11, 20);
     assert(ms >= 0 && ms < 2000, "no clock: a query's send that signals interrupt ends");

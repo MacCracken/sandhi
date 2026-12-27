@@ -450,6 +450,46 @@ fn test_s207_request_arena_on_any_thread() {
     return 0;
 }
 
+# 1.14.14's child: a limit on answers claims a thread-local slot too. With
+# `limited` 1 the main thread's own server has it; with 0 a pooled one on
+# another thread has, and the main thread's none.
+fn _sv14_main_child(limited): i64 {
+    var o = sandhi_server_options_new();
+    if (limited == 1) {
+        sandhi_server_options_answer_ms(o, 2000);
+    } else {
+        var op = sandhi_server_options_new();
+        sandhi_server_options_max_conns(op, 1);
+        sandhi_server_options_answer_ms(op, 2000);
+        _sv_start(2, 26242, &_sv_ok_handler, 0, op);
+    }
+    sandhi_server_run_opts(INADDR_LOOPBACK(), 26243 + limited, &_sv_ok_handler, 0, o);
+    return 0;
+}
+
+# The send verbs read that slot on whatever thread calls them, and the main
+# thread of a Linux process has no thread-local block until something makes one.
+# Runs beside S2-07, before any crypto does. Mutations: no
+# `crypto_tls_main_init()` in `_sandhi_answer_rec` kills the first child; none in
+# `_sandhi_answer_enter` the second.
+fn test_11414_answer_limit_on_the_main_thread() {
+    if (_sv_threads() == 0) { assert_eq(1, 1, "answer_ms main: no concurrent threads — skipped"); return 0; }
+    var buf = alloc(512);
+    var k = 0;
+    while (k < 2) {
+        var pid = sys_fork();
+        if (pid < 0) { assert_eq(1, 1, "answer_ms main: no fork — skipped"); return 0; }
+        if (pid == 0) { _sv14_main_child(k); _sv_child_park(); }
+        sleep_ms(700);
+        _sv_ask_s(26243 + k, "GET / HTTP/1.1\r\nHost: a\r\n\r\n", buf);
+        assert_eq(_sv_starts(buf, "HTTP/1.1 200"), 1, "answer_ms main: run_opts on the main thread answers, a pool's limit beside it, then with its own");
+        assert_eq(_sv_alive(pid), 1, "answer_ms main: and lives");
+        _sv_reap(pid);
+        k = k + 1;
+    }
+    return 0;
+}
+
 # S1-01's child: run_async with a 4096-byte cap, run_tls with the default cap,
 # then a run_pooled with a 1 MiB cap started after both.
 fn _sv101_child(): i64 {
@@ -2255,6 +2295,671 @@ fn test_11414_tls_start_on_libssl() {
     return 0;
 }
 
+# ---- 1.14.14: the longest a write of an answer may take --------------------
+
+# A body no kernel takes whole from a client that does not read it.
+const _SV14_BIG = 8388608;
+var _sv14_body = 0;
+
+fn _sv14_big(): i64 {
+    if (_sv14_body == 0) {
+        _sv14_body = alloc(_SV14_BIG);
+        memset(_sv14_body, 120, _SV14_BIG);
+    }
+    return _sv14_body;
+}
+
+# What the handlers below saw of GET /big or /five: what the last send
+# answered, how long all of them took, and 1 once they are done.
+var _sv14_sent = 0;
+var _sv14_took = 0;
+var _sv14_done = 0;
+
+# Send `body` on a raw fd (`conn` 0) or a SandhiConn.
+fn _sv14_send(conn, h, body, n): i64 {
+    if (conn == 0) { return sandhi_server_send_response(h, 200, "OK", "text/plain", body, n, 0); }
+    return sandhi_server_send_response_c(h, 200, "OK", "text/plain", body, n, 0);
+}
+
+# Have the kernel hold 64 KiB of what the server sends, not megabytes, which take
+# a riscv64 board 12 s to encrypt. Windows declines, and is not needed there.
+fn _sv14_small_sndbuf(fd): i64 {
+    var v[8];
+    store64(&v, 65536);
+    #ifdef CYRIUS_TARGET_MACOS
+    return sys_setsockopt(fd, SOL_SOCKET, 0x1001, &v, 4);    # SO_SNDBUF
+    #endif
+    #ifndef CYRIUS_TARGET_MACOS
+    return sys_setsockopt(fd, SOL_SOCKET, 7, &v, 4);
+    #endif
+}
+
+# GET /big: 8 MiB. GET /five: the same five times, whatever each send answers.
+# Anything else: "ok".
+fn _sv14_answer(conn, h, buf): i64 {
+    var times = 0;
+    if (_sv_starts(buf, "GET /big ") == 1) { times = 1; }
+    if (_sv_starts(buf, "GET /five ") == 1) { times = 5; }
+    if (times == 0) { _sv14_send(conn, h, "ok", 2); return 0; }
+    var fd = h;
+    if (conn == 1) { fd = sandhi_server_conn_fd(h); }
+    _sv14_small_sndbuf(fd);
+    var t0 = clock_now_ms();
+    while (times > 0) {
+        _sv14_sent = _sv14_send(conn, h, _sv14_big(), _SV14_BIG);
+        times = times - 1;
+    }
+    _sv14_took = clock_now_ms() - t0;
+    atomic_store(&_sv14_done, 1);
+    return 0;
+}
+
+fn _sv14_big_handler(ctx, cfd, buf, blen): i64 { return _sv14_answer(0, cfd, buf); }
+fn _sv14_big_handler_c(ctx, conn, buf, blen): i64 { return _sv14_answer(1, conn, buf); }
+
+# A client that reads slowly, on a thread: { server kind @0, port @8, path @16,
+# ms between two reads of 3,000 bytes (0: it never reads) @24, stop @32, thread
+# @40 }. It goes after 8 s by itself, so a row whose server is held fails and
+# does not hang.
+fn _sv14_slow_body(c) {
+    var kind = load64(c);
+    var req = _sv_cat(_sv_cat("GET ", load64(c + 16)), " HTTP/1.1\r\nHost: a\r\n\r\n");
+    var buf: u8[4096];
+    var fd = 0 - 1;
+    var conn = 0;
+    if (kind >= 3) {
+        conn = sandhi_conn_open_with_policy(INADDR_LOOPBACK(), load64(c + 8), 1, "127.0.0.1", _sv_trust);
+        if (conn != 0) { tls_write(sandhi_conn_tls_ctx(conn), req, strlen(req)); }
+    } else {
+        fd = _sv_connect(load64(c + 8));
+        if (fd >= 0) { sock_send_all(fd, req, strlen(req)); }
+    }
+    var every = load64(c + 24);
+    var end = clock_now_ms() + 8000;
+    while (atomic_load(c + 32) == 0 && clock_now_ms() < end) {
+        if (every == 0) { sleep_ms(20); continue; }
+        sleep_ms(every);
+        var n = 0;
+        if (conn != 0) { n = tls_read(sandhi_conn_tls_ctx(conn), &buf, 3000); }
+        elif (fd >= 0) {
+            var tag, got = sock_recv(fd, &buf, 3000);
+            if (is_err_result(tag) == 0) { n = got; }
+        }
+        if (n <= 0) { every = 0; }
+    }
+    if (conn != 0) { sandhi_conn_close(conn); }
+    if (fd >= 0) { sock_close(fd); }
+    return 0;
+}
+
+fn _sv14_slow_start(kind, port, path, every): i64 {
+    _sv14_big();
+    if (kind >= 3) { _sv_tls_ready(); }
+    atomic_store(&_sv14_done, 0);
+    var c = alloc(48);
+    store64(c, kind);
+    store64(c + 8, port);
+    store64(c + 16, path);
+    store64(c + 24, every);
+    store64(c + 32, 0);
+    store64(c + 40, thread_create(&_sv14_slow_body, c));
+    return c;
+}
+
+fn _sv14_slow_stop(c): i64 {
+    atomic_store(c + 32, 1);
+    thread_join(load64(c + 40));
+    return 0;
+}
+
+# Wait `ms` at most for the handler's sends to be over: 1 when they are.
+fn _sv14_wait_done(ms): i64 {
+    var end = clock_now_ms() + ms;
+    while (atomic_load(&_sv14_done) == 0) {
+        if (clock_now_ms() >= end) { return 0; }
+        sleep_ms(5);
+    }
+    return 1;
+}
+
+# Options for a server of `kind` with one worker: `idle` and `answer` ms; 0 when
+# the TLS fixtures are unavailable.
+fn _sv14_opts(kind, idle, answer): i64 {
+    var o = sandhi_server_options_new();
+    if (kind >= 3) { o = _sv_tls_opts(); }
+    if (o == 0) { return 0; }
+    sandhi_server_options_max_conns(o, 1);
+    sandhi_server_options_idle_ms(o, idle);
+    sandhi_server_options_answer_ms(o, answer);
+    return o;
+}
+
+# 1 where the kernel takes a whole 8 MiB write at once from a client that does
+# not read (Windows), so that a plaintext send of one is never slow.
+fn _sv14_kernel_takes_it(kind): i64 {
+    #ifdef CYRIUS_TARGET_WIN
+    if (kind < 3) { return 1; }
+    #endif
+    return 0;
+}
+
+fn _sv14_handler_of(kind): i64 {
+    if (kind >= 3) { return &_sv14_big_handler_c; }
+    return &_sv14_big_handler;
+}
+
+# A client that reads 3,000 bytes every 100 ms of an 8 MiB answer, under
+# idle_ms 5000 and answer_ms 1200, in every loop: the send fails with a timeout
+# at 1200 ms and the server answers the next request, the slow client still
+# there. Through 1.14.13 the loop, or its one worker, was the slow client's for as
+# long as it read: the control, with no limit, still sends after 2,500 ms.
+# Mutations: `_sandhi_answer_enter` that leaves nothing fails the plaintext
+# loops; a TLS conn made without the limit the TLS ones; each loop that does not
+# pass its limit on its own row.
+fn test_11414_slow_reader_is_let_go() {
+    if (_sv_threads() == 0) { assert_eq(1, 1, "answer_ms: no concurrent threads — skipped"); return 0; }
+    if (_sv_loopback() == 0) { assert_eq(1, 1, "answer_ms: no loopback — skipped"); return 0; }
+    var buf = alloc(512);
+    var req = "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+    var kind = 0;
+    while (kind <= 4) {
+        var o = _sv14_opts(kind, 5000, 1200);
+        if (o == 0) { assert_eq(1, 1, "answer_ms: TLS fixtures unavailable — skipped"); break; }
+        var who = _sv_cat(_sv_cat("answer_ms: ", _sv_kind_name(kind)), ": ");
+        var s = _sv_start(kind, 26245 + kind, _sv14_handler_of(kind), 0, o);
+        var c = _sv14_slow_start(kind, 26245 + kind, "/big", 100);
+        var done = _sv14_wait_done(6000);
+        store8(buf, 0);
+        if (done == 1) { _sv_ask_kind(kind, 26245 + kind, req, strlen(req), buf); }
+        var next = _sv_starts(buf, "HTTP/1.1 200");
+        _sv14_slow_stop(c);
+        _sv_stop(s);
+        assert_eq(done, 1, _sv_cat(who, "a slow reader's answer ends"));
+        assert_lt(_sv14_took, 2700, _sv_cat(who, "at answer_ms, 1200"));
+        if (_sv14_kernel_takes_it(kind) == 0) {
+            var want = 0 - _SANDHI_EAGAIN;
+            if (kind >= 3) { want = TLS_ERR_TIMEOUT; }
+            assert_eq(_sv14_sent, want, _sv_cat(who, "and the verb says it timed out"));
+            assert_gte(_sv14_took, 1100, _sv_cat(who, "not before"));
+        }
+        assert_eq(next, 1, _sv_cat(who, "the next request is answered"));
+        kind = kind + 1;
+    }
+    kind = 2;
+    while (kind <= 4) {
+        var o2 = _sv14_opts(kind, 5000, 0);
+        if (o2 != 0 && _sv14_kernel_takes_it(kind) == 0) {
+            var s2 = _sv_start(kind, 26245 + kind, _sv14_handler_of(kind), 0, o2);
+            var c2 = _sv14_slow_start(kind, 26245 + kind, "/big", 100);
+            var held = _sv14_wait_done(2500);
+            _sv14_slow_stop(c2);
+            _sv14_wait_done(5000);
+            _sv_stop(s2);
+            assert_eq(held, 0, _sv_cat("answer_ms: control: with no limit a slow reader is served on: ", _sv_kind_name(kind)));
+        }
+        kind = kind + 2;
+    }
+    return 0;
+}
+
+# A stop of run_async while a slow reader has its answer: the loop returns once
+# the write is over, not when the client is done. Mutation: no limit in
+# `_sandhi_async_answer` holds it until the client goes (8 s).
+fn test_11414_stop_with_a_slow_reader() {
+    if (_sv_threads() == 0) { assert_eq(1, 1, "answer_ms stop: no concurrent threads — skipped"); return 0; }
+    if (_sv_loopback() == 0) { assert_eq(1, 1, "answer_ms stop: no loopback — skipped"); return 0; }
+    var s = _sv_start(1, 26250, &_sv14_big_handler, 0, _sv14_opts(1, 5000, 1200));
+    var c = _sv14_slow_start(1, 26250, "/big", 100);
+    sleep_ms(400);
+    var t0 = clock_now_ms();
+    var r = _sv_stop(s);
+    var took = clock_now_ms() - t0;
+    _sv14_slow_stop(c);
+    assert_eq(r, 0, "answer_ms stop: run_async stops with 0");
+    assert_lt(took, 2700, "answer_ms stop: once the slow reader's answer is cut at 1200 ms");
+    return 0;
+}
+
+# A client that reads nothing is still ended by idle_ms (400), with an
+# answer_ms of 20 s beside it, over plaintext and TLS. Mutation: clearing a TLS
+# session's idle timeout under a limit holds it for the 20 s.
+fn test_11414_a_silent_reader_ends_at_idle_ms() {
+    if (_sv_threads() == 0) { assert_eq(1, 1, "answer_ms idle: no concurrent threads — skipped"); return 0; }
+    if (_sv_loopback() == 0) { assert_eq(1, 1, "answer_ms idle: no loopback — skipped"); return 0; }
+    var kind = 2;
+    while (kind <= 4) {
+        var o = _sv14_opts(kind, 400, 20000);
+        if (o != 0 && _sv14_kernel_takes_it(kind) == 0) {
+            var s = _sv_start(kind, 26251, _sv14_handler_of(kind), 0, o);
+            var c = _sv14_slow_start(kind, 26251, "/big", 0);
+            var done = _sv14_wait_done(25000);
+            _sv14_slow_stop(c);
+            _sv_stop(s);
+            assert_eq(done, 1, _sv_cat("answer_ms idle: a client that reads nothing is ended: ", _sv_kind_name(kind)));
+            assert_gte(_sv14_took, 350, _sv_cat("answer_ms idle: not before idle_ms, 400: ", _sv_kind_name(kind)));
+            assert_lt(_sv14_took, 5000, _sv_cat("answer_ms idle: by it, not at answer_ms, 20000: ", _sv_kind_name(kind)));
+        }
+        kind = kind + 2;
+    }
+    return 0;
+}
+
+# A handler that looks at no result and sends five times: the connection gets
+# the limit once, for the first write that runs out, not five times. Mutation:
+# not keeping that a write ran out gives each send its 800 ms (4 s).
+fn test_11414_the_limit_is_given_once() {
+    if (_sv_threads() == 0) { assert_eq(1, 1, "answer_ms once: no concurrent threads — skipped"); return 0; }
+    if (_sv_loopback() == 0) { assert_eq(1, 1, "answer_ms once: no loopback — skipped"); return 0; }
+    var kind = 2;
+    while (kind <= 4) {
+        var o = _sv14_opts(kind, 5000, 800);
+        if (o != 0) {
+            var s = _sv_start(kind, 26252, _sv14_handler_of(kind), 0, o);
+            var c = _sv14_slow_start(kind, 26252, "/five", 100);
+            var done = _sv14_wait_done(12000);
+            _sv14_slow_stop(c);
+            _sv_stop(s);
+            assert_eq(done, 1, _sv_cat("answer_ms once: five sends end: ", _sv_kind_name(kind)));
+            assert_lt(_sv14_took, 2400, _sv_cat("answer_ms once: at 800 ms, not 800 ms each: ", _sv_kind_name(kind)));
+        }
+        kind = kind + 2;
+    }
+    return 0;
+}
+
+# An event stream: ten chunks 100 ms apart. The conn has no chunk verbs, so over
+# TLS the handler writes them itself.
+fn _sv14_events(ctx, cfd, buf, blen): i64 {
+    sandhi_server_send_chunked_start(cfd, 200, "text/event-stream", 0);
+    var i = 0;
+    while (i < 10) {
+        sleep_ms(100);
+        if (sandhi_server_send_chunk(cfd, "data: x\n\n", 9) < 0) { return 0; }
+        i = i + 1;
+    }
+    sandhi_server_send_chunked_end(cfd);
+    return 0;
+}
+
+fn _sv14_events_c(ctx, conn, buf, blen): i64 {
+    sandhi_server_send_head_c(conn, 200, "OK", "text/event-stream", 0 - 1, "Transfer-Encoding: chunked\r\n");
+    var i = 0;
+    while (i < 10) {
+        sleep_ms(100);
+        if (sandhi_server_conn_write(conn, "9\r\ndata: x\n\n\r\n", 14) < 0) { return 0; }
+        i = i + 1;
+    }
+    sandhi_server_conn_write(conn, "0\r\n\r\n", 5);
+    return 0;
+}
+
+# An event stream of 1,000 ms under an answer_ms of 300 arrives whole: the limit
+# is a write's, not the answer's.
+fn test_11414_a_stream_is_not_cut() {
+    if (_sv_threads() == 0) { assert_eq(1, 1, "answer_ms stream: no concurrent threads — skipped"); return 0; }
+    if (_sv_loopback() == 0) { assert_eq(1, 1, "answer_ms stream: no loopback — skipped"); return 0; }
+    var buf = alloc(1024);
+    var req = "GET /events HTTP/1.1\r\nHost: a\r\n\r\n";
+    var kind = 2;
+    while (kind <= 4) {
+        var o = _sv14_opts(kind, 5000, 300);
+        if (o != 0) {
+            var fp = &_sv14_events;
+            if (kind == 4) { fp = &_sv14_events_c; }
+            var s = _sv_start(kind, 26253, fp, 0, o);
+            if (kind == 4) { _sv_tls_ask(26253, req, strlen(req), buf, 1024); }
+            else { _sv_ask(26253, req, strlen(req), buf, 1024, 3000); }
+            _sv_stop(s);
+            assert_eq(_sv_count(buf, "9\r\ndata: x\n\n\r\n"), 10, _sv_cat("answer_ms stream: ten chunks in 1000 ms under a limit of 300: ", _sv_kind_name(kind)));
+            assert_eq(_sv_count(buf, "\r\n0\r\n\r\n"), 1, _sv_cat("answer_ms stream: and its end: ", _sv_kind_name(kind)));
+        }
+        kind = kind + 2;
+    }
+    return 0;
+}
+
+# Twenty pieces of 64 KiB on a conn, whose socket holds one.
+fn _sv14_pieces(conn): i64 {
+    _sv14_small_sndbuf(sandhi_server_conn_fd(conn));
+    sandhi_server_send_head_c(conn, 200, "OK", "text/plain", 0 - 1, 0);
+    var i = 0;
+    while (i < 20) {
+        if (sandhi_server_conn_write(conn, _sv14_big(), 65536) < 0) { return 0; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn _sv14_pieces_handler(ctx, cfd, buf, blen): i64 { return _sv14_pieces(sandhi_server_conn_plain(cfd)); }
+fn _sv14_pieces_handler_c(ctx, conn, buf, blen): i64 { return _sv14_pieces(conn); }
+
+# A client that takes 16 KiB every 30 ms gets all of 1.3 MB in some 2.4 s under
+# an answer_ms of 800, for no piece waits that long. Mutation: a limit counted
+# from the handler's start, and not from each write's, cuts it, over plaintext
+# and over TLS.
+fn test_11414_pieces_in_time_are_not_cut() {
+    if (_sv_threads() == 0) { assert_eq(1, 1, "answer_ms pieces: no concurrent threads — skipped"); return 0; }
+    if (_sv_loopback() == 0) { assert_eq(1, 1, "answer_ms pieces: no loopback — skipped"); return 0; }
+    _sv14_big();
+    var req = "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+    var b = alloc(16384);
+    var kind = 2;
+    while (kind <= 4) {
+        var o = _sv14_opts(kind, 5000, 800);
+        if (o != 0) {
+            var fp = &_sv14_pieces_handler;
+            if (kind == 4) { fp = &_sv14_pieces_handler_c; }
+            var s = _sv_start(kind, 26256, fp, 0, o);
+            var fd = 0 - 1;
+            var conn = 0;
+            if (kind == 4) {
+                conn = sandhi_conn_open_with_policy(INADDR_LOOPBACK(), 26256, 1, "127.0.0.1", _sv_trust);
+                if (conn != 0) { tls_write(sandhi_conn_tls_ctx(conn), req, strlen(req)); }
+            } else {
+                fd = _sv_connect(26256);
+                if (fd >= 0) { sock_send_all(fd, req, strlen(req)); }
+            }
+            var xs = 0;
+            loop {
+                sleep_ms(30);
+                var n = 0;
+                if (conn != 0) { n = tls_read(sandhi_conn_tls_ctx(conn), b, 16384); }
+                elif (fd >= 0) {
+                    var tag, got = sock_recv(fd, b, 16384);
+                    if (is_err_result(tag) == 0) { n = got; }
+                }
+                if (n <= 0) { break; }
+                var i = 0;
+                while (i < n) {
+                    if (load8(b + i) == 120) { xs = xs + 1; }
+                    i = i + 1;
+                }
+            }
+            if (conn != 0) { sandhi_conn_close(conn); }
+            if (fd >= 0) { sock_close(fd); }
+            _sv_stop(s);
+            assert_eq(xs, 1310721, _sv_cat("answer_ms pieces: 20 x 64 KiB, read steadily, arrive whole (and the x of text): ", _sv_kind_name(kind)));
+        }
+        kind = kind + 2;
+    }
+    return 0;
+}
+
+# Send the head, wait longer than the limit, then read on from the client and
+# answer whether that went.
+fn _sv14_read_on_handler_c(ctx, conn, buf, blen): i64 {
+    sandhi_server_send_head_c(conn, 200, "OK", "text/plain", 4, 0);
+    sleep_ms(500);
+    var b: u8[600];
+    if (sandhi_server_recv_request_c(conn, &b, 512) > 0) { sandhi_server_conn_write(conn, "more", 4); }
+    else { sandhi_server_conn_write(conn, "none", 4); }
+    return 0;
+}
+
+# The limit of a TLS write ends with it: a handler that goes on to read from its
+# client 500 ms after a write under a limit of 200 can. Mutation: a deadline left
+# on the session fails that read.
+fn test_11414_a_read_after_a_write() {
+    if (_sv_threads() == 0) { assert_eq(1, 1, "answer_ms read: no concurrent threads — skipped"); return 0; }
+    var o = _sv14_opts(3, 5000, 200);
+    if (o == 0) { assert_eq(1, 1, "answer_ms read: TLS fixtures unavailable — skipped"); return 0; }
+    var s = _sv_start(3, 26255, &_sv14_read_on_handler_c, 0, o);
+    var buf = alloc(512);
+    var have = 0;
+    var conn = sandhi_conn_open_with_policy(INADDR_LOOPBACK(), 26255, 1, "127.0.0.1", _sv_trust);
+    if (conn != 0) {
+        var ctx = sandhi_conn_tls_ctx(conn);
+        tls_set_deadline(ctx, (clock_now_ms() + 4000) * 1000000);
+        var req = "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+        tls_write(ctx, req, strlen(req));
+        tls_write(ctx, req, strlen(req));
+        while (have < 511) {
+            var n = tls_read(ctx, buf + have, 511 - have);
+            if (n <= 0) { break; }
+            have = have + n;
+        }
+    }
+    store8(buf + have, 0);
+    sandhi_conn_close(conn);
+    _sv_stop(s);
+    assert_eq(streq(_sv_body(buf), "more"), 1, "answer_ms read: the handler reads on after a write's limit has passed");
+    return 0;
+}
+
+# Answer "ok", then fill the socket to its last byte past the session, so that
+# the close_notify that follows finds no room.
+fn _sv14_fill_handler_c(ctx, conn, buf, blen): i64 {
+    sandhi_server_send_response_c(conn, 200, "OK", "text/plain", "ok", 2, 0);
+    var fd = sandhi_server_conn_fd(conn);
+    var was = sock_set_nonblocking(fd);
+    var n = 65536;
+    while (n > 0) {
+        var tag, k = sock_send(fd, _sv14_big(), n);
+        if (is_err_result(tag) == 1) { n = n / 2; }
+    }
+    sock_clear_nonblocking(fd, was);
+    atomic_store(&_sv14_done, 1);
+    return 0;
+}
+
+# The TLS close under a limit: its close_notify waits behind what the client has
+# not read, for answer_ms (500) at most, not for idle_ms (8000). Mutation: no
+# deadline before `tls_close` holds run_tls for the 8 s.
+fn test_11414_the_close_has_the_limit() {
+    if (_sv_threads() == 0) { assert_eq(1, 1, "answer_ms close: no concurrent threads — skipped"); return 0; }
+    var o = _sv14_opts(3, 8000, 500);
+    if (o == 0) { assert_eq(1, 1, "answer_ms close: TLS fixtures unavailable — skipped"); return 0; }
+    var s = _sv_start(3, 26254, &_sv14_fill_handler_c, 0, o);
+    var c = _sv14_slow_start(3, 26254, "/", 0);
+    var done = _sv14_wait_done(5000);
+    var t0 = clock_now_ms();
+    _sv_stop(s);
+    var took = clock_now_ms() - t0;
+    _sv14_slow_stop(c);
+    assert_eq(done, 1, "answer_ms close: the handler filled the socket");
+    assert_lt(took, 3000, "answer_ms close: and the close is over at 500 ms, not at idle_ms");
+    return 0;
+}
+
+# A reader for the row below: { fd @0, bytes read @8, bytes that were wrong @16 }.
+fn _sv14_reader(r) {
+    var buf = alloc(65536);
+    var at = 0;
+    loop {
+        var tag, n = sock_recv(load64(r), buf, 65536);
+        if (is_err_result(tag) == 1 || n <= 0) { break; }
+        var i = 0;
+        while (i < n) {
+            if (load8(buf + i) != ((at + i) & 127)) { store64(r + 16, load64(r + 16) + 1); }
+            i = i + 1;
+        }
+        at = at + n;
+    }
+    store64(r + 8, at);
+    return 0;
+}
+
+# What a limited write that is in time does: every byte arrives once, in order,
+# through many full socket buffers; the call answers the length; and the socket
+# is blocking again. Mutation: leaving it non-blocking fails the last row.
+fn test_11414_a_write_in_time_is_whole() {
+    if (_sv_threads() == 0) { assert_eq(1, 1, "answer_ms whole: no concurrent threads — skipped"); return 0; }
+    var sp[16];
+    if (_sv_pair(&sp) == 0) { assert_eq(1, 1, "answer_ms whole: no loopback — skipped"); return 0; }
+    var srv = load64(&sp);
+    var n = 12000000;
+    var b = alloc(n);
+    var i = 0;
+    while (i < n) { store8(b + i, i & 127); i = i + 1; }
+    var r = alloc(24);
+    store64(r, load64(&sp + 8));
+    store64(r + 8, 0);
+    store64(r + 16, 0);
+    var th = thread_create(&_sv14_reader, r);
+    var sent = _sandhi_send_within(srv, b, n, 60000);
+    _sandhi_conn_set_timeout_ms(srv, 300, _SANDHI_SO_RCVTIMEO);
+    var t0 = clock_now_ms();
+    var one[8];
+    sock_recv(srv, &one, 1);                     # nothing comes: a blocking read waits its 300 ms
+    var waited = clock_now_ms() - t0;
+    sock_close(srv);
+    if (th != 0) { thread_join(th); }
+    sock_close(load64(&sp + 8));
+    assert_eq(sent, n, "answer_ms whole: the write answers its length");
+    assert_eq(load64(r + 8), n, "answer_ms whole: 12 MB arrive");
+    assert_eq(load64(r + 16), 0, "answer_ms whole: each byte in its place");
+    assert_gte(waited, 200, "answer_ms whole: and the socket blocks again");
+    return 0;
+}
+
+# With no thread-local slot left a plaintext loop that has a limit does not
+# start (ALLOC), rather than start without it. In a child, which uses the slots
+# up. The bits of what went wrong.
+fn _sv14_no_slot_child(): i64 {
+    _sandhi_answer_slot = 0 - 1;
+    _sandhi_answer_claim = 0;
+    while (thread_local_alloc() >= 0) { }
+    var flag[8];
+    var bad = 0;
+    var kind = 0;
+    while (kind <= 2) {
+        var o = _sv_stopped_opts(kind, &flag);
+        sandhi_server_options_max_conns(o, 1);
+        sandhi_server_options_answer_ms(o, 1000);
+        var rc = 0;
+        if (kind == 2) { rc = sandhi_server_run_pooled(INADDR_LOOPBACK(), 0, &_sv_ok_handler, 0, o); }
+        else { rc = _sv_run_here(kind, 0, o); }
+        if (rc != 1 || sandhi_server_last_failure(o, 0, 0) != SANDHI_SERVER_FAIL_ALLOC) { bad = bad | (1 << kind); }
+        kind = kind + 1;
+    }
+    return bad;
+}
+
+# The option itself, the record the send verbs look for, and the slot.
+fn test_11414_answer_ms_option() {
+    var o = sandhi_server_options_new();
+    assert_eq(sandhi_server_options_get_answer_ms(o), 0, "answer_ms option: off by default");
+    sandhi_server_options_answer_ms(o, 2500);
+    assert_eq(sandhi_server_options_get_answer_ms(o), 2500, "answer_ms option: set");
+    assert_eq(sandhi_server_options_get_max_conns_per_peer(o), 0, "answer_ms option: its neighbour is as it was");
+    sandhi_server_options_answer_ms(o, 0 - 5);
+    assert_eq(sandhi_server_options_get_answer_ms(o), 0, "answer_ms option: a negative one is none");
+    sandhi_server_options_answer_ms(o, 0x7FFFFFFFFFFFFFFF);
+    assert_eq(sandhi_server_options_get_answer_ms(o), 4000000000000, "answer_ms option: a huge one never overflows the clock");
+    assert_eq(sandhi_server_options_answer_ms(0, 5), 0, "answer_ms option: no options, no fault");
+    assert_eq(sandhi_server_options_get_answer_ms(0), 0, "answer_ms option: and no limit");
+    sandhi_server_options_answer_ms(o, 100);
+    if (_sandhi_answer_limit(o) != 100) { assert_eq(1, 1, "answer_ms option: no thread-local slot — skipped"); return 0; }
+    var a: u8[24];
+    var b: u8[24];
+    var w1 = _sandhi_answer_enter(&a, 5, 100);
+    var w2 = _sandhi_answer_enter(&b, 6, 200);
+    var in6 = _sandhi_answer_rec(6);
+    var in5 = _sandhi_answer_rec(5);
+    _sandhi_answer_leave(w2);
+    var out5 = _sandhi_answer_rec(5);
+    _sandhi_answer_leave(_sandhi_answer_enter(&b, 5, 0));
+    var kept5 = _sandhi_answer_rec(5);
+    _sandhi_answer_leave(w1);
+    assert_eq(in6, &b, "answer_ms option: a loop inside a handler has its own limit");
+    assert_eq(in5, 0, "answer_ms option: which is its connection's alone");
+    assert_eq(out5, &a, "answer_ms option: the outer one's is back after it");
+    assert_eq(kept5, &a, "answer_ms option: a loop without one leaves it");
+    assert_eq(_sandhi_answer_rec(5), 0, "answer_ms option: nothing is left behind");
+    if (_sandhi_server_pool_inline() == 1) { return 0; }
+    var pid = sys_fork();
+    if (pid < 0) { assert_eq(1, 1, "answer_ms option: no fork, the slot — skipped"); return 0; }
+    if (pid == 0) { sys_exit_group(_sv14_no_slot_child()); }
+    var st[8];
+    store64(&st, 0);
+    _t_waitpid(pid, &st, 0);
+    assert_eq(load64(&st), 0, "answer_ms option: with no slot for it run_opts, run_async and run_pooled fail their start with ALLOC");
+    return 0;
+}
+
+# What each verb that sends no body answered after a chunk ran out of time: a
+# bit for one that did not time out at once.
+var _sv14_after = 0;
+
+fn _sv14_chunk_handler(ctx, cfd, buf, blen): i64 {
+    _sv14_small_sndbuf(cfd);
+    var t0 = clock_now_ms();
+    sandhi_server_send_chunked_start(cfd, 200, "text/plain", 0);
+    _sv14_sent = sandhi_server_send_chunk(cfd, _sv14_big(), _SV14_BIG);
+    _sv14_took = clock_now_ms() - t0;
+    _sv14_after = 0;
+    if (sandhi_server_send_chunked_end(cfd) != 0 - _SANDHI_EAGAIN) { _sv14_after = 1; }
+    if (sandhi_server_send_chunked_start(cfd, 200, "text/plain", 0) != 0 - _SANDHI_EAGAIN) { _sv14_after = _sv14_after | 2; }
+    if (sandhi_server_send_204(cfd, 0) != 0 - _SANDHI_EAGAIN) { _sv14_after = _sv14_after | 4; }
+    if (sandhi_server_send_status(cfd, 500, "Internal Server Error") != 0 - _SANDHI_EAGAIN) { _sv14_after = _sv14_after | 8; }
+    atomic_store(&_sv14_done, 1);
+    return 0;
+}
+
+# A chunk under the limit, to a client that reads 3,000 bytes every 100 ms, and
+# the verbs with no body after it. Mutations: a chunk sent past the limit
+# (`sock_send_all`) holds the worker until the client goes (8 s); any of the
+# others sent past it fails the last row.
+fn test_11414_a_chunk_has_the_limit() {
+    if (_sv_threads() == 0) { assert_eq(1, 1, "answer_ms chunk: no concurrent threads — skipped"); return 0; }
+    if (_sv_loopback() == 0) { assert_eq(1, 1, "answer_ms chunk: no loopback — skipped"); return 0; }
+    var s = _sv_start(2, 26257, &_sv14_chunk_handler, 0, _sv14_opts(2, 5000, 800));
+    var c = _sv14_slow_start(2, 26257, "/", 100);
+    var done = _sv14_wait_done(6000);
+    _sv14_slow_stop(c);
+    _sv_stop(s);
+    assert_eq(done, 1, "answer_ms chunk: a chunk to a slow reader ends");
+    assert_lt(_sv14_took, 2400, "answer_ms chunk: at answer_ms, 800");
+    if (_sv14_kernel_takes_it(2) == 0) {
+        assert_eq(_sv14_sent, 0 - _SANDHI_EAGAIN, "answer_ms chunk: and the verb says it timed out");
+        assert_eq(_sv14_after, 0, "answer_ms chunk: as chunked_end, chunked_start, 204 and status do after it, at once");
+    }
+    return 0;
+}
+
+# A client that reads 20,000 bytes at most every 20 ms: { fd }.
+fn _sv14_steady_reader(r) {
+    var buf = alloc(20000);
+    loop {
+        sleep_ms(20);
+        var tag, n = sock_recv(load64(r), buf, 20000);
+        if (is_err_result(tag) == 1 || n <= 0) { break; }
+    }
+    return 0;
+}
+
+# A client that keeps reading is not ended by idle_ms, although Linux says that
+# there is room only once a third of its buffer is free, which takes longer.
+# Mutation: no try after a wait that ran out ends it.
+fn test_11414_a_steady_reader_is_not_idle() {
+    if (_sv_threads() == 0) { assert_eq(1, 1, "answer_ms steady: no concurrent threads — skipped"); return 0; }
+    var sp[16];
+    if (_sv_pair(&sp) == 0) { assert_eq(1, 1, "answer_ms steady: no loopback — skipped"); return 0; }
+    var srv = load64(&sp);
+    var v[8];
+    store64(&v, 1048576);
+    #ifdef CYRIUS_TARGET_MACOS
+    sys_setsockopt(srv, SOL_SOCKET, 0x1001, &v, 4);          # SO_SNDBUF
+    #endif
+    #ifndef CYRIUS_TARGET_MACOS
+    sys_setsockopt(srv, SOL_SOCKET, 7, &v, 4);
+    #endif
+    var idle = 200;
+    #ifdef CYRIUS_TARGET_MACOS
+    idle = 2000;                                 # its window opens in larger steps
+    #endif
+    _sandhi_conn_set_timeout_ms(srv, idle, _SANDHI_SO_SNDTIMEO);
+    var r[8];
+    store64(&r, load64(&sp + 8));
+    var th = thread_create(&_sv14_steady_reader, &r);
+    var sent = _sandhi_send_within(srv, _sv14_big(), 5000000, 60000);
+    sock_close(srv);
+    if (th != 0) { thread_join(th); }
+    sock_close(load64(&sp + 8));
+    assert_eq(sent, 5000000, "answer_ms steady: a client that keeps reading gets all of it");
+    return 0;
+}
+
 # The held handler's state: entered once a request reached it, and the row's
 # signal to answer.
 var _sv147_entered = 0;
@@ -3612,6 +4317,9 @@ fn main() {
     test_group("server/1141/request_arena_any_thread");
     test_s207_request_arena_on_any_thread();
 
+    test_group("server/11414/answer_ms_main_thread");
+    test_11414_answer_limit_on_the_main_thread();
+
     test_group("server/1141/fd_zero");
     test_s215_fd_zero_is_served();
 
@@ -3736,6 +4444,20 @@ fn main() {
     test_11414_tls_start_refuses_unusable_creds();
     test_11414_tls_refused_start_keeps_nothing();
     test_11414_tls_start_on_libssl();
+
+    test_group("server/11414/answer_ms");
+    test_11414_answer_ms_option();
+    test_11414_slow_reader_is_let_go();
+    test_11414_stop_with_a_slow_reader();
+    test_11414_a_silent_reader_ends_at_idle_ms();
+    test_11414_the_limit_is_given_once();
+    test_11414_a_stream_is_not_cut();
+    test_11414_pieces_in_time_are_not_cut();
+    test_11414_a_read_after_a_write();
+    test_11414_the_close_has_the_limit();
+    test_11414_a_write_in_time_is_whole();
+    test_11414_a_chunk_has_the_limit();
+    test_11414_a_steady_reader_is_not_idle();
 
     test_group("server/1147/pool_records");
     test_1147_pool_records_freed();

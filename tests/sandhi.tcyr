@@ -3961,7 +3961,7 @@ fn test_client_transport_null() {
 # dispatch through that instead of testing `kind`. The TLS impl runs end to end
 # in programs/_server_tls_probe.cyr (every HTTPS row writes and reads through it).
 fn test_server_transport_record() {
-    assert_eq(SANDHI_CONN_SIZE, 40, "transport: a SandhiConn is 40 bytes (24 prefix + a 16-byte dyn)");
+    assert_eq(SANDHI_CONN_SIZE, 48, "transport: a SandhiConn is 48 bytes (24 prefix, answer_ms, a 16-byte dyn)");
     assert_eq(sizeof(SandhiServerConnRec), SANDHI_CONN_SIZE, "transport: the record struct is SANDHI_CONN_SIZE");
     var a = arena_allocator(4096);
     var p = sandhi_server_conn_plain_a(a, 9);
@@ -3969,7 +3969,7 @@ fn test_server_transport_record() {
     assert_eq(load64(p + SANDHI_SRVCONN_OFF_HANDLE), 9, "transport: plain handle at the public offset");
     assert_eq(load64(p + SANDHI_SRVCONN_OFF_FD), 9, "transport: plain fd at the public offset");
     assert_eq(sandhi_server_conn_is_tls(p), 0, "transport: plain is not tls");
-    var t = _sandhi_server_conn_tls_a(a, 0x5151, 12);
+    var t = _sandhi_server_conn_tls_a(a, 0x5151, 12, 0);
     assert_eq(load64(t + SANDHI_SRVCONN_OFF_KIND), SANDHI_CONN_TLS, "transport: tls kind at the public offset");
     assert_eq(load64(t + SANDHI_SRVCONN_OFF_HANDLE), 0x5151, "transport: tls handle (the session) at the public offset");
     assert_eq(sandhi_server_conn_fd(t), 12, "transport: tls fd is the raw socket");
@@ -6331,7 +6331,7 @@ fn test_server_per_peer_cap() {
     assert_eq(sandhi_server_options_get_max_conns_per_peer(0), 0, "peer cap: a null options struct reads 0");
     sandhi_server_options_max_conns_per_peer(o0, 3);
     assert_eq(sandhi_server_options_get_max_conns_per_peer(o0), 3, "peer cap: round-trips");
-    assert_eq(SANDHI_SERVER_OPT_STRUCT_SIZE, 120, "peer cap: the options struct is 120 bytes");
+    assert_eq(SANDHI_SERVER_OPT_STRUCT_SIZE, 128, "peer cap: the options struct is 128 bytes");
 
     var tb = _sandhi_peer_table_new(4);
     assert_eq(_sandhi_peer_admit(tb, 10, 0x0100007F, 2), 1, "peer table: a first conn is admitted");

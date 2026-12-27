@@ -1,6 +1,7 @@
-# An answer has no time limit: a slow reader holds its worker, and a `run_async` stop does not end in time — OPEN
+# An answer has no time limit: a slow reader holds its worker, and a `run_async` stop does not end in time — fixed (1.14.14)
 
-**Status:** 🟡 **OPEN**. Asks for an option, off by default, and for corrections to the guide.
+**Resolved:** ✅ sandhi 1.14.14 (2026-12-26): `sandhi_server_options_answer_ms`, off by default; the guide and the stop promise say what bounds an answer. See *Resolution* at the end.
+**Status when filed:** 🟡 **OPEN**. Asks for an option, off by default, and for corrections to the guide.
 **Filed:** 2026-12-25
 **Reporter:** yeo-cy-test (secureyeoman's Cyrius probe)
 **Severity:** Medium. It takes an untrusted client and a route with a large answer. Nobody is known to have been hit.
@@ -242,3 +243,42 @@ another handler).
 - An event stream that runs longer than the option's value is not cut while its client reads.
 - Without the option, answers are sent as today.
 - The guide says what bounds the writing of an answer and what does not, and names `max_conns_per_peer`.
+
+## Resolution (sandhi 1.14.14)
+
+**1. The option:** `sandhi_server_options_answer_ms(opts, ms)`, 0 for none, which is the default. It bounds each write of the send verbs
+and of `sandhi_server_conn_write`, in all five loops. The write fails then, `-EAGAIN` over plaintext and `TLS_ERR_TIMEOUT` over TLS, and
+every later write on that connection fails at once (`-EAGAIN`, and `TLS_ERR_PROTOCOL` over TLS). The filing's program, with `sandhi_server_options_answer_ms(o, 3000)` beside its
+options, on cyrius 6.8.4:
+
+```
+stop, 1 slow: server ended after 1.0 s (each slow client read 24665 to 24665 bytes)
+pool, 4 slow: another request answered after 2.0 s (each slow client read 22617 to 22617 bytes)
+default, 128 slow: another request answered after 2.0 s (each slow client read 0 to 0 bytes)
+```
+
+Without the option the six lines are the filing's.
+
+- **How it reaches a sender that takes a `cfd`:** the loop leaves it in a thread-local slot for the time of the handler, with the
+  connection it is for. A conn over TLS carries its own. So a handler that sends over plaintext from another thread than the one it was
+  called on has no limit there.
+- **Closer than the prototype:** the write is made on a non-blocking socket and waits with what is left of the time, so it does not run
+  over by an `idle_ms`. With the defaults that would have been 30 s.
+- **TLS:** a deadline on the session for each `tls_write`, taken away after it, so a stream that runs longer than the limit is not cut.
+  The session keeps its idle timeout under a limit, because the socket's own does not apply to a write that has a deadline. Its close has
+  the same time.
+- A server that has a limit and finds no thread-local slot left does not start (`SANDHI_SERVER_FAIL_ALLOC`).
+
+**2. The guide:** `docs/guides/server.md` has a section "Clients that read slowly" with both options, `max_conns_per_peer` among them, and
+its lines on `idle_ms` say that it bounds a write too.
+
+**3. The stop promise is reworded** in the guide and in `src/server/mod.cyr`, and in the comment on the stop flag, which said the same.
+
+Not covered, as the filing says: a handler that sends many pieces is not bounded in total, one that calls `sock_send` itself not at all,
+and a client that is cut can connect again.
+
+Rows: `server/11414/answer_ms` and `answer_ms_main_thread` in `tests/server.tcyr`, and two in `tests/clock.tcyr` for a host with no readable
+clock. A slow client over loopback in each of the five loops, a stop, an event stream and a large steady one that both last longer than the
+limit, a client that reads nothing, one that never stops reading, a chunk, a handler that looks at no result. On agnos, where no socket is
+non-blocking, the write is the bounded send of the stdlib's native TLS; no row runs there, and cyrius's fake agnos kernel shows it.
+Twenty-eight planted faults each fail one or more.
