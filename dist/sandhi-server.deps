@@ -7,6 +7,7 @@ net
 async
 thread
 sakshi
+sigil
 atomic
 string
 freelist
@@ -15,7 +16,6 @@ chrono
 syscalls
 result
 fmt
-str
 thread_local
-sigil
+str
 fnptr

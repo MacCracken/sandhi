@@ -4,6 +4,85 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.14.14] — 2026-12-26
+
+**Three repairs of the server, all filed by yeo-cy-test: a TLS server that cannot use its certificate or key does not
+start, a 405 names the methods the path has and HEAD can be answered, and the time a client may take over its answer can be
+limited.** Six new public verbs; nothing renamed or removed. The pin moves to cyrius 6.8.4. The bundles still need cyrius
+6.7.22 or later.
+
+Post-fold, none of this reaches a consumer until a cyrius release re-vendors `lib/sandhi.cyr` from this
+`dist/sandhi.cyr`.
+
+**Visible to a consumer:**
+- **⚠ `sandhi_server_run_tls` and `sandhi_server_run_pooled_tls` return 1 (`SANDHI_SERVER_FAIL_CONFIG`) for a certificate or key
+  they cannot use, before the port is opened.** Such a server listened and served nobody. Pass one certificate, in DER, with
+  nothing after it, and its own private key, Ed25519, ECDSA P-256 or P-384, in PEM or DER. The comment on
+  `sandhi_server_options_tls` allowed a PEM certificate and a chain, which served nobody. On the deprecated libssl backend the
+  key must be DER, and the pooled loop does not start.
+- **A 405 from the router has an `Allow` line.**
+- **A 405 or a 404 that does not fit in the request arena is a 500.** The connection was closed with no answer.
+- **Nothing limits a client that reads its answer slowly unless you say so.** On a server that untrusted clients reach with no
+  buffering proxy in front, set `sandhi_server_options_answer_ms` and `sandhi_server_options_max_conns_per_peer`. A TLS server
+  that sets the first needs cyrius 6.8.1 or later: before it the TLS layer could end a write whose client was reading.
+- **Struct sizes:** `SANDHI_SERVER_OPT_STRUCT_SIZE` 120 → 128, `SANDHI_CONN_SIZE` 40 → 48, `SANDHI_POOL_WORKER_ARG_SIZE` 80 → 88,
+  `SANDHI_POOL_TLS_WORKER_ARG_SIZE` 112 → 120.
+
+### Added
+
+- **server: `sandhi_server_send_head(cfd, code, msg, content_type, body_len, extra_headers)`** and `sandhi_server_send_head_c` for a
+  conn, each with an `_a` form: the head `sandhi_server_send_response` sends for GET, and no body. It is the answer to HEAD. A
+  negative `body_len` is one that is not known, and the head then names none. The router does not run a GET route for HEAD:
+  register a HEAD route.
+- **server: `sandhi_server_options_answer_ms(opts, ms)`** (and `_get_answer_ms`): the longest one write of an answer may take, for the
+  send verbs and `sandhi_server_conn_write`, in every loop. 0, the default, is no limit. `idle_ms` ends a write only when no byte moves
+  for so long, so a client that takes a few thousand bytes now and then held `run_opts`, `run_tls` or `run_async` alone, and 128 of them
+  a default pool: one more request had no answer in 65 s. Past the limit the write fails, `-EAGAIN` over plaintext and `TLS_ERR_TIMEOUT`
+  over TLS. Every later one on that connection fails at once, with `-EAGAIN` again and with `TLS_ERR_PROTOCOL`: look at each result, not only
+  at the last. It bounds a write and not the answer, so an event stream is not cut while its client reads.
+  With 3 s and `idle_ms` 1 s the reporter's server stops 1.0 s after the flag (it had not after 22 s), and its pool answers the
+  next request after 2.0 s (not in 15 s).
+
+### Changed
+
+- **Pin: cyrius 6.8.3 → 6.8.4** (`cyrius.lock` relocked, 83 files; `thread_chan` and `utf16` are new). The suites of 1.14.13 ran on it
+  before any source change: 6,172 of 6,172. With it `sandhi_server_run_async` lets a silent client go on a host with no readable
+  clock, which `tests/clock.tcyr` holds now.
+
+### Fixed
+
+- **server: a TLS server that cannot use its credentials does not start.** Both loops try the pair before the socket is made, in the
+  arena the loop takes next, as a connection's handshake would. Beside a PEM certificate, a junk key and another certificate's
+  key, two cases are refused that no session shows until a client connects: a certificate with anything after it, which the
+  native stack sends as one certificate and clients refuse, and the pooled loop on libssl, which works on the process's main
+  thread only.
+- **server: the routers' 405 carries `Allow`** (RFC 9110 §15.5.6), in the fd and the conn router: the method of each route that matches
+  the path, once, in the order they were registered.
+
+### Docs
+
+- `docs/guides/server.md`: *Clients that read slowly* is new, and says what bounds the writing of an answer and what does not.
+  `max_conns_per_peer` was in no guide. `idle_ms` bounds a write too, since 1.14.0. A stop waits for the handler and for the write of
+  its answer as well: the guide and the source promised `idle_ms` and `request_ms` for the whole of it. The forms a certificate
+  and a key may have, what a 405 carries and how HEAD is answered are written down. The three filings are archived with what was built.
+
+### Verification
+
+- **6,298 assertions** on Linux, all passing: sandhi 1,137, h2 1,798, alloc 677, rpc 500, server 437, client 720, h2_live 293,
+  stream 626, discovery 77, clock 32, raw include 1. 123 of the 126 new ones are in `tests/server.tcyr`, three in `tests/clock.tcyr`.
+- Red before: the reporter's three repros were run as filed on 1.14.13 with cyrius 6.8.4 and print what the filings say. 45 faults
+  planted by hand, each in one part of a repair (the start check 6, the routers and the heads 11, the limit 28): every one fails a row.
+- Real hosts, cross-built with 6.8.4: macOS arm64 and Intel 6,210 each, aarch64 Linux (Raspberry Pi) and riscv64 Linux (Orange Pi
+  RV2) 6,297 each, Windows 11 6,119; under wine 6,123. All passing. The rows on libssl run on x86_64 Linux where
+  `~/.cyrius/dlopen-helper` is installed, and are skipped by name elsewhere, CI included.
+- agnos: no suite runs there. The limit's agnos arm was run under cyrius's fake agnos kernel: a write of 100 bytes to a client that
+  takes three a call ends with `-EAGAIN` under a limit of 1 s, and is whole under one of 60 s.
+- `cyrius fuzz` 15/15, plain and `--poison=ab`; `programs-compile-check`, `surface-link-check` (1,415 fns), lint (CI's
+  allowlist), fmt and vet clean; the smoke builds (DCE, libssl, aarch64, riscv64, agnos) pass. The raw include of `dist/sandhi.cyr`
+  also builds and passes with cyrius 6.7.24.
+- All five dist bundles regenerated with `cyrius distlib --all` (a second run changes nothing). `sandhi.deps` and
+  `sandhi-server.deps` name the same leaves in another order.
+
 ## [1.14.13] — 2026-12-25
 
 **Every wait ends on a host whose clock cannot be read, `sandhi_server_run_async` outlasts a process that is out of

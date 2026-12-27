@@ -21,9 +21,9 @@ at 1.0.0 / Cyrius v5.7.0 ([ADR 0002](docs/adr/0002-clean-break-fold-at-cyrius-v5
 Patches land here first; `dist/sandhi.cyr` is regenerated each release and a
 small cyrius slot re-folds it.
 
-Current: **1.14.13**, pinned to **Cyrius 6.8.3**. **6,172 test assertions green** across eleven
+Current: **1.14.14**, pinned to **Cyrius 6.8.4**. **6,298 test assertions green** across eleven
 suites (sandhi, h2, alloc, rpc, server, client, h2_live, stream, discovery, clock, raw-include) on
-Linux. CI also runs the suites on macOS and on Windows (6,016 under wine, where rows that
+Linux. CI also runs the suites on macOS and on Windows (6,123 under wine, where rows that
 need fork, signals or AF_UNIX skip), plus a `cyrius fuzz` harness suite (15
 parser-robustness harnesses). Builds clean for x86_64,
 aarch64, and the **AGNOS** target.
@@ -161,12 +161,12 @@ cyrius test  tests/sandhi.tcyr                              # core (1,137 assert
 cyrius test  tests/h2.tcyr                                  # h2-specific (1,798 assertions)
 cyrius test  tests/alloc.tcyr                               # allocator / arena (677 assertions)
 cyrius test  tests/rpc.tcyr                                 # RPC dialects + JSON (500 assertions)
-cyrius test  tests/server.tcyr                              # server (314 assertions)
+cyrius test  tests/server.tcyr                              # server (437 assertions)
 cyrius test  tests/client.tcyr                              # client over loopback (720 assertions)
 cyrius test  tests/h2_live.tcyr                             # h2 over loopback (293 assertions)
 cyrius test  tests/stream.tcyr                              # SSE / stream / download (626 assertions)
 cyrius test  tests/discovery.tcyr                           # discovery (77 assertions)
-cyrius test  tests/clock.tcyr                               # a host with no readable clock (29 assertions, Linux)
+cyrius test  tests/clock.tcyr                               # a host with no readable clock (32 assertions, Linux)
 cyrius fuzz                                                 # parser-robustness harnesses (fuzz/*.fcyr + tests/sandhi.fcyr)
 cyrius lint  $(find src -name '*.cyr')                      # static checks (warn-as-fail in CI; recurses into src/http/h2/)
 CYRIUS_DCE=1 cyrius build programs/smoke.cyr build/sandhi-smoke              # release-parity (native)
