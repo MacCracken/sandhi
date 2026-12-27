@@ -1119,6 +1119,11 @@ fn _hsv_reason(code): i64 {
 # would have had: a 304 for a non-empty representation said 0, and a cache
 # that freshens its stored headers from the 304 took that length.
 fn _hsv_response_head_a(a, code, msg, content_type, body_len, extra_headers): i64 {
+    return _hsv_head_a(a, code, msg, content_type, _hsv_status_has_clen(code), body_len, extra_headers);
+}
+
+# The same with the Content-Length line only when `with_len` is 1. 1.14.14
+fn _hsv_head_a(a, code, msg, content_type, with_len, body_len, extra_headers): i64 {
     var sb = str_builder_new_a(a);
     if (sb == 0) { return 0; }
     var e = str_builder_add_cstr_a(a, sb, "HTTP/1.1 ");
@@ -1127,7 +1132,7 @@ fn _hsv_response_head_a(a, code, msg, content_type, body_len, extra_headers): i6
     e = e | str_builder_add_cstr_a(a, sb, msg);
     e = e | str_builder_add_cstr_a(a, sb, "\r\nContent-Type: ");
     e = e | str_builder_add_cstr_a(a, sb, content_type);
-    if (_hsv_status_has_clen(code) == 1) {
+    if (with_len == 1) {
         e = e | str_builder_add_cstr_a(a, sb, "\r\nContent-Length: ");
         e = e | str_builder_add_int_a(a, sb, body_len);
     }
@@ -1140,20 +1145,29 @@ fn _hsv_response_head_a(a, code, msg, content_type, body_len, extra_headers): i6
     return str_data(bld);
 }
 
+# The head that answers HEAD, built in `a`: the one a response with a body of
+# `body_len` bytes has, without a Content-Length when that is negative (not
+# known). The cstr, or 0 on OOM in `a`. 1.14.14
+fn _hsv_head_only_a(a, code, msg, content_type, body_len, extra_headers): i64 {
+    var with_len = _hsv_status_has_clen(code);
+    if (body_len < 0) { with_len = false; }
+    return _hsv_head_a(a, code, msg, content_type, with_len, body_len, extra_headers);
+}
+
 # The head of a body-less status response, built in `a`: the cstr, or 0 on OOM
-# in `a`. Content-Length: 0 unless the status must not carry one. 1.14.1
-fn _hsv_status_head_a(a, code, msg): i64 {
+# in `a`. Content-Length: 0 unless the status must not carry one (1.14.1), then
+# the caller's CRLF-terminated `extra_headers` (or 0; 1.14.14).
+fn _hsv_status_head_a(a, code, msg, extra_headers): i64 {
     var sb = str_builder_new_a(a);
     if (sb == 0) { return 0; }
     var e = str_builder_add_cstr_a(a, sb, "HTTP/1.1 ");
     e = e | str_builder_add_int_a(a, sb, code);
     e = e | str_builder_add_cstr_a(a, sb, " ");
     e = e | str_builder_add_cstr_a(a, sb, msg);
-    if (_hsv_status_has_clen(code) == 1) {
-        e = e | str_builder_add_cstr_a(a, sb, "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-    } else {
-        e = e | str_builder_add_cstr_a(a, sb, "\r\nConnection: close\r\n\r\n");
-    }
+    e = e | str_builder_add_cstr_a(a, sb, "\r\n");
+    if (_hsv_status_has_clen(code) == 1) { e = e | str_builder_add_cstr_a(a, sb, "Content-Length: 0\r\n"); }
+    if (extra_headers != 0) { e = e | str_builder_add_cstr_a(a, sb, extra_headers); }
+    e = e | str_builder_add_cstr_a(a, sb, "Connection: close\r\n\r\n");
     if (e != 0) { return 0; }
     var bld = str_builder_build_a(a, sb);
     if (bld == 0) { return 0; }
@@ -1194,7 +1208,7 @@ fn sandhi_server_send_status_a(a, cfd, code, msg): i64 {
     # path — 400/413/501 — which is precisely the arena-pressure path 1.9.6 built
     # the reject arena for, so "only under OOM" is not reassuring here.
     # `0 - 1` is the OOM return these builders already document.
-    var s = _hsv_status_head_a(a, code, msg);
+    var s = _hsv_status_head_a(a, code, msg, 0);
     if (s == 0) { return 0 - 1; }
     var w = sock_send_all(cfd, s, strlen(s));
     if (w < 0) { return w; }
@@ -1227,6 +1241,30 @@ fn sandhi_server_send_response_a(a, cfd, code, msg, content_type, body, body_len
 fn sandhi_server_send_response(cfd, code, msg, content_type, body, body_len, extra_headers): i64 {
     return sandhi_server_send_response_a(default_alloc(), cfd, code, msg,
       content_type, body, body_len, extra_headers);
+}
+
+# The head alone, for a HEAD request: what sandhi_server_send_response sends
+# for GET, up to the blank line, and never a byte of the body (RFC 9110 §9.3.2).
+# `body_len` is the length GET's body has, which Content-Length must name if it
+# is there at all (§8.6); pass a negative one when it is not known (a GET that
+# streams), and there is none. A 1xx, 204 or 304 has none either. Returns what
+# sandhi_server_send_response returns. sandhi_server_send_head_c is the conn's.
+# The router does not answer HEAD from a GET route: register a HEAD route.
+#   sandhi_router_add(router, "HEAD", "/notes", &head_notes);
+#   sandhi_server_send_head(cfd, 200, "OK", "application/json", len, 0);
+#
+# 1.14.14 — new (yeo-cy-test). Every sender sent the body too, or a length of
+# 0, so a HEAD route had to write its head by hand.
+fn sandhi_server_send_head_a(a, cfd, code, msg, content_type, body_len, extra_headers): i64 {
+    var head = _hsv_head_only_a(a, code, msg, content_type, body_len, extra_headers);
+    if (head == 0) { return 0 - 1; }
+    var w = sock_send_all(cfd, head, strlen(head));
+    if (w < 0) { return w; }
+    return 0;
+}
+
+fn sandhi_server_send_head(cfd, code, msg, content_type, body_len, extra_headers): i64 {
+    return sandhi_server_send_head_a(default_alloc(), cfd, code, msg, content_type, body_len, extra_headers);
 }
 
 # 204 No Content with optional extra headers (CRLF-terminated cstr or 0).
@@ -3679,10 +3717,71 @@ fn _hsv_route_target_at(t): i64 {
     return p - 1;
 }
 
+# The routers' answer when the request arena is out of room: whole, so that
+# sending it allocates nothing.
+var _HSV_ROUTER_OOM = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+# 1 when one of the first `n` routes at `routes` matches `path` for method `m`.
+fn _hsv_route_named(routes, n, path, m): bool {
+    var i = 0;
+    while (i < n) {
+        var e = routes + i * SANDHI_RE_SIZE;
+        if (_sandhi_server_cstr_eq(m, load64(e + SANDHI_RE_OFF_METHOD)) == 1
+          && sandhi_server_route_match(path, load64(e + SANDHI_RE_OFF_PATTERN), 0) == 1) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+# The head of the routers' 405 for `path`, which some of the `n` routes at
+# `routes` match, but not for the request's method: `Allow` names the method of
+# each route that matches, once, in the order they were registered (RFC 9110
+# §15.5.6, §10.2.1). The cstr, or 0 when it does not fit in `a`.
+#
+# 1.14.14 — the 405 had no Allow, which RFC 9110 requires (yeo-cy-test).
+fn _hsv_405_head_a(a, routes, n, path): i64 {
+    var sb = str_builder_new_a(a);
+    if (sb == 0) { return 0; }
+    var e = str_builder_add_cstr_a(a, sb, "Allow: ");
+    var sep = "";
+    var i = 0;
+    while (i < n) {
+        var r = routes + i * SANDHI_RE_SIZE;
+        var m = load64(r + SANDHI_RE_OFF_METHOD);
+        if (m != 0 && sandhi_server_route_match(path, load64(r + SANDHI_RE_OFF_PATTERN), 0) == 1
+          && _hsv_route_named(routes, i, path, m) == 0) {
+            e = e | str_builder_add_cstr_a(a, sb, sep);
+            e = e | str_builder_add_cstr_a(a, sb, m);
+            sep = ", ";
+        }
+        i = i + 1;
+    }
+    e = e | str_builder_add_cstr_a(a, sb, "\r\n");
+    if (e != 0) { return 0; }
+    var bld = str_builder_build_a(a, sb);
+    if (bld == 0) { return 0; }
+    return _hsv_status_head_a(a, HTTP_METHOD_NOT_ALLOWED, "Method Not Allowed", str_data(bld));
+}
+
+# The head the routers answer when no route takes the request: the 405 for
+# `path` when a route matches it (`path_match` 1), else 404; the 500 above when
+# it does not fit in `a` (1.14.14; nothing was sent then).
+fn _hsv_no_route_head_a(a, routes, n, path, path_match): i64 {
+    var head = 0;
+    if (path_match == 1) { head = _hsv_405_head_a(a, routes, n, path); }
+    else { head = _hsv_status_head_a(a, HTTP_NOT_FOUND, "Not Found", 0); }
+    if (head == 0) { return _HSV_ROUTER_OOM; }
+    return head;
+}
+
 # Dispatch (buf,blen) through the route table: first route whose pattern AND
 # method match wins → its handler runs as fncall5(fp, ctx, cfd, buf, blen,
 # params) with the captured params. A pattern match with no method match →
-# 405; no pattern match → 404. Always handles the connection (returns 1).
+# 405, with the path's methods in `Allow` (1.14.14); no pattern match → 404.
+# HEAD is a method like any other: it needs a route of its own, which answers
+# with sandhi_server_send_head. Always handles the connection (returns 1).
 #
 # An absolute-form target (`GET http://a/x HTTP/1.1`, which RFC 9112 §3.2.2 has
 # a server accept) is routed by its path and query, `/x`, as origin-form `/x`
@@ -3711,10 +3810,6 @@ fn _hsv_route_target_at(t): i64 {
 fn sandhi_router_dispatch(router, ctx, cfd, buf, blen, params): i64 {
     return sandhi_router_dispatch_a(default_alloc(), router, ctx, cfd, buf, blen, params);
 }
-
-# The routers' answer when the request arena is out of room: whole, so that
-# sending it allocates nothing.
-var _HSV_ROUTER_OOM = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
 # 1.9.7 — allocator-threaded dispatch. Every allocation the routing path makes
 # on behalf of a request lands in `a`: the method and path accessors, and the
@@ -3755,11 +3850,8 @@ fn sandhi_router_dispatch_a(a, router, ctx, cfd, buf, blen, params): i64 {
         }
         i = i + 1;
     }
-    if (path_match == 1) {
-        sandhi_server_send_status_a(a, cfd, 405, "Method Not Allowed");
-        return 1;
-    }
-    sandhi_server_send_status_a(a, cfd, 404, "Not Found");
+    var head = _hsv_no_route_head_a(a, routes, c, path, path_match);
+    sock_send_all(cfd, head, strlen(head));
     return 1;
 }
 
@@ -4777,8 +4869,21 @@ fn sandhi_server_send_response_c(conn, code, msg, content_type, body, body_len, 
       content_type, body, body_len, extra_headers);
 }
 
+# The head alone, for a HEAD request, as sandhi_server_send_head. 1.14.14
+fn sandhi_server_send_head_c_a(a, conn, code, msg, content_type, body_len, extra_headers): i64 {
+    var head = _hsv_head_only_a(a, code, msg, content_type, body_len, extra_headers);
+    if (head == 0) { return 0 - 1; }
+    var w = sandhi_server_conn_write(conn, head, strlen(head));
+    if (w < 0) { return w; }
+    return 0;
+}
+
+fn sandhi_server_send_head_c(conn, code, msg, content_type, body_len, extra_headers): i64 {
+    return sandhi_server_send_head_c_a(default_alloc(), conn, code, msg, content_type, body_len, extra_headers);
+}
+
 fn sandhi_server_send_status_c_a(a, conn, code, msg): i64 {
-    var s = _hsv_status_head_a(a, code, msg);
+    var s = _hsv_status_head_a(a, code, msg, 0);
     if (s == 0) { return 0 - 1; }
     var w = sandhi_server_conn_write(conn, s, strlen(s));
     if (w < 0) { return w; }
@@ -4829,8 +4934,8 @@ fn sandhi_router_dispatch_c_a(a, router, ctx, conn, buf, blen, params): i64 {
         }
         i = i + 1;
     }
-    if (path_match == 1) { sandhi_server_send_status_c_a(a, conn, 405, "Method Not Allowed"); return 1; }
-    sandhi_server_send_status_c_a(a, conn, 404, "Not Found");
+    var head = _hsv_no_route_head_a(a, routes, c, path, path_match);
+    sandhi_server_conn_write(conn, head, strlen(head));
     return 1;
 }
 

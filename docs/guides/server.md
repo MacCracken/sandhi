@@ -172,6 +172,17 @@ A 1xx, 204 or 304 goes out without `Content-Length` and without the body, whatev
 `sandhi_server_send_response_c`). `Content-Type` is still sent when you pass one: on a
 304 it can describe the representation a cache is updating.
 
+### The head alone (HEAD)
+
+```
+sandhi_server_send_head(cfd, 200, "OK", "application/json", body_len, 0);
+```
+
+The answer to a HEAD request: the head `sandhi_server_send_response` sends for GET, and no body (since
+1.14.14). `body_len` is the length GET's body has. Pass a negative one when you do not know it, for a GET
+that streams, say: the head then carries no `Content-Length`, which RFC 9110 §8.6 allows. On a conn it is
+`sandhi_server_send_head_c`; both have an `_a` form that takes the allocator first.
+
 ### 204 No Content
 
 ```
@@ -223,10 +234,20 @@ sandhi_server_run_opts(addr, port, &sandhi_server_router_handler, router, opts);
 ```
 
 A route handler reads its `:name` segments with `sandhi_route_param_int(params, 0)` or
-`sandhi_route_param_a(a, params, 0)`. A path no route matches is answered `404`, one
-matched with another method `405`. The TLS loops take `&sandhi_server_router_handler_c`
+`sandhi_route_param_a(a, params, 0)`. A path no route matches is answered `404`. One that
+routes match, but none for the request's method, is answered `405` with those routes'
+methods in `Allow`, each once (since 1.14.14; it had no `Allow`, which RFC 9110 §15.5.6
+requires). The TLS loops take `&sandhi_server_router_handler_c`
 (route handlers then write with the `_c` senders), and `&sandhi_server_router_handler_cp`
 runs those same handlers on the plaintext loops.
+
+HEAD is a method like any other: a path with a GET route alone answers it `405`. To answer it, add a
+HEAD route whose handler sends the head alone:
+
+```
+sandhi_router_add(router, "GET", "/notes", &get_notes);
+sandhi_router_add(router, "HEAD", "/notes", &head_notes);   # calls sandhi_server_send_head
+```
 
 Since 1.14.1 a request target in absolute-form (`GET http://host/x HTTP/1.1`, which RFC
 9112 §3.2.2 has every server accept) is routed by its path and query, as `/x` is;

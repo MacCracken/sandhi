@@ -1,6 +1,7 @@
-# The router's 405 carries no Allow, and no call answers HEAD with GET's Content-Length — OPEN
+# The router's 405 carries no Allow, and no call answers HEAD with GET's Content-Length — fixed (1.14.14)
 
-**Status:** 🟡 **OPEN**. The first part needs no decision; the second does (see *Asked*).
+**Resolved:** ✅ sandhi 1.14.14 (2026-12-26): `Allow` on the 405, and `sandhi_server_send_head` / `_c` for a HEAD route. See *Resolution* at the end.
+**Status when filed:** 🟡 **OPEN**. The first part needs no decision; the second does (see *Asked*).
 **Filed:** 2026-12-25
 **Reporter:** yeo-cy-test (secureyeoman's Cyrius probe)
 **Severity:** Low. Nobody is blocked.
@@ -145,3 +146,25 @@ failed sends logs each one.
 - With b: HEAD on a GET route gives 200, GET's `Content-Length` and no body; a path's own HEAD route still wins; a
   test row shows that a handler which streams until a write fails ends after a HEAD.
 - The guide says what a 405 carries and how HEAD is answered.
+
+## Resolution (sandhi 1.14.14)
+
+**1. `Allow`, in both dispatchers.** The 405 names the method of every route that matches the path, each once, in the order they were
+registered. Nothing else of the answer changed: it goes out through the status head, so it has no `Content-Type`. `try.sh` prints for
+the first two lines:
+
+```
+POST /ping: HTTP/1.1 405 Method Not Allowed|Content-Length: 0|Allow: GET|Connection: close||
+HEAD /ping: HTTP/1.1 405 Method Not Allowed|Content-Length: 0|Allow: GET|Connection: close||
+```
+
+**2. The first way, a public sender of the head alone:** `sandhi_server_send_head` for an fd and `sandhi_server_send_head_c` for a conn,
+each with an `_a` form. It is `sandhi_server_send_response`'s head with GET's length and nothing after it. A negative length means
+that it is not known, and the head names none (RFC 9110 §8.6 allows that; a GET that streams has no length). HEAD routes are
+registered by the application. The router does not run a GET route for HEAD.
+
+A 405 or a 404 that does not fit in the request arena is answered 500, as a path that does not fit has been since 1.14.11. The
+connection was closed with no answer before.
+
+Rows: `server/11414/allow_and_head` in `tests/server.tcyr`, 27 of them, over both dispatchers and over TLS, with eleven planted faults
+that each fail one or more. `docs/guides/server.md` says what a 405 carries and how HEAD is answered.
