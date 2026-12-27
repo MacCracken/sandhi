@@ -7,8 +7,7 @@
 # signals that keep coming cannot hold it either (`_sandhi_wait_blind`). Each row runs one wait in a child that has
 # refused the call to itself, and the suite, whose clock is good, times it: a row fails when the child is still waiting
 # after 4 s. Linux only (no other target has such a filter), and qemu-user has no seccomp: named as not run there.
-# No row for run_async: its waits are lib/async.cyr's, which lets a silent client go from cyrius 6.8.4 on, and not on
-# this release's pin. Ports 20300-20302.
+# run_async's waits are lib/async.cyr's, which lets a silent client go from cyrius 6.8.4 on. Ports 20300-20303.
 
 include "src/version_str.cyr"
 include "src/error.cyr"
@@ -317,8 +316,8 @@ fn test_pool_close_without_a_clock() {
     return 0;
 }
 
-# The public paths. `kind` 0 run_opts, 1 run_pooled: a client that says nothing is answered 408 by the 300 ms request
-# budget. 2: a stream over a server that goes silent after one event ends as TIMEOUT.
+# The public paths. `kind` 0 run_opts, 1 run_pooled, 3 run_async: a client that says nothing is answered 408 by the
+# 300 ms request budget. 2: a stream over a server that goes silent after one event ends as TIMEOUT.
 fn _ck_public(kind, port): i64 {
     var t0 = 0;
     var l = 0 - 1;
@@ -347,6 +346,7 @@ fn _ck_public(kind, port): i64 {
         sandhi_server_options_idle_ms(o, 60000);
         if (kind == 0) { sandhi_server_run_opts(INADDR_LOOPBACK(), port, &_ck_handler, 0, o); }
         if (kind == 1) { sandhi_server_run_pooled(INADDR_LOOPBACK(), port, &_ck_handler, 0, o); }
+        if (kind == 3) { sandhi_server_run_async(INADDR_LOOPBACK(), port, &_ck_handler, 0, o); }
         sys_exit(1);
     }
     var buf[2048];
@@ -389,6 +389,8 @@ fn test_public_paths_without_a_clock() {
     assert(ms >= 0 && ms < 2000, "no clock: run_opts answers a silent client 408 and is free again");
     ms = _ck_public(1, 20301);
     assert(ms >= 0 && ms < 2000, "no clock: and so does run_pooled");
+    ms = _ck_public(3, 20303);
+    assert(ms >= 0 && ms < 2000, "no clock: and so does run_async (cyrius 6.8.4)");
     ms = _ck_public(2, 20302);
     assert(ms >= 0 && ms < 2000, "no clock: a stream whose server goes silent gets its idle turns and ends as TIMEOUT");
     return 0;
