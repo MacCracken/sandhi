@@ -282,6 +282,18 @@ jobs:
         # Windows jobs, where it would skip by name.
         run: cyrius test tests/clock.tcyr
 
+      - name: Test (alloc, in cyrius's poison mode)
+        # 1.14.15: under CYRIUS_POISON the lists of arenas sandhi keeps go by
+        # lib/poison.cyr's count of the resets, and no other step runs that code:
+        # the harnesses of `cyrius fuzz --poison` below start no thread.
+        # `cyrius test` hands the variable to the compiler. Only a suite built
+        # with it has the group alloc/11415: without the group the step fails.
+        run: |
+          mkdir -p build
+          CYRIUS_POISON=1 cyrius test tests/alloc.tcyr > build/alloc-poison.log 2>&1 || { cat build/alloc-poison.log; exit 1; }
+          cat build/alloc-poison.log
+          grep -q 'alloc/11415' build/alloc-poison.log || { echo "ERROR: the suite was built without CYRIUS_POISON"; exit 1; }
+
       - name: Test (raw include of dist/sandhi.cyr)
         # 1.10.8 (cyrius 6.6.18): every dist bundle carries a compile-verified
         # `# Requires` block, so `include "dist/sandhi.cyr"` alone compiles.

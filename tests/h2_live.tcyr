@@ -1194,6 +1194,8 @@ fn test_h2l_idle_timeout() {
 # place. Through 1.14.0 every retired conn kept its decode table's entries
 # and every put copied a new key: about 7 KB a conn, for the life of the
 # process. Mutation: not clearing the tables on retire fails the first rows.
+# 1.14.15 - CYRIUS_POISON leaves the second row out, by name: from cyrius 6.8.5 on
+# a freed block waits there for 4,096 others before its address comes back.
 fn test_h2l_retired_conn_memory() {
     var pool = sandhi_http_pool_new(8, 90000);
     var prev = 0;
@@ -1219,7 +1221,12 @@ fn test_h2l_retired_conn_memory() {
         cyc = cyc + 1;
     }
     assert_eq(gone, 59, "h2 memory: each replaced conn's decode table is emptied");
+    #ifndef CYRIUS_POISON
     assert_eq(_fl_arena_pos - fl0, 0, "h2 memory: and its entries' freelist blocks are reused");
+    #endif
+    #ifdef CYRIUS_POISON
+    assert_skip("h2 memory: that its entries' freelist blocks are reused: they wait under CYRIUS_POISON");
+    #endif
 
     var c1 = sandhi_h2_conn_new(0);
     var c2 = sandhi_h2_conn_new(0);

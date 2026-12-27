@@ -1960,8 +1960,13 @@ fn test_r2s1_failed_bind_keeps_nothing() {
     return 0;
 }
 
-# Pages of address space this process maps (/proc/self/statm), or -1.
+# Pages of address space this process maps (/proc/self/statm), or -1: no such
+# file, or CYRIUS_POISON, where from cyrius 6.8.5 on a freed large block keeps
+# its addresses (the two tests that ask leave those rows out by name, 1.14.15).
 fn _sv_vm_pages(): i64 {
+    #ifdef CYRIUS_POISON
+    return 0 - 1;
+    #endif
     var b[64];
     var n = file_read_all("/proc/self/statm", &b, 63);
     if (n <= 0) { return 0 - 1; }
@@ -2007,6 +2012,9 @@ fn test_r2s1_restart_keeps_nothing() {
         }
         k = k + 1;
     }
+    #ifdef CYRIUS_POISON
+    assert_skip("SERVER-1: that no request buffer stays mapped: its addresses do under CYRIUS_POISON");
+    #endif
     return 0;
 }
 
@@ -2052,6 +2060,9 @@ fn test_r2s1_pool_restart_gives_back() {
         }
         kind = kind + 2;
     }
+    #ifdef CYRIUS_POISON
+    assert_skip("SERVER-1: that no worker's request buffer stays mapped: its addresses do under CYRIUS_POISON");
+    #endif
     return 0;
 }
 

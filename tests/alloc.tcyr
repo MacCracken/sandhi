@@ -4141,6 +4141,12 @@ fn test_h2_exchange_latency() {
 # 230-octet header to the decode table, so it evicts as it goes: past the first 40
 # (the table's vecs reach their size), neither the global heap nor the freelist
 # arena the table's entries live in may grow.
+#
+# 1.14.15 - CYRIUS_POISON leaves the three heap rows out, by name. alloc_used() is
+# not exact there while another thread takes a block of an arena: the mode counts
+# the block, and takes it off again a moment later. The peer does that as the rows
+# read (off by 16 in some runs, on cyrius 6.8.4 too). And from 6.8.5 on a freed
+# block waits for 4,096 others before its address is given out again.
 var _t_hp_churn = 0;
 
 # Decimal `n` at `buf + off` without allocating (unlike `_t_h2s_put_int`); the end.
@@ -4193,7 +4199,9 @@ fn test_h2_exchange_heap_flat() {
         reset_via(a);
         k = k + 1;
     }
+    #ifndef CYRIUS_POISON
     assert_eq(alloc_used() - b, 0, "h2 heap: ten exchanges on a reset arena keep nothing on the global heap");
+    #endif
     thread_join(peer);
     _t_hp_done();
 
@@ -4216,8 +4224,15 @@ fn test_h2_exchange_heap_flat() {
         k = k + 1;
     }
     assert_eq(ok, 160, "h2 heap: 160 answers adding a fresh header each all decode");
+    #ifndef CYRIUS_POISON
     assert_eq(alloc_used() - b, 0, "h2 heap: the last 120 keep nothing on the global heap");
     assert_eq(_fl_arena_pos - fl0, 0, "h2 heap: and the decode table reuses its evicted entries' blocks");
+    #endif
+    #ifdef CYRIUS_POISON
+    assert_skip("h2 heap: what ten exchanges keep: under CYRIUS_POISON alloc_used() is not exact beside a thread");
+    assert_skip("h2 heap: what the last 120 keep: the same");
+    assert_skip("h2 heap: that the decode table reuses its evicted entries' blocks: they wait under CYRIUS_POISON");
+    #endif
     assert(sandhi_hpack_table_size(sandhi_h2_conn_dec_table(h2c)) <= 4096, "h2 heap: within the table's 4,096");
     thread_join(peer);
     _t_hp_done();
@@ -5607,8 +5622,15 @@ fn test_kept_memory_after_threads() {
     var at = _sandhi_conn_arena_mark;
     alloc_reset();
     _sandhi_server_arena_give(_sandhi_server_arena_take(12288));
+    #ifdef CYRIUS_POISON
+    # There a cell holds a count and no address, and no address comes back. Only the other list has asked again.
+    assert(at == _poison_gen && _sandhi_server_arena_mark == at + 1,
+      "kept memory: the other list alone has the new count (the setup holds)");
+    #endif
+    #ifndef CYRIUS_POISON
     #ifdef CYRIUS_TARGET_LINUX
     assert_eq(_sandhi_server_arena_mark, at, "kept memory: the other list's mark came to the same address (the setup holds)");
+    #endif
     #endif
     p = alloc(900000);
     memset(p, 0x55, 900000);
@@ -5616,6 +5638,62 @@ fn test_kept_memory_after_threads() {
     _t_keep_forget();
     return 0;
 }
+
+# 1.14.15 - in cyrius's poison mode the lists go by lib/poison.cyr's count of the resets: a cell holds the count, + 1,
+# and never an address. From cyrius 6.8.5 on that mode closes the pages a reset leaves, and 1.14.14's look at its old
+# mark was itself the fault: SIGSEGV at the next TLS connection. The pinned 6.8.4 closes no page, so the cells are
+# written here with what they hold after a reset, the old count: no target maps an address so low, and a source that
+# takes a cell for an address ends there with SIGSEGV on 6.8.4 as well. The count starts at 0 in a program, which the
+# first four rows set up; nothing allocates before it is put back. Runs last too, for the reset.
+# Mutation: a cell that never gets the count, gets it without the + 1, or is not told from 0, fails its row.
+#ifdef CYRIUS_POISON
+fn test_kept_memory_counts_the_resets() {
+    var cell: i64[1];
+    cell[0] = 0;
+    var count = _poison_gen;
+    _poison_gen = 0;
+    var first = _sandhi_kept_forget(&cell);
+    var held = cell[0];
+    _poison_gen = 1;
+    var after = _sandhi_kept_forget(&cell);
+    var again = _sandhi_kept_forget(&cell);
+    _poison_gen = count;
+    assert_eq(first, 0, "kept memory, poison: a list that asks for the first time is not forgotten");
+    assert_eq(held, 1, "kept memory, poison: its cell holds the count of the resets, + 1, and no address");
+    assert_eq(after, 1, "kept memory, poison: one reset later it is forgotten");
+    assert_eq(again, 0, "kept memory, poison: and once");
+
+    # Two idle arenas on each list, then a reset.
+    var r1 = _sandhi_conn_arena_take();
+    var r2 = _sandhi_conn_arena_take();
+    _sandhi_conn_arena_put(r1);
+    _sandhi_conn_arena_put(r2);
+    var s1 = _sandhi_server_arena_take(12288);
+    var s2 = _sandhi_server_arena_take(12288);
+    _sandhi_server_arena_give(s1);
+    _sandhi_server_arena_give(s2);
+    alloc_reset();
+    assert_eq(_sandhi_conn_arena_mark, _poison_gen, "kept memory, poison: a reset leaves the old count in one cell");
+    assert_eq(_sandhi_server_arena_mark, _poison_gen, "kept memory, poison: and in the other");
+    _sandhi_conn_arena_mark = _poison_gen;
+    _sandhi_server_arena_mark = _poison_gen;
+    var made = sandhi_conn_arena_count();
+    r1 = _sandhi_conn_arena_take();
+    assert(_sandhi_conn_arena_free == 0 && sandhi_conn_arena_count() == made + 1,
+      "kept memory, poison: both idle connection arenas are forgotten, and a new one is made");
+    _sandhi_conn_arena_put(r1);
+    assert_eq(_sandhi_conn_arena_take(), r1, "kept memory, poison: once: the new one is kept and taken again");
+    _sandhi_conn_arena_put(r1);
+    s1 = _sandhi_server_arena_take(12288);
+    assert(s1 != 0 && _sandhi_server_arena_free == 0, "kept memory, poison: both idle serve-loop arenas are forgotten");
+    _sandhi_server_arena_give(s1);
+    assert(_sandhi_server_arena_free != 0 && _sandhi_server_arena_take(12288) == s1,
+      "kept memory, poison: once: the new one is kept and taken again too");
+    _sandhi_server_arena_give(s1);
+    _t_keep_forget();
+    return 0;
+}
+#endif
 
 # 1.14.13 (agnosai) — `sandhi_http_pool_free` ends a pool. `close` keeps each route's key and list, freelist blocks
 # whatever the pool's allocator is, for a next put, and only a later put's sweep gives them back: a pool closed and
@@ -6222,6 +6300,11 @@ fn main() {
 
     test_group("alloc/11411/kept_memory_after_threads");
     test_kept_memory_after_threads();
+
+    #ifdef CYRIUS_POISON
+    test_group("alloc/11415/kept_memory_counts_the_resets");
+    test_kept_memory_counts_the_resets();
+    #endif
 
     test_group("alloc/11413/pool_free");
     test_11413_pool_free();
