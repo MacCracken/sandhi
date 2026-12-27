@@ -2015,6 +2015,27 @@ fn test_server_failure_tls_config() {
     return 0;
 }
 
+# The certificate and key of programs/_tls_fixtures (read from the repo root)
+# on options `o`: 1, or 0 when the files are not there. A TLS server does not
+# start with credentials it cannot use (1.14.14).
+var _t_cert = 0;
+var _t_cert_len = 0;
+var _t_key = 0;
+var _t_key_len = 0;
+
+fn _t_tls_creds(o): i64 {
+    if (_t_cert == 0) {
+        var c = alloc(8192);
+        _t_key = alloc(8192);
+        _t_cert_len = file_read_all("programs/_tls_fixtures/cert.der", c, 8192);
+        _t_key_len = file_read_all("programs/_tls_fixtures/key.pem", _t_key, 8192);
+        if (_t_cert_len <= 0 || _t_key_len <= 0) { return 0; }
+        _t_cert = c;
+    }
+    sandhi_server_options_tls(o, _t_cert, _t_cert_len, _t_key, _t_key_len);
+    return 1;
+}
+
 # Every entry point, started on a port another socket holds: it returns 1,
 # records BIND with the errno the stdlib reports for that bind, and closes its
 # socket. The errno oracle is a direct bind set up as the serve loops set theirs
@@ -2025,7 +2046,7 @@ fn test_server_failure_tls_config() {
 fn _t_bind_in_use_row(which, label, port, want_err) {
     var o = sandhi_server_options_new();
     sandhi_server_options_max_conns(o, 2);
-    if (which >= 3) { sandhi_server_options_tls(o, "x", 1, "y", 1); }
+    if (which >= 3 && _t_tls_creds(o) == 0) { assert_eq(1, 1, "bind in use: no TLS fixtures — skipped"); return 0; }
     var fd0 = _t_next_fd();
     var i = 0;
     var rc = 0;
@@ -2216,7 +2237,7 @@ fn test_server_pool_no_worker_fails() {
       "pool start: ...recorded as THREAD");
     assert_eq(load64(&err), 0, "pool start: ...with errno 0 (thread_create reports none)");
 
-    sandhi_server_options_tls(o, "x", 1, "y", 1);
+    if (_t_tls_creds(o) == 0) { assert_eq(1, 1, "pool start: no TLS fixtures — skipped"); return 0; }
     _sandhi_server_spawn_limit = 0;
     rc = sandhi_server_run_pooled_tls(INADDR_LOOPBACK(), 0, 0, 0, o);
     _sandhi_server_spawn_limit = 0 - 1;
@@ -2321,7 +2342,7 @@ fn test_server_pool_tls_degraded_warns() {
     var o = sandhi_server_options_new();
     sandhi_server_options_stop_flag(o, &flag);
     sandhi_server_options_max_conns(o, 4);
-    sandhi_server_options_tls(o, "x", 1, "y", 1);
+    if (_t_tls_creds(o) == 0) { assert_eq(1, 1, "tls pool degraded: no TLS fixtures — skipped"); return 0; }
     _t_sk_degraded = 0;
     _t_sk_started_len = 0;
     sakshi_set_emit_hook(&_t_sk_hook);
@@ -2349,6 +2370,7 @@ fn test_server_pool_workers_exit_fails() {
     var flag[8];
     store64(&flag, 1);
     var o = sandhi_server_options_new();
+    if (_t_tls_creds(o) == 0) { assert_eq(1, 1, "pool exits: no TLS fixtures — skipped"); return 0; }
     sandhi_server_options_stop_flag(o, &flag);
     sandhi_server_options_max_conns(o, 2);
     sandhi_server_options_max_request(o, 0x100000000);
@@ -2361,7 +2383,6 @@ fn test_server_pool_workers_exit_fails() {
     var rc = sandhi_server_run_pooled(INADDR_LOOPBACK(), 0, &_t_ok_cfd_handler, 0, o);
     var step = sandhi_server_last_failure(o, 0, &err);
     var oom1 = atomic_load(&_t_sk_worker_oom);
-    sandhi_server_options_tls(o, "x", 1, "y", 1);
     var rc2 = sandhi_server_run_pooled_tls(INADDR_LOOPBACK(), 0, 0, 0, o);
     var step2 = sandhi_server_last_failure(o, 0, 0);
     var oom2 = atomic_load(&_t_sk_worker_oom) - oom1;

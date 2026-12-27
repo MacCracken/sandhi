@@ -47,7 +47,8 @@ var opts = sandhi_server_options_new();
 if (sandhi_server_run_opts(INADDR_LOOPBACK(), 8080, &my_handler, 0, opts) == 1) {
     var err[8];
     var step = sandhi_server_last_failure(opts, 0, &err);
-    # step: SANDHI_SERVER_FAIL_CONFIG / _ALLOC / _SOCKET / _BIND / _LISTEN / _ACCEPT
+    # step: SANDHI_SERVER_FAIL_CONFIG (a TLS loop with no certificate or key, or
+    #       with ones it cannot use) / _ALLOC / _SOCKET / _BIND / _LISTEN / _ACCEPT
     #       / _THREAD (a pooled loop could start no worker thread)
     # load64(&err): the errno, e.g. EADDRINUSE (98 on Linux) when the port is held
 }
@@ -370,10 +371,20 @@ coding the server cannot decode beneath it (`gzip, chunked`) is answered
   request. The router handlers use it automatically; your own handler reaches it
   through `sandhi_server_request_arena()` and the `_a` helpers. Default 0 (off).
 - `sandhi_server_options_tls(opts, cert, cert_len, key, key_len)` — server
-  credentials for the `_tls` loops. PEM or DER keys both serve at 0 B per request:
-  since cyrius 6.6.16 the stdlib decodes a PEM key once per process (on cyrius ≤
-  6.6.15 it decoded it on every accept and kept ~120 B of it on the global heap
-  each time).
+  credentials for the `_tls` loops.
+  - **The certificate is one certificate in DER**, `cert_len` bytes with nothing after it. A
+    PEM file is not taken: make it DER first (`openssl x509 -in cert.pem -outform DER -out
+    cert.der`). Neither is a chain: only the server's own certificate is ever sent, so a client
+    must already have any intermediate certificate it needs.
+  - **The key is that certificate's private key**, Ed25519, ECDSA P-256 or ECDSA P-384, in PEM or
+    DER. RSA is not supported. On the deprecated libssl backend it must be DER.
+  - **A server that cannot use them does not start** (since 1.14.14): the call returns `1` with
+    `SANDHI_SERVER_FAIL_CONFIG`, before the port is opened. Through 1.14.13 it listened, dropped
+    every client and said nothing. `sandhi_server_run_pooled_tls` never starts on libssl, which
+    works on the process's main thread only. Not looked at: the certificate's dates and names.
+  - PEM or DER keys both serve at 0 B per request: since cyrius 6.6.16 the stdlib decodes a PEM
+    key once per process (on cyrius ≤ 6.6.15 it decoded it on every accept and kept ~120 B of it
+    on the global heap each time).
 - `sandhi_server_options_stop_flag(opts, &flag)` — a word the loops re-read; non-zero
   stops the server.
 

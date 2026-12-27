@@ -1,6 +1,7 @@
-# A TLS server starts with a certificate or key it cannot use, and says nothing — OPEN
+# A TLS server starts with a certificate or key it cannot use, and says nothing — fixed (1.14.14)
 
-**Status:** 🟡 **OPEN**. Which repair to take is the owner's choice (see *Asked*).
+**Resolved:** ✅ sandhi 1.14.14 (2026-12-26): the call returns 1 with CONFIG before the port is opened. See *Resolution* at the end.
+**Status when filed:** 🟡 **OPEN**. Which repair to take is the owner's choice (see *Asked*).
 **Filed:** 2026-12-25
 **Reporter:** yeo-cy-test (secureyeoman's Cyrius probe)
 **Severity:** Low. A configuration mistake that only the clients see. Nothing is served with the bad credentials.
@@ -151,3 +152,25 @@ Make the certificate DER, as in the commands above. Before starting the loop, ca
   serves. A start keeps no more of the global heap than today.
 - With B: the five refused cases log that the certificate or key cannot be used. The first case logs nothing.
 - Both loops have test rows for a PEM certificate and a junk key. No comment or guide text allows a PEM certificate.
+
+## Resolution (sandhi 1.14.14)
+
+A, in an arena, in both loops and on both backends: `_sandhi_server_tls_start_check` runs before the socket is made. It makes a
+session from the certificate and key as each connection does and ends it. The five refused cases print `returned 1, step 1` and
+curl gets no connection (exit 7); the first case serves. A refused start keeps nothing: 42 of them left the global heap and the
+freelist as they were.
+
+Two cases the filing does not name are refused as well, because such a server serves nobody either (both measured on 1.14.13):
+
+- A certificate with anything after it, a second one or a line end. The native stack sends the whole buffer as one certificate, and
+  curl refuses it. The option's comment allowed a chain; it does not any more.
+- `sandhi_server_run_pooled_tls` on the libssl backend, with any certificate. libssl works on the process's main thread only, and
+  a worker makes each handshake.
+
+The rows that started TLS loops with junk credentials use the fixtures' pair now: 13 of them failed with the check, and the three
+that bound the heap pass with it as they were. New rows: `server/11414/tls_start` in `tests/server.tcyr`, 22 of them, for both loops,
+with six planted faults that each fail one or more. The comments and `docs/guides/server.md` say what the certificate and the key
+must be. The start does not log: the return value and `sandhi_server_last_failure` say it (sigil logs a WARN of its own for a key that
+is not the certificate's).
+
+The two libssl rows need `~/.cyrius/dlopen-helper`; where it is missing they skip by name.

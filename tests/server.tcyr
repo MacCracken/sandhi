@@ -1865,14 +1865,16 @@ fn _sv_run_here(kind, port, o): i64 {
     return sandhi_server_run_tls(INADDR_LOOPBACK(), port, &_sv_ok_handler_c, 0, o);
 }
 
-# Options for `_sv_run_here(kind, ..)` whose stop flag `flag` is already set, so
-# a loop that starts returns before its first accept. run_tls gets placeholder
-# credentials: it returns before a handshake.
+# Options for a loop of `kind` whose stop flag `flag` is already set, so a loop
+# that starts returns before its first accept. The TLS loops (3, 4) get the
+# fixtures' certificate and key, as they do not start with ones they cannot use
+# (1.14.14); 0 when the fixtures are unavailable.
 fn _sv_stopped_opts(kind, flag): i64 {
     var o = sandhi_server_options_new();
+    if (kind >= 3) { o = _sv_tls_opts(); }
+    if (o == 0) { return 0; }
     store64(flag, 1);
     sandhi_server_options_stop_flag(o, flag);
-    if (kind == 3) { sandhi_server_options_tls(o, "c", 1, "k", 1); }
     return o;
 }
 
@@ -1897,6 +1899,10 @@ fn test_r2s1_failed_bind_keeps_nothing() {
         var kind = k;
         if (k == 2) { kind = 3; }
         var o = _sv_stopped_opts(kind, flag);
+        if (o == 0) { assert_eq(1, 1, "SERVER-1: TLS fixtures unavailable — skipped"); break; }
+        # The first start of run_tls makes the arena its check of the certificate
+        # and key uses, and the next ones take it again (1.14.14).
+        _sv_run_here(kind, 20241, o);
         var before = alloc_used();
         var steps = 1;
         var i = 0;
@@ -1942,6 +1948,7 @@ fn test_r2s1_restart_keeps_nothing() {
         var kind = k;
         if (k == 2) { kind = 3; }
         var o = _sv_stopped_opts(kind, flag);
+        if (o == 0) { assert_eq(1, 1, "SERVER-1: TLS fixtures unavailable — skipped"); break; }
         var ok = 1;
         if (_sv_run_here(kind, 0, o) != 0) { ok = 0; }   # the first start makes the arenas
         var before = alloc_used();
@@ -2071,7 +2078,7 @@ fn test_1147_pool_records_freed() {
     while (kind <= 4) {
         if (kind != 3) {
             var o = _sv_stopped_opts(kind, flag);
-            if (kind == 4) { sandhi_server_options_tls(o, "c", 1, "k", 1); }
+            if (o == 0) { assert_eq(1, 1, "1.14.7: TLS fixtures unavailable — skipped"); break; }
             sandhi_server_options_max_conns(o, 4);
             sandhi_server_options_backlog(o, 4);
             sandhi_server_options_max_conns_per_peer(o, 2);
@@ -2089,6 +2096,162 @@ fn test_1147_pool_records_freed() {
         }
         kind = kind + 1;
     }
+    return 0;
+}
+
+# ---- 1.14.14: a TLS server with a certificate or key it cannot use ---------
+
+# One start of a TLS loop (3 run_tls, 4 run_pooled_tls) on `port` with this
+# certificate and key, its stop flag set: the step it recorded, 0 when it
+# started and stopped, or -1 when its return value or errno disagrees with that.
+fn _sv14_start(kind, port, c, cl, k, kl): i64 {
+    var flag[8];
+    store64(&flag, 1);
+    var err[8];
+    store64(&err, 7);
+    var o = sandhi_server_options_new();
+    sandhi_server_options_stop_flag(o, &flag);
+    sandhi_server_options_max_conns(o, 1);
+    sandhi_server_options_tls(o, c, cl, k, kl);
+    var rc = 0;
+    if (kind == 3) { rc = sandhi_server_run_tls(INADDR_LOOPBACK(), port, &_sv_ok_handler_c, 0, o); }
+    else { rc = sandhi_server_run_pooled_tls(INADDR_LOOPBACK(), port, &_sv_ok_handler_c, 0, o); }
+    var step = sandhi_server_last_failure(o, 0, &err);
+    if (step == SANDHI_SERVER_FAIL_NONE || step == SANDHI_SERVER_FAIL_CONFIG) {
+        if (load64(&err) != 0) { return 0 - 1; }
+    }
+    if ((rc == 0) != (step == SANDHI_SERVER_FAIL_NONE)) { return 0 - 1; }
+    return step;
+}
+
+# The fixtures' Ed25519 key in DER (RFC 8410: a 16-byte head, then the seed),
+# its seed's first byte changed by `flip`: 48 bytes, or 0.
+fn _sv14_key_der(flip): i64 {
+    var k = alloc(80);
+    var algo = 0;
+    if (pem_decode_privkey(_sv_key, _sv_key_len, k + 16, 64, &algo) != 32) { return 0; }
+    memcpy(k, "\x30\x2E\x02\x01\x00\x30\x05\x06\x03\x2B\x65\x70\x04\x22\x04\x20", 16);
+    store8(k + 16, load8(k + 16) ^ flip);
+    return k;
+}
+
+# A port another socket holds, a certificate or key of the wrong form: both TLS
+# loops say CONFIG, not BIND, so the port was never asked for. Every one of
+# these servers listened, ran and served nobody through 1.14.13. Mutations: no
+# check in run_tls or in run_pooled_tls (each fails its rows with BIND); no look
+# at what follows the certificate (the chain and the line end say BIND).
+fn test_11414_tls_start_refuses_unusable_creds() {
+    if (_sv_tls_ready() == 0) { assert_eq(1, 1, "tls start: TLS fixtures unavailable — skipped"); return 0; }
+    var lfd = _sv_listen(26240);
+    if (lfd < 0) { assert_eq(1, 1, "tls start: port 26240 unavailable — skipped"); return 0; }
+    var pem = alloc(8192);
+    var pl = file_read_all("programs/_tls_fixtures/cert.pem", pem, 8192);
+    var cl = _sv_cert_len;
+    var two = alloc(cl * 2);
+    memcpy(two, _sv_cert, cl);
+    memcpy(two + cl, _sv_cert, cl);
+    var nl = alloc(cl + 1);
+    memcpy(nl, _sv_cert, cl);
+    store8(nl + cl, 10);
+    var der = _sv14_key_der(0);
+    var other = _sv14_key_der(1);
+    assert_neq(der, 0, "tls start: the fixtures' key decodes");
+    var kind = 3;
+    while (kind <= 4 && der != 0) {
+        var k = _sv_key;
+        var kl = _sv_key_len;
+        assert_eq(_sv14_start(kind, 26240, _sv_cert, cl, k, kl), SANDHI_SERVER_FAIL_BIND, "tls start: a DER certificate with its PEM key goes on to the bind (run_tls, run_pooled_tls)");
+        assert_eq(_sv14_start(kind, 26240, _sv_cert, cl, der, 48), SANDHI_SERVER_FAIL_BIND, "tls start: and with its DER key");
+        assert_eq(_sv14_start(kind, 26240, pem, pl, k, kl), SANDHI_SERVER_FAIL_CONFIG, "tls start: a PEM certificate is CONFIG, before the bind");
+        assert_eq(_sv14_start(kind, 26240, _sv_cert, cl, "not a key\n", 10), SANDHI_SERVER_FAIL_CONFIG, "tls start: a junk key is CONFIG");
+        assert_eq(_sv14_start(kind, 26240, _sv_cert, cl, other, 48), SANDHI_SERVER_FAIL_CONFIG, "tls start: another certificate's key is CONFIG");
+        assert_eq(_sv14_start(kind, 26240, _sv_cert, cl - 1, k, kl), SANDHI_SERVER_FAIL_CONFIG, "tls start: a certificate cut short is CONFIG");
+        assert_eq(_sv14_start(kind, 26240, two, cl * 2, k, kl), SANDHI_SERVER_FAIL_CONFIG, "tls start: a certificate with another after it is CONFIG");
+        assert_eq(_sv14_start(kind, 26240, nl, cl + 1, k, kl), SANDHI_SERVER_FAIL_CONFIG, "tls start: and so is one with a line end after it");
+        kind = kind + 1;
+    }
+    sock_close(lfd);
+    return 0;
+}
+
+# A refused start keeps nothing: the check works in the arena the serve loop
+# takes, and gives it back. Mutations: a session on the global heap
+# (`tls_accept_alloc`) keeps about 1 KB a start; an arena that is not given back
+# keeps 128 KiB a start.
+fn test_11414_tls_refused_start_keeps_nothing() {
+    if (_sv_tls_ready() == 0) { assert_eq(1, 1, "tls start: TLS fixtures unavailable — skipped"); return 0; }
+    var flag[8];                                 # set, so a loop that started returns 0
+    var o = _sv_stopped_opts(3, &flag);
+    sandhi_server_options_max_conns(o, 1);
+    sandhi_server_options_tls(o, "PEM", 3, _sv_key, _sv_key_len);
+    var bad = _sv_stopped_opts(4, &flag);
+    sandhi_server_options_max_conns(bad, 1);
+    var other = _sv14_key_der(1);
+    if (other != 0) { sandhi_server_options_tls(bad, _sv_cert, _sv_cert_len, other, 48); }
+    var g0 = 0;
+    var f0 = 0;
+    var refused = 0;
+    var i = 0;
+    while (i < 21) {
+        if (i == 1) {                            # the first start makes the arena
+            g0 = alloc_used();
+            f0 = _fl_arena_pos;
+        }
+        refused = refused + sandhi_server_run_tls(INADDR_LOOPBACK(), 0, &_sv_ok_handler_c, 0, o);
+        refused = refused + sandhi_server_run_pooled_tls(INADDR_LOOPBACK(), 0, &_sv_ok_handler_c, 0, bad);
+        i = i + 1;
+    }
+    assert_eq(refused, 42, "tls start: each of 42 starts is refused");
+    assert_eq(alloc_used() - g0, 0, "tls start: refused starts keep nothing of the global heap");
+    assert_eq(_fl_arena_pos - f0, 0, "tls start: nor of the freelist");
+    return 0;
+}
+
+# On the deprecated libssl backend, in a child (loading libssl gives the main
+# thread glibc's thread block): the bits of what went wrong, 128 when libssl
+# cannot be loaded here (it needs ~/.cyrius/dlopen-helper).
+fn _sv14_libssl_child(): i64 {
+    tls_set_backend(TLS_BACKEND_LIBSSL);
+    if (tls_available() == 0) { return 128; }
+    var der = _sv14_key_der(0);
+    var other = _sv14_key_der(1);
+    if (der == 0) { return 64; }
+    var bad = 0;
+    if (_sv14_start(3, 0, _sv_cert, _sv_cert_len, der, 48) != 0) { bad = bad | 1; }
+    if (_sv14_start(3, 0, _sv_cert, _sv_cert_len, _sv_key, _sv_key_len) != SANDHI_SERVER_FAIL_CONFIG) { bad = bad | 2; }
+    if (_sv14_start(3, 0, _sv_cert, _sv_cert_len, other, 48) != SANDHI_SERVER_FAIL_CONFIG) { bad = bad | 4; }
+    if (_sv14_start(3, 0, "PEM", 3, der, 48) != SANDHI_SERVER_FAIL_CONFIG) { bad = bad | 8; }
+    return bad;
+}
+
+# libssl: run_tls starts with a DER pair and refuses a PEM key, another
+# certificate's key and a junk certificate. run_pooled_tls does not start on it at
+# all, as libssl works on the main thread only and a worker makes each handshake:
+# it listened, and dropped every one. Mutation: no look at the backend in
+# `_sandhi_server_tls_start_check` starts the pool (its step reads 0).
+fn test_11414_tls_start_on_libssl() {
+    if (_sv_tls_ready() == 0) { assert_eq(1, 1, "tls start: TLS fixtures unavailable — skipped"); return 0; }
+    if (_sandhi_server_pool_inline() == 1) { assert_eq(1, 1, "tls start: inline pool — skipped"); return 0; }
+    var pid = sys_fork();
+    if (pid < 0) { assert_eq(1, 1, "tls start: no fork, libssl — skipped"); return 0; }
+    if (pid == 0) { sys_exit_group(_sv14_libssl_child()); }
+    var st[8];
+    store64(&st, 0);
+    _t_waitpid(pid, &st, 0);
+    if (load64(&st) == 128 << 8) {
+        assert_eq(1, 1, "tls start: libssl cannot be loaded here — skipped");
+        return 0;
+    }
+    assert_eq(load64(&st), 0, "tls start: libssl: a DER pair starts run_tls; a PEM key, another certificate's key and a junk certificate are CONFIG");
+    pid = sys_fork();
+    if (pid == 0) {
+        tls_set_backend(TLS_BACKEND_LIBSSL);
+        if (tls_available() == 0) { sys_exit_group(99); }
+        sys_exit_group(_sv14_start(4, 0, _sv_cert, _sv_cert_len, _sv14_key_der(0), 48));
+    }
+    store64(&st, 0);
+    if (pid > 0) { _t_waitpid(pid, &st, 0); }
+    assert_eq(load64(&st), SANDHI_SERVER_FAIL_CONFIG << 8, "tls start: libssl: run_pooled_tls is CONFIG, for no worker can use libssl");
     return 0;
 }
 
@@ -3415,6 +3578,11 @@ fn main() {
 
     test_group("server/1141/stop_while_saturated");
     test_s208_stop_while_saturated();
+
+    test_group("server/11414/tls_start");
+    test_11414_tls_start_refuses_unusable_creds();
+    test_11414_tls_refused_start_keeps_nothing();
+    test_11414_tls_start_on_libssl();
 
     test_group("server/1147/pool_records");
     test_1147_pool_records_freed();

@@ -41,9 +41,11 @@ put on its roadmap.
 
 ## Sandhi-side defects
 
-**Open:** none.
+**Open:** two, filed by yeo-cy-test on 2026-12-25:
+[`2026-12-25-yeo-cy-test-router-405-without-allow-and-no-answer-to-head.md`](2026-12-25-yeo-cy-test-router-405-without-allow-and-no-answer-to-head.md) and
+[`2026-12-25-yeo-cy-test-no-time-limit-on-an-answer.md`](2026-12-25-yeo-cy-test-no-time-limit-on-an-answer.md).
 
-The last one closed at **1.14.13**: [`archive/2026-12-24-agnosai-a-closed-pool-keeps-its-routes.md`](archive/2026-12-24-agnosai-a-closed-pool-keeps-its-routes.md)
+Before them, one closed at **1.14.13**: [`archive/2026-12-24-agnosai-a-closed-pool-keeps-its-routes.md`](archive/2026-12-24-agnosai-a-closed-pool-keeps-its-routes.md)
 (agnosai 2.9.0; a pool closed and dropped with its arena left three freelist blocks a route, and no call ended one:
 `sandhi_http_pool_free`). It reaches agnosai only once a cyrius release re-vendors `lib/sandhi.cyr` from the 1.14.13
 `dist/sandhi.cyr`.
@@ -125,6 +127,7 @@ stdlib primitive are tracked in [`../roadmap.md`](../roadmap.md)
 
 | Doc | Closed at | Summary |
 |-----|-----------|---------|
+| [`archive/2026-12-25-yeo-cy-test-tls-server-starts-with-unusable-credentials.md`](archive/2026-12-25-yeo-cy-test-tls-server-starts-with-unusable-credentials.md) | sandhi 1.14.14 | yeo-cy-test: a TLS server given a certificate or key it could not use (a PEM certificate, another certificate's key) listened, dropped every client and said nothing. **Fixed**: `run_tls` and `run_pooled_tls` try the pair before the port is opened and return 1 with `SANDHI_SERVER_FAIL_CONFIG`. |
 | [`archive/2026-12-24-agnosai-a-closed-pool-keeps-its-routes.md`](archive/2026-12-24-agnosai-a-closed-pool-keeps-its-routes.md) | sandhi 1.14.13 | agnosai 2.9.0: no call ended a pool, so one made for a job, closed and dropped with its arena left each HTTP/1.1 route's key and list behind, three freelist blocks a route. **Fixed**: `sandhi_http_pool_free` closes a pool and gives back all it made. The repro leaves 0 blocks with it, 300 with the close alone. |
 | [`archive/2026-12-23-hoosh-streams-take-no-pool-and-a-post-is-two-writes.md`](archive/2026-12-23-hoosh-streams-take-no-pool-and-a-post-is-two-writes.md) | sandhi 1.14.12 | hoosh 2.15.5, performance: the stream verbs took no pool, an HTTP/1.1 POST waited a round trip between its head and its body, and a failure did not say it was on a reused connection. **Shipped**, all three asks: streams on a pool, `TCP_NODELAY` on every connection the client opens, `sandhi_http_err_reused`. A pooled POST 40 ms away took 121 ms and takes 40; a TLS stream 207 and 40. |
 | [`archive/2026-12-07-stdlib-asks-from-the-1-14-1-audit.md`](archive/2026-12-07-stdlib-asks-from-the-1-14-1-audit.md) | cyrius 6.7.19 – 6.7.22 / sandhi 1.14.11 | sandhi's 1.14.1 audit: sixteen verbs it needed from the stdlib and must not reimplement. All shipped; **ten adopted** (a bounded DNS lookup on Windows, the public resolver scanners, a timed lock, `fl_fail_after`, the TLS idle timeout and `tls_pending`, the timeout getters, `map_get_key`, a park with a deadline, `sock_sendto`, `chan_free`), five needed no change, one (an arena that gives its memory back) is not adopted, with the measurement. The doc's *Outcome* table has each. |

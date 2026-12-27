@@ -1692,10 +1692,10 @@ var HSV_REQ_BUF_SIZE = 65536;
 # decoupled accept backlog. New fields are zeroed by options_new, so a
 # plaintext caller that never touches them is byte-identical to pre-1.6.8
 # (tls_on == 0 → the serve loops take the plaintext path).
-#   +16  tls_cert      (ptr: cert chain bytes — leaf-first PEM or DER; 0 = none)
+#   +16  tls_cert      (ptr: the server's certificate, one, in DER; 0 = none)
 #   +24  tls_cert_len  (int: cert byte length)
-#   +32  tls_key       (ptr: private key bytes — PEM or DER; Ed25519 / ECDSA
-#                       P-256 / P-384 only, RSA unsupported by the native stack)
+#   +32  tls_key       (ptr: its private key; the forms it may have are at
+#                       sandhi_server_options_tls)
 #   +40  tls_key_len   (int: key byte length)
 #   +48  tls_on        (int: 1 once sandhi_server_options_tls() set creds)
 #   +56  backlog       (int: kernel listen backlog AND pooled handoff-channel
@@ -1893,7 +1893,9 @@ fn sandhi_server_options_new(): i64 {
 # leaves NONE. The 0 / 1 return contract is unchanged, so a caller that only
 # tests for non-zero is unaffected.
 #
-#   CONFIG  a TLS entry point without `sandhi_server_options_tls` (errno 0)
+#   CONFIG  a TLS entry point without `sandhi_server_options_tls`, or with a
+#           certificate or key the TLS backend cannot use (1.14.14); no port was
+#           opened (errno 0)
 #   ALLOC   a buffer, arena, channel or accept state was not allocated (errno 0)
 #   SOCKET  `tcp_socket` failed
 #   BIND    `sock_bind` failed: EADDRINUSE when the port is already held
@@ -2010,10 +2012,14 @@ fn sandhi_server_options_get_max_conns_per_peer(opts): i64 {
     return n;
 }
 
-# Enable server-side TLS on these options. `cert` is the server cert chain
-# (leaf-first), `key` the matching private key — both as raw bytes (PEM or
-# DER; the native stack auto-detects). Keys: Ed25519 / ECDSA P-256 / P-384
-# (RSA is not supported by the native server stack). The buffers are
+# Enable server-side TLS on these options. `cert` is the server's certificate:
+# one, in DER, `cert_len` bytes with nothing after it. PEM is not taken, and
+# neither is a chain: only the server's own certificate is ever sent. `key` is
+# that certificate's private key, Ed25519, ECDSA P-256 or ECDSA P-384 (not RSA),
+# in PEM or DER. The deprecated libssl backend takes the key in DER only. A
+# server started with anything else does not start: SANDHI_SERVER_FAIL_CONFIG
+# (1.14.14, `_sandhi_server_tls_start_check`; it served nobody and said nothing,
+# and this comment allowed a PEM certificate and a chain). The buffers are
 # BORROWED by pointer (not copied) — they must outlive the server, so pass
 # process-lifetime buffers (e.g. read once at startup). Sets tls_on so the
 # `_tls` serve loops take the TLS path; the plaintext loops ignore it.
@@ -5005,13 +5011,56 @@ fn _sandhi_server_serve_tls(fp, ctx, idle_ms, cfd, creds, reqbuf, max_req, taren
     return 0;
 }
 
+# Before a TLS server opens its port: 0 when the TLS backend can serve with the
+# 32-byte creds record `creds` ([cert, cert_len, key, key_len]), else 1 with the
+# failure recorded in `opts`: CONFIG for a certificate or key it cannot use,
+# ALLOC when there was no memory to look at them. `pooled` is 1 when worker
+# threads will make the handshakes.
+#
+# It makes a session from them as each connection does, on no socket, and ends
+# it. That session comes from the arena the serve loop takes next, so a start
+# keeps nothing more. Two things no session shows until a client connects are
+# looked at beside it. The native backend sends the whole buffer as one
+# certificate, so with anything after the certificate every client refuses it.
+# And libssl works on the process's main thread only, so no worker can use it.
+#
+# 1.14.14 — the credentials were first read in a connection's handshake, and a
+# refusal there closed the connection and said nothing: with a PEM certificate or
+# another certificate's key the server listened, ran and served nobody
+# (yeo-cy-test).
+fn _sandhi_server_tls_start_check(opts, creds, pooled): i64 {
+    var native = 0;
+    if (tls_get_backend() == TLS_BACKEND_NATIVE) { native = 1; }
+    if (native == 0 && pooled == 1) {
+        return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_CONFIG, 0);
+    }
+    var a = _sandhi_server_arena_take(SANDHI_SERVER_TLS_ARENA_CAP);
+    if (a == 0) { return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_ALLOC, 0); }
+    var ok = 0;
+    var shim = tls_accept_alloc_in(a, 0 - 1, creds, 0, 0);
+    if (shim != 0) {
+        ok = 1;
+        if (native == 1) {
+            var body = 0;
+            var end = 0;
+            var cert_len = load64(creds + 8);
+            var inner = der_walk(load64(creds), cert_len, 0, DER_TAG_SEQUENCE, &body, &end);
+            if (inner < 0 || end != cert_len) { ok = 0; }
+        }
+        tls_close(shim);
+    }
+    _sandhi_server_arena_give(a);
+    if (ok == 0) { return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_CONFIG, 0); }
+    return 0;
+}
+
 # Single-flight HTTPS serve loop — the TLS mirror of sandhi_server_run_opts.
-# Requires sandhi_server_options_tls() to have set cert/key on `opts` (returns
-# 1 otherwise). handler_fp signature: fn(ctx, conn, buf, blen) -> 0 (a
-# SandhiConn, not a raw fd — write via sandhi_server_send_*_c). For real
-# concurrency use sandhi_server_run_pooled_tls. Returns 1 on
-# config/bind/listen failure (sandhi_server_last_failure says which); never
-# returns on success.
+# Requires sandhi_server_options_tls() to have set cert/key on `opts`, and that
+# the TLS backend can use them (returns 1 otherwise, with no port opened).
+# handler_fp signature: fn(ctx, conn, buf, blen) -> 0 (a SandhiConn, not a raw
+# fd — write via sandhi_server_send_*_c). For real concurrency use
+# sandhi_server_run_pooled_tls. Returns 1 on config/bind/listen failure
+# (sandhi_server_last_failure says which); never returns on success.
 fn sandhi_server_run_tls(addr, port, handler_fp, ctx, opts): i64 {
     _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_NONE, 0);   # 1.10.10
     _sandhi_server_ignore_sigpipe();
@@ -5033,6 +5082,7 @@ fn sandhi_server_run_tls(addr, port, handler_fp, ctx, opts): i64 {
     store64(&creds + 8,  cert_len);
     store64(&creds + 16, key);
     store64(&creds + 24, key_len);
+    if (_sandhi_server_tls_start_check(opts, &creds, 0) != 0) { return 1; }
 
     # 1.14.1 — this server's own request buffer, cap and budget (they were
     # process-wide: see sandhi_server_run_opts and _hsv_resolve_req_max). Its
@@ -5274,6 +5324,14 @@ fn sandhi_server_run_pooled_tls(addr, port, handler_fp, ctx, opts): i64 {
     if (cert == 0 || key == 0) {
         return _sandhi_server_set_failure(opts, SANDHI_SERVER_FAIL_CONFIG, 0);
     }
+    var creds[32];                           # [cert@0, cert_len@8, key@16, key_len@24]
+    store64(&creds,      cert);
+    store64(&creds + 8,  cert_len);
+    store64(&creds + 16, key);
+    store64(&creds + 24, key_len);
+    var pooled = 1;
+    if (_sandhi_server_pool_inline() == 1) { pooled = 0; }
+    if (_sandhi_server_tls_start_check(opts, &creds, pooled) != 0) { return 1; }
     var idle_ms = sandhi_server_options_get_idle_ms(opts);
     if (idle_ms <= 0) { idle_ms = SANDHI_SERVER_DEFAULT_IDLE_MS; }
     var workers = sandhi_server_options_get_max_conns(opts);
