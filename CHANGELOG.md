@@ -4,6 +4,58 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.14.15] — 2026-12-27
+
+**sandhi works in cyrius 6.8.5's poison mode.** This is for programs that are built with `CYRIUS_POISON` (`cyrius fuzz --poison`),
+have started a thread, call `alloc_reset()`, and then open a TLS connection or run a server loop again. No other program is
+affected: without the flag the compiled code is the same, byte for byte, on every target. No public verb, answer or limit
+changes. The pin stays cyrius 6.8.4, and the bundles still need cyrius 6.7.22 or later.
+
+Post-fold, none of this reaches a consumer until a cyrius release re-vendors `lib/sandhi.cyr` from this
+`dist/sandhi.cyr`.
+
+### Fixed
+
+- **http, server: in that mode sandhi's lists of arenas no longer read memory that an `alloc_reset()` has closed.** There are two
+  lists, one for TLS connections and one for the serve loops. Once a thread has started the arenas are global heap memory, so a
+  reset takes them back and the lists must be forgotten. sandhi found out by reading a mark it had left in that heap, which a
+  reset clears. From cyrius 6.8.5 on the poison mode closes the pages a reset leaves, so that a stale pointer faults where it
+  is used, and the mark was one: the next TLS connection or serve loop ended the program with SIGSEGV. In that mode
+  `lib/poison.cyr` counts the resets (since cyrius 6.7.19), and each list keeps that count now, and no address.
+
+### Changed
+
+- `poison_forget_all()` moves the same count. A program that calls it by hand, with the flag and a thread started, makes sandhi
+  drop its idle arenas and make new ones, with the same answers.
+- CI builds the `alloc` suite once with the flag and runs it. No other step runs this code: the fuzz harnesses start no thread.
+  The step fails too when the suite was built without the flag.
+- Nine rows that this mode makes wrong are left out there, by name: three of `alloc`, one of `h2_live` and the five page counts
+  of `server`. They rest on an address that comes back, which cyrius 6.8.5 no longer gives, or on `alloc_used()` while another
+  thread takes a block of an arena: the mode counts such a block and takes it off again a moment later, so one row was off
+  by 16 now and then, with cyrius 6.8.4 too. A build without the flag asks every row, as before.
+
+### Not fixed here
+
+- **In that mode a TLS connection does not outlive an `alloc_reset()`, thread or none.** The mode gives an arena its blocks from
+  the global heap, which is cyrius's own design, so the reset takes a connection that a plain build keeps. With cyrius 6.8.4
+  such a connection reads as zeros; from 6.8.5 on its next use ends the program, with SIGSEGV on Linux and SIGBUS on macOS.
+  Close TLS connections, and the pools that hold some, before the reset. The connection pool guide said so for a program that
+  has started a thread, and now says it for this mode.
+
+### Verification
+
+- **Red first.** With 1.14.14's source and the library of cyrius 6.8.5, with the flag, the `alloc` and `client` suites end with
+  SIGSEGV (SIGBUS on macOS). The released 6.8.4 closes no page, and the new group is red there as well: four of its ten rows
+  fail, and then the suite ends with SIGSEGV. Six faults planted in the repair each fail a row or end the suite.
+- With the flag every suite passes on the libraries of 6.8.4 and 6.8.5: 6,299 assertions, and nine rows left out by name, in
+  six lines. So do `alloc`, `client`, `server` and `stream` with 6.8.5's on macOS arm64 and Intel, Windows 11, aarch64 Linux
+  (Raspberry Pi) and riscv64 Linux (Orange Pi): 2,432 · 2,432 · 2,376 · 2,461 · 2,461.
+- Without the flag: 61 programs (every suite, program and fuzz harness) from the tree of 1.14.14 and from this one, before the
+  version moved, for Linux on x86_64, aarch64 and riscv64, Windows, both macOS and AGNOS: 427 pairs, all identical. So the
+  counts of 1.14.14 stand: **6,298 assertions** on Linux.
+- Fuzz 15/15, plain and `--poison=ab`, with 6.8.4 and with 6.8.5's library. With the bundle and the flag, a program that starts
+  a thread, resets and takes an arena again runs on cyrius 6.7.22, the floor.
+
 ## [1.14.14] — 2026-12-26
 
 **Three repairs of the server, all filed by yeo-cy-test: a TLS server that cannot use its certificate or key does not

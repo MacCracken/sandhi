@@ -6,9 +6,9 @@
 > [`proposals/`](proposals/README.md); bugs + consumer-coordination in
 > [`issues/`](issues/README.md). When an item ships it moves out of this file
 > (into the CHANGELOG), so everything here is still to-do. Last swept clean of
-> completed work on **2026-12-26** at 1.14.14: yeo-cy-test's three filings on the server (a TLS start with
-> credentials it cannot use, the 405's `Allow` and HEAD, `sandhi_server_options_answer_ms`) and the pin to
-> cyrius 6.8.4. 1.14.13 brought `sandhi_http_pool_free`, filed by agnosai, the waits
+> completed work on **2026-12-27** at 1.14.15: the poison mode of cyrius 6.8.5. 1.14.14 took yeo-cy-test's
+> three filings on the server (a TLS start with credentials it cannot use, the 405's `Allow` and HEAD,
+> `sandhi_server_options_answer_ms`) and the pin to cyrius 6.8.4. 1.14.13 brought `sandhi_http_pool_free`, filed by agnosai, the waits
 > on a host whose clock cannot be read, and `run_async` without a descriptor. 1.14.12 put streams on the pool, with `TCP_NODELAY` and `sandhi_http_err_reused`, filed by
 > hoosh. At 1.14.11 the pin moved to cyrius 6.8.0 and the
 > sixteen stdlib asks of the 1.14.1 audit closed, `run_async` cooperative I/O (S2-06) among

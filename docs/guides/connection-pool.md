@@ -177,6 +177,11 @@ next chunk from the scope open at that moment: give the pool one large enough, o
 started a thread it takes every open or idle TLS connection too, whatever the pool's
 allocator: close the pool first.
 
+In cyrius's poison mode (`CYRIUS_POISON`, `cyrius fuzz --poison`) it takes them without a
+thread as well, a TLS server's included when a handler calls it: that mode gives an arena its
+blocks from the global heap. From cyrius 6.8.5 on the next use of such a connection, a pool's
+next take included, ends the program with a signal on Linux and macOS.
+
 ## Cleanup
 
 ```
