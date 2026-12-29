@@ -55,9 +55,18 @@ is held for a consumer ask. The finding ids are the CHANGELOG [1.14.1] ones.
   write half of stdlib ask 6; no patch yet). Reads have the TLS layer's idle timeout beside the
   deadline since 1.14.11. Writes do not: through cyrius 6.8.0 it ended a write whose peer was reading
   steadily, because its wait for POLLOUT needs about a third of the send buffer free on Linux (220 ms
-  at 4 MB/s). So a peer that stops reading an HTTPS upload holds it until `total_ms`. **Unblocked by
-  cyrius 6.8.1**, which tries the write again at the bound. Adopting it raises the bundles' floor from
-  6.7.22 to 6.8.1. The row `client/1141/tls_upload_write_ms` holds the slow but live upload.
+  at 4 MB/s). So a peer that stops reading an HTTPS upload holds it until `total_ms`. cyrius 6.8.1 repaired
+  that: at the bound it asks the system how much of the send queue has left, and ends the write only when
+  nothing did. **Built on 2026-12-29 and not adopted**: `write_ms` as the write's idle timeout beside the
+  deadline, about ten lines.
+  - On Linux it is right. A peer that stops reading ends the upload at `write_ms`, the slow but live upload
+    of the row `client/1141/tls_upload_write_ms` goes on, and the client suite passes with both.
+  - Where the system does not answer, the TLS layer takes a live upload for a silent one. wine does not
+    answer: two rows of the client suite, uploads that went through before, end as TIMEOUT there. Windows
+    itself has the query (`SIO_TCP_INFO`), as macOS has (`SO_NWRITE`); sandhi's change has run on neither.
+  - **To adopt it:** see the client suite pass with it on Windows and macOS hardware, then decide what a
+    system without an answer gets: the deadline alone, as today, needs a way to ask the TLS layer whether
+    it knows. It raises the bundles' floor from 6.7.22 to 6.8.1.
 - **What the 1.14.1 audit left open** (no patch yet).
   - **`programs/_policy_runtime_probe.cyr` has no libssl trust-store row** (S6-03; optional,
     moot at 2.0). The fail-closed refusal is covered offline by `tests/stream.tcyr`.

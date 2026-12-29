@@ -15,7 +15,8 @@ or later.
   cache, the RPC table and the mutexes are freelist blocks; a pool's memory is its allocator's.
 - **TLS connections, open or idle in a pool, are the program's to close before a reset** (`docs/guides/connection-pool.md`). Once
   a thread has started they are heap memory, whatever the pool's allocator, and their next use reads them, the pool's next take
-  too. In the poison mode this holds without a thread as well: that mode gives an arena its blocks from the global heap.
+  too. In the poison mode this holds without a thread as well, but only through cyrius 6.8.4: that mode gave an arena its
+  blocks from the global heap (corrected at 1.14.16).
 - **Counts:** **6,298 assertions** on Linux, as at 1.14.14; 6,299 with the flag, and nine rows left out by name, in six lines.
 - **dist:** all five bundles regenerated.
 - **Next on the line:** nothing numbered; maintenance and consumer asks.
@@ -1321,7 +1322,7 @@ TLS ALPN list, the line's last proposal item;
 batching; 1.14.2 the roadmap's quick items; 1.14.1 the P(-1) audit and repair sweep; 1.14.0
 the pin to 6.7.18 and the eight consumer-filed defects of 2026-11-02 – 11-17). **Next:**
 nothing numbered on the line. No sandhi defect is open, and no stdlib ask; `write_ms` over TLS under
-`total_ms` can be adopted since cyrius 6.8.1 (roadmap, 1.14.x).
+`total_ms` was built at 1.14.16 and waits for a run on Windows and macOS (roadmap, 1.14.x).
 Since 1.10.11 the roadmap is organized by release line ([`roadmap.md`](roadmap.md)):
 - **1.13.x** client concurrency and HTTP/2 completeness — complete at 1.13.6 (1.13.7 the
   security patch for cyrius 6.7.18's audit, CYRIUS-2026-0044).

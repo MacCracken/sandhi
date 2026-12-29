@@ -41,6 +41,8 @@ Post-fold, none of this reaches a consumer until a cyrius release re-vendors `li
   such a connection reads as zeros; from 6.8.5 on its next use ends the program, with SIGSEGV on Linux and SIGBUS on macOS.
   Close TLS connections, and the pools that hold some, before the reset. The connection pool guide said so for a program that
   has started a thread, and now says it for this mode.
+  *Corrected at 1.14.16: with no thread started this is true through cyrius 6.8.4 only. From 6.8.5 on such a connection
+  outlives the reset, as in a plain build.*
 
 ### Verification
 
