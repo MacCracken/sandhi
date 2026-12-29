@@ -5641,7 +5641,7 @@ fn test_kept_memory_after_threads() {
 
 # 1.14.15 - in cyrius's poison mode the lists go by lib/poison.cyr's count of the resets: a cell holds the count, + 1,
 # and never an address. From cyrius 6.8.5 on that mode closes the pages a reset leaves, and 1.14.14's look at its old
-# mark was itself the fault: SIGSEGV at the next TLS connection. The pinned 6.8.4 closes no page, so the cells are
+# mark was itself the fault: SIGSEGV at the next TLS connection. Cyrius 6.8.4 closes no page, so the cells are
 # written here with what they hold after a reset, the old count: no target maps an address so low, and a source that
 # takes a cell for an address ends there with SIGSEGV on 6.8.4 as well. The count starts at 0 in a program, which the
 # first four rows set up; nothing allocates before it is put back. Runs last too, for the reset.
