@@ -1039,7 +1039,12 @@ fn test_11411_async_slow_client() {
         if (_sv_starts(buf, "HTTP/1.1 200") == 1) { ok = ok + 1; }
         i = i + 1;
     }
-    var grew = alloc_used() - g0 + _fl_arena_pos - f0;
+    # 1.14.16: with CYRIUS_POISON the heap alone is asked. From cyrius 6.8.5 on a freed freelist block waits there before
+    # its address is given out again, so one that is taken here may be new (12,208 bytes, about one run in eleven).
+    var grew = alloc_used() - g0;
+    #ifndef CYRIUS_POISON
+    grew = grew + _fl_arena_pos - f0;
+    #endif
     var dgrew = _sv_open_fds() - d0;
     if (c >= 0) { sock_close(c); }
     var r = _sv_stop(s);

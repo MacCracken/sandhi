@@ -31,6 +31,9 @@ Post-fold, none of this reaches a consumer until a cyrius release re-vendors `li
 
 - The eleven suites on Linux x86_64: **6,298 assertions**, and 6,299 with `CYRIUS_POISON`, where nine rows are left out by
   name in six lines. Both are 1.14.15's counts.
+- With the flag, `async slow: and keep no memory` of the `server` suite failed in about one run of eleven, on cyrius 6.8.6.
+  It counted freelist blocks that are used again, and in that mode a freed one waits first since cyrius 6.8.5. The heap did not
+  grow in the run that was looked at. With the flag the row asks for the heap alone now; without it, for both as before.
 - One TLS connection, used before and after an `alloc_reset()` whose memory the program fills again, on Linux x86_64. With no
   thread started it goes on with cyrius 6.8.6, plain and with the flag, and with 6.8.4 plain; with 6.8.4 and the flag every call
   fails. After a thread has started it is lost in all four, and with 6.8.6 and the flag its next use is SIGSEGV.
