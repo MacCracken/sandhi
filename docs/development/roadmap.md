@@ -6,7 +6,7 @@
 > [`proposals/`](proposals/README.md); bugs + consumer-coordination in
 > [`issues/`](issues/README.md). When an item ships it moves out of this file
 > (into the CHANGELOG), so everything here is still to-do. Last swept clean of
-> completed work on **2026-12-27** at 1.14.15: the poison mode of cyrius 6.8.5. 1.14.14 took yeo-cy-test's
+> completed work on **2026-12-29** at 1.14.16: the pin to cyrius 6.8.6. 1.14.15 brought the poison mode of cyrius 6.8.5. 1.14.14 took yeo-cy-test's
 > three filings on the server (a TLS start with credentials it cannot use, the 405's `Allow` and HEAD,
 > `sandhi_server_options_answer_ms`) and the pin to cyrius 6.8.4. 1.14.13 brought `sandhi_http_pool_free`, filed by agnosai, the waits
 > on a host whose clock cannot be read, and `run_async` without a descriptor. 1.14.12 put streams on the pool, with `TCP_NODELAY` and `sandhi_http_err_reused`, filed by
@@ -29,7 +29,7 @@ sandhi folded into Cyrius stdlib at **v5.7.0 / sandhi 1.0.0**
 **post-fold maintenance**: patches land here first, `dist/sandhi.cyr` is
 regenerated, and a small cyrius-side slot refreshes `lib/sandhi.cyr`. The public
 surface is no longer frozen (ADR 0005's freeze applied only 0.9.2 → 1.0.0). Pin
-is currently **cyrius 6.8.4** (since 1.14.14; the full trail is in `state.md`).
+is currently **cyrius 6.8.6** (since 1.14.16; the full trail is in `state.md`).
 
 **How the lines work.**
 - Each line is a minor release (1.11.0, 1.12.0, …) followed by its patches; items

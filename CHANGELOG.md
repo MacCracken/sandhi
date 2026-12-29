@@ -4,6 +4,38 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.14.16] — 2026-12-29
+
+**The pin moves to cyrius 6.8.6.** Nothing changes for a program that uses sandhi: no source line but the version's did, and
+no public verb, answer or limit. The bundles still need cyrius 6.7.22 or later.
+
+Post-fold, none of this reaches a consumer until a cyrius release re-vendors `lib/sandhi.cyr` from this
+`dist/sandhi.cyr`.
+
+### Changed
+
+- The cyrius pin is 6.8.6 (from 6.8.4). sigil 3.16.2, sakshi 2.7.3 and bayan 1.11.9 are what they were. Each of the five
+  bundles differs in its version line, and `sandhi`, `rpc` and `discovery` in `SANDHI_VERSION` as well.
+
+### Documentation
+
+- **In cyrius's poison mode a TLS connection outlives an `alloc_reset()` as in a plain build, from cyrius 6.8.5 on**: while no
+  thread has started. 1.14.15 and its connection pool guide said that no TLS connection outlives a reset there, which was
+  true through 6.8.4. cyrius 6.8.5, which 1.14.15 was made for, changed it. Once a thread has started the reset takes them in
+  every build: close TLS connections, and the pools that hold some, first.
+- The roadmap says why `write_ms` still does nothing over TLS when `total_ms` is set, though cyrius 6.8.1 repaired what it
+  waited for. A trial is right on Linux. Where the system does not say how much of a send queue has left, it ends an upload
+  that is alive. It has to run on Windows and macOS first.
+
+### Verification
+
+- The eleven suites on Linux x86_64: **6,298 assertions**, and 6,299 with `CYRIUS_POISON`, where nine rows are left out by
+  name in six lines. Both are 1.14.15's counts.
+- One TLS connection, used before and after an `alloc_reset()` whose memory the program fills again, on Linux x86_64. With no
+  thread started it goes on with cyrius 6.8.6, plain and with the flag, and with 6.8.4 plain; with 6.8.4 and the flag every call
+  fails. After a thread has started it is lost in all four, and with 6.8.6 and the flag its next use is SIGSEGV.
+- Nothing was run on other hardware for this release.
+
 ## [1.14.15] — 2026-12-27
 
 **sandhi works in cyrius 6.8.5's poison mode.** This is for programs that are built with `CYRIUS_POISON` (`cyrius fuzz --poison`),
