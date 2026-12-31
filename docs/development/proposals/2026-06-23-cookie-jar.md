@@ -11,6 +11,24 @@ attach matching `Cookie` headers on subsequent requests to the same
 origin/path, honour `Domain` / `Path` / `Secure` / `HttpOnly` / `Max-Age` /
 `SameSite`, and thread the jar through redirect-follow.
 
+## Rules: which cookies are taken (the maintainer, 2026-12-31)
+
+"sandhi should have some white / black listing abilities so that cookies can be restricted by settings or domain like
+traditional browsers". Part of 1.15.0. The shape below is a draft, settled in the design before code.
+
+- **A setting for the whole jar**: take every cookie, take none, or take none from another site than the page's (a
+  third-party cookie). sandhi does not know what the page is, so the caller names its site with the request; without a name
+  no request counts as third-party, and the guide says so.
+- **Rules by domain**: allow, block, or allow for this session (never written out). A rule for `example.com` holds for its
+  subdomains too, or for that host alone when it is written so.
+- **Which rule wins**: a rule before the jar's setting, the more specific domain before the wider one, and block before allow
+  for the same domain. So "take none, but allow `example.com`" and "take all, but block `ads.example.com`" both work.
+- **Both directions**: a blocked cookie is not stored, and one that is already in the jar is not sent. A rule that is added
+  later takes effect with the next request; removing what is stored is a call of its own, for one domain or for all.
+- **On every hop**: a redirect is judged by the host that it goes to, in the buffered client and in the download.
+- **What the caller can ask**: whether a cookie was refused and by which rule, and the list of the rules, so that a browser can
+  show and save its settings. sandhi reads and writes no settings file.
+
 ## Why it waited (design risks to settle when building)
 
 No AGNOS consumer talks to a cookie-bearing API — AGNOS service-to-service

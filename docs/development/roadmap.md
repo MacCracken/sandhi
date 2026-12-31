@@ -102,7 +102,8 @@ the cookie jar task"). 1.15.0 is to pin cyrius 6.8.8, once that is out, and cyri
 - **1.15.0 — the cookie jar, and voyager's filing.** voyager, a web browser in Cyrius, is the jar's first consumer.
   - **Cookie jar** (new `src/http/` module + redirect-follow in `src/http/client.cyr`, and `src/http/download.cyr`, which
     follows by itself): capture `Set-Cookie`, attach matching `Cookie` per origin and path, honour `Domain` / `Path` /
-    `Secure` / `HttpOnly` / `Max-Age` / `Expires`, and thread the jar through redirects.
+    `Secure` / `HttpOnly` / `Max-Age` / `Expires`, and thread the jar through redirects. Rules say which cookies are taken, as
+    in a browser: a setting for the whole jar, and allow and block lists by domain (the maintainer, 2026-12-31).
     [Proposal](proposals/2026-06-23-cookie-jar.md). To settle first: `Domain` cookies. Without a public-suffix list a site
     can set one for all of `co.uk`; host-only cookies alone leave out what many sites set.
   - **The address of the answer** after redirects, for the buffered client and for a download; and two questions, a body with
