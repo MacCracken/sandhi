@@ -41,8 +41,10 @@ put on its roadmap.
 
 ## Sandhi-side defects
 
-**Open:** one, for **1.15.0**: [a followed redirect does not say where it ended, and no call undoes a `Content-Encoding`](2026-12-31-voyager-final-address-after-redirects-and-content-codings.md)
-(voyager, 2026-12-31). It moves to [`archive/`](archive/) when 1.15.0 ships.
+**Open:** three, all by voyager on 2026-12-31 and all for **1.15.0**. Each moves to [`archive/`](archive/) when it ships:
+[a followed redirect does not say where it ended, and no call undoes a `Content-Encoding`](2026-12-31-voyager-final-address-after-redirects-and-content-codings.md),
+[no host is found by its name on AGNOS](2026-12-31-voyager-no-host-is-found-by-name-on-agnos.md), and
+[TLS 1.2 cannot be asked for, and a TLS failure gives no reason](2026-12-31-voyager-tls-1-2-cannot-be-asked-for-and-a-tls-failure-gives-no-reason.md).
 
 The last three closed at **1.14.14**, filed together by yeo-cy-test (secureyeoman's Cyrius probe) on 2026-12-25:
 [a TLS server that starts with credentials it cannot use](archive/2026-12-25-yeo-cy-test-tls-server-starts-with-unusable-credentials.md),

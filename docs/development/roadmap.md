@@ -109,6 +109,15 @@ the cookie jar task"). 1.15.0 is to pin cyrius 6.8.8, once that is out, and cyri
   - **The address of the answer** after redirects, for the buffered client and for a download; and two questions, a body with
     a `Content-Encoding`, and a POST after 301 / 302.
     [Issue](issues/2026-12-31-voyager-final-address-after-redirects-and-content-codings.md).
+  - **A host is found by its name on AGNOS.** cyrius's `net_resolve_ipv4_ms` learns to ask there (its issue
+    `2026-12-31-net-resolve-ipv4-asks-no-nameserver-on-agnos.md`), and sandhi's lookup calls it on AGNOS as it does on
+    Windows. [Issue](issues/2026-12-31-voyager-no-host-is-found-by-name-on-agnos.md).
+  - **TLS 1.2 when the caller allows it, and why a TLS connection failed.** Off by default: 1.3 first, and only on the
+    server's refusal of the version a second connection with 1.2; the caller is told which version it got. ⚠ The filing says
+    that RFC 8446's downgrade marker does not help on the second try. It does: a server that speaks 1.3 has to set it
+    whenever it answers with 1.2 (§4.1.3), so a client that has just been refused 1.3 ends the connection when it sees the
+    marker, and sends `TLS_FALLBACK_SCSV` (RFC 7507). cyrius's 1.2 client skips the check today, rightly for a client that asked
+    for 1.2 alone, and needs a way to be told that this is a second try. [Issue](issues/2026-12-31-voyager-tls-1-2-cannot-be-asked-for-and-a-tls-failure-gives-no-reason.md).
 - **CONNECT / proxy tunneling** (`src/http/conn.cyr` open path +
   `src/http/client.cyr`): `CONNECT host:port` → 200 → opaque tunnel, then TLS to the
   origin over it, with SNI for the origin. Start with an explicit proxy option and
