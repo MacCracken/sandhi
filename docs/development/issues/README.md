@@ -41,7 +41,8 @@ put on its roadmap.
 
 ## Sandhi-side defects
 
-**Open:** none.
+**Open:** one, for **1.15.0**: [a followed redirect does not say where it ended, and no call undoes a `Content-Encoding`](2026-12-31-voyager-final-address-after-redirects-and-content-codings.md)
+(voyager, 2026-12-31). It moves to [`archive/`](archive/) when 1.15.0 ships.
 
 The last three closed at **1.14.14**, filed together by yeo-cy-test (secureyeoman's Cyrius probe) on 2026-12-25:
 [a TLS server that starts with credentials it cannot use](archive/2026-12-25-yeo-cy-test-tls-server-starts-with-unusable-credentials.md),

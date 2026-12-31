@@ -27,8 +27,8 @@ append-only. Proposals moved here from `docs/proposals/` (the shipped ones, now 
 | Proposal | Touches | Scheduled |
 |----------|---------|-----------|
 | [`2026-06-23-json-merge-patch-and-rpc-batch.md`](2026-06-23-json-merge-patch-and-rpc-batch.md) | `src/rpc/` | Merge patch **shipped at 1.14.3**; batch **held for a consumer ask** (MCP removed batching; see the file) |
-| [`2026-06-23-connect-proxy-tunneling.md`](2026-06-23-connect-proxy-tunneling.md) | `src/http/conn.cyr` + client | **1.15.0** |
-| [`2026-06-23-cookie-jar.md`](2026-06-23-cookie-jar.md) | `src/http/` (new) | **1.15.x** |
+| [`2026-06-23-connect-proxy-tunneling.md`](2026-06-23-connect-proxy-tunneling.md) | `src/http/conn.cyr` + client | **1.15.x**, after the cookie jar |
+| [`2026-06-23-cookie-jar.md`](2026-06-23-cookie-jar.md) | `src/http/` (new) | **1.15.0** |
 
 ## Archive (shipped or resolved)
 

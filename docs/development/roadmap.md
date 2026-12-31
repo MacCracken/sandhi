@@ -95,18 +95,25 @@ is held for a consumer ask. The finding ids are the CHANGELOG [1.14.1] ones.
 
 ## 1.15.x — Proposals: client egress
 
-- **1.15.0 — CONNECT / proxy tunneling** (`src/http/conn.cyr` open path +
+**The line opens with the cookie jar** (the maintainer, 2026-12-31: "we can actually flip to 1.15 line and take care of
+the cookie jar task"). 1.15.0 is to pin cyrius 6.8.8, once that is out, and cyrius 6.8.9 is to vendor it. CONNECT, which was
+1.15.0, follows it. What 1.14.x still lists above stays open and holds nothing up.
+
+- **1.15.0 — the cookie jar, and voyager's filing.** voyager, a web browser in Cyrius, is the jar's first consumer.
+  - **Cookie jar** (new `src/http/` module + redirect-follow in `src/http/client.cyr`, and `src/http/download.cyr`, which
+    follows by itself): capture `Set-Cookie`, attach matching `Cookie` per origin and path, honour `Domain` / `Path` /
+    `Secure` / `HttpOnly` / `Max-Age` / `Expires`, and thread the jar through redirects.
+    [Proposal](proposals/2026-06-23-cookie-jar.md). To settle first: `Domain` cookies. Without a public-suffix list a site
+    can set one for all of `co.uk`; host-only cookies alone leave out what many sites set.
+  - **The address of the answer** after redirects, for the buffered client and for a download; and two questions, a body with
+    a `Content-Encoding`, and a POST after 301 / 302.
+    [Issue](issues/2026-12-31-voyager-final-address-after-redirects-and-content-codings.md).
+- **CONNECT / proxy tunneling** (`src/http/conn.cyr` open path +
   `src/http/client.cyr`): `CONNECT host:port` → 200 → opaque tunnel, then TLS to the
   origin over it, with SNI for the origin. Start with an explicit proxy option and
   basic `Proxy-Authorization`; environment variables and no-proxy lists only if a
   deployment needs them.
   [Proposal](proposals/2026-06-23-connect-proxy-tunneling.md).
-- **Cookie jar** (new `src/http/` module + redirect-follow in `src/http/client.cyr`):
-  capture `Set-Cookie`, attach matching `Cookie` per origin and path, honour
-  `Domain` / `Path` / `Secure` / `Max-Age`, and thread the jar through redirects.
-  Host-only cookies first: the public-suffix list and `SameSite` policy are the
-  regret-magnets the proposal names, and they need a real cookie-session API to
-  shape them. [Proposal](proposals/2026-06-23-cookie-jar.md).
 
 ## 1.16.x — Performance (measure first)
 

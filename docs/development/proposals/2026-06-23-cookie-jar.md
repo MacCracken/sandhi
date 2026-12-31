@@ -2,7 +2,7 @@
 
 **Filed**: 2026-06-23 (consolidated out of the roadmap's wait-for-second-consumer list; moved from `docs/development/requests/` at 1.10.11)
 **Touches**: `src/http/` (new module) + redirect-follow in `src/http/client.cyr`
-**Status**: scheduled for **1.15.x**, after CONNECT ([roadmap](../roadmap.md#115x--proposals-client-egress), 2026-10-15). Its original gate was "an AGNOS consumer using cookie-bearing APIs"; the roadmap starts it host-only, per the risks below.
+**Status**: scheduled for **1.15.0** ([roadmap](../roadmap.md#115x--proposals-client-egress); the maintainer, 2026-12-31). Its original gate was "an AGNOS consumer using cookie-bearing APIs": voyager, a web browser in Cyrius, is the first. Host-only cookies or `Domain` cookies too is settled before it is built (the risks below).
 
 ## Ask
 
