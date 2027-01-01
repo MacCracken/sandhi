@@ -1913,6 +1913,617 @@ fn test_load_cut_short() {
     return 0;
 }
 
+# ================================================================
+# A scripted HTTP/1.1 server, a thread for each connection
+# ================================================================
+#
+# Each request is written down in `_tc_trace` as "<path>[<its Cookie>] ", kept whole in `_tc_last`,
+# and answered by its path.
+
+var _tc_lfd = 0 - 1;
+var _tc_port = 0;
+var _tc_stop = 0;
+var _tc_trace = 0;
+var _tc_last = 0;
+var _tc_mtx = 0;
+var _tc_hold = 0;
+var _tc_conns = 0;
+
+# `pfx` + the server's port + `path` on the heap.
+fn _tc_at(pfx, path) {
+    var d = alloc(24);
+    _tc_int(d, 0, _tc_port);
+    return _tc_join(pfx, d, path);
+}
+
+fn _tc_url(path) { return _tc_at("http://127.0.0.1:", path); }
+
+# 1 when the request's path, which starts at `p`, is `want`.
+fn _tc_is(p, want) {
+    var n = strlen(want);
+    return memeq(p, want, n) == 1 && load8(p + n) == 32;
+}
+
+# The answer to the request whose path starts at `p`.
+fn _tc_answer(p) {
+    if (_tc_is(p, "/login") == 1) {
+        return "HTTP/1.1 302 Found\r\nLocation: /home\r\nSet-Cookie: sid=1; Path=/\r\nSet-Cookie: step=2; Path=/home\r\nContent-Length: 0\r\n\r\n";
+    }
+    if (_tc_is(p, "/home") == 1) { return "HTTP/1.1 200 OK\r\nSet-Cookie: seen=1; Path=/\r\nContent-Length: 2\r\n\r\nok"; }
+    if (_tc_is(p, "/away") == 1) {
+        return _tc_join("HTTP/1.1 302 Found\r\nSet-Cookie: h=127; Path=/\r\nContent-Length: 0\r\nLocation: ",
+          _tc_at("http://localhost:", "/there"), "\r\n\r\n");
+    }
+    if (_tc_is(p, "/there") == 1) {
+        return _tc_join("HTTP/1.1 302 Found\r\nSet-Cookie: l=local; Path=/\r\nContent-Length: 0\r\nLocation: ", _tc_url("/back"),
+          "\r\n\r\n");
+    }
+    if (_tc_is(p, "/to-tls") == 1) {
+        return _tc_join("HTTP/1.1 302 Found\r\nContent-Length: 0\r\nLocation: ", _tc_at("https://127.0.0.1:", "/x"), "\r\n\r\n");
+    }
+    if (_tc_is(p, "/401") == 1) { return "HTTP/1.1 401 No\r\nSet-Cookie: no=1; Path=/\r\nContent-Length: 2\r\n\r\nno"; }
+    if (_tc_is(p, "/flaky") == 1) {
+        if (strstr(_tc_last, "try=1") < 0) { return "HTTP/1.1 503 Later\r\nSet-Cookie: try=1; Path=/\r\nContent-Length: 0\r\n\r\n"; }
+        return "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    }
+    if (_tc_is(p, "/bad") == 1) { return "HTTP/1.1 200 OK\r\nSet-Cookie: bad=1; Path=/\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nok"; }
+    if (_tc_is(p, "/cut") == 1) { return "HTTP/1.1 200 OK\r\nSet-Cookie: cut=1; Path=/\r\nContent-Length: 100\r\n\r\nok"; }
+    if (_tc_is(p, "/rpc") == 1) {
+        return "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: rpc=1; Path=/\r\nContent-Length: 38\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":true}";
+    }
+    if (_tc_is(p, "/404") == 1) { return "HTTP/1.1 404 No\r\nSet-Cookie: gone=1; Path=/\r\nContent-Length: 2\r\n\r\nno"; }
+    return "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+}
+
+# Read one request's head and its Content-Length body into `buf`: 1, or 0 when the client has gone.
+fn _tc_read(c, buf) {
+    var have = 0;
+    var want = 0;
+    store8(buf, 0);
+    while (want == 0 || have < want) {
+        if (have >= 130000) { return 0; }
+        var rt, n = sock_recv(c, buf + have, 130000 - have);
+        if (is_err_result(rt) == 1 || n <= 0) { return 0; }
+        have = have + n;
+        store8(buf + have, 0);
+        var e = strstr(buf, "\r\n\r\n");
+        if (want == 0 && e >= 0) {
+            want = e + 4;
+            var k = strstr(buf, "Content-Length: ");
+            var cl[8];
+            if (k >= 0 && k < e) {
+                _sandhi_cookie_num(buf, k + 16, e, 6, &cl);
+                want = want + load64(&cl);
+            }
+        }
+    }
+    return 1;
+}
+
+# Write the request in `buf` down.
+fn _tc_note(buf, p) {
+    var o = strlen(_tc_trace);
+    while (load8(p) != 32) {
+        store8(_tc_trace + o, load8(p));
+        o = o + 1;
+        p = p + 1;
+    }
+    o = _tc_cat(_tc_trace, o, "[");
+    var k = strstr(buf, "\r\nCookie: ");
+    if (k >= 0) {
+        k = k + 10;
+        while (load8(buf + k) != 13) {
+            store8(_tc_trace + o, load8(buf + k));
+            o = o + 1;
+            k = k + 1;
+        }
+        if (strstr(buf + k, "\r\nCookie: ") >= 0) { o = _tc_cat(_tc_trace, o, "!TWICE"); }
+    }
+    _tc_cat(_tc_trace, o, "] ");
+    memcpy(_tc_last, buf, strlen(buf) + 1);
+    return 0;
+}
+
+fn _tc_serve(c) {
+    var buf = fl_alloc(131072);
+    _sandhi_conn_set_timeout_ms(c, 3000, _SANDHI_SO_RCVTIMEO);
+    while (_tc_read(c, buf) == 1) {
+        var p = strchr(buf, 32) + 1;
+        mutex_lock(_tc_mtx);
+        _tc_note(buf, buf + p);
+        var a = _tc_answer(buf + p);
+        mutex_unlock(_tc_mtx);
+        if (_tc_is(buf + p, "/events") == 1) {
+            # One event, then silence until the row lets go, then another.
+            a = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nSet-Cookie: s=1; Path=/\r\n\r\ndata: one\n\n";
+            sock_send_all(c, a, strlen(a));
+            var end = clock_now_ms() + 3000;
+            while (atomic_load(&_tc_hold) == 1 && clock_now_ms() < end) { sleep_ms(2); }
+            sock_send_all(c, "data: two\n\n", 11);
+            break;
+        }
+        sock_send_all(c, a, strlen(a));
+        if (strstr(buf, "Connection: close") >= 0 || _tc_is(buf + p, "/cut") == 1) { break; }
+    }
+    sock_close(c);
+    fl_free(buf);
+    return 0;
+}
+
+fn _tc_server(arg) {
+    var ths: i64[256];
+    var n = 0;
+    while (atomic_load(&_tc_stop) == 0) {
+        if (fd_wait_ready(_tc_lfd, 0, 50) == 1) {
+            var at, c = sock_accept(_tc_lfd);
+            if (is_err_result(at) == 0) {
+                atomic_fetch_add(&_tc_conns, 1);
+                if (n < 256) {
+                    ths[n] = thread_create(&_tc_serve, c);
+                    n = n + 1;
+                } else { sock_close(c); }
+            }
+        }
+    }
+    while (n > 0) {
+        n = n - 1;
+        thread_join(ths[n]);
+    }
+    return 0;
+}
+
+# Start the server on `port`: its thread, or 0 when loopback or threads are unavailable.
+fn _tc_start(port) {
+    if (THREADS_CONCURRENT != 1) { return 0; }
+    if (_tc_trace == 0) {
+        _tc_trace = alloc(262144);
+        _tc_last = alloc(131072);
+        _tc_mtx = mutex_new();
+    }
+    store8(_tc_trace, 0);
+    store8(_tc_last, 0);
+    var lr_tag, lfd = tcp_socket();
+    if (is_err_result(lr_tag) == 1) { return 0; }
+    sock_reuse(lfd);
+    if (is_err_result(sock_bind(lfd, INADDR_LOOPBACK(), port)) == 1) { sock_close(lfd); return 0; }
+    if (is_err_result(sock_listen(lfd, 64)) == 1) { sock_close(lfd); return 0; }
+    _tc_lfd = lfd;
+    _tc_port = port;
+    atomic_store(&_tc_stop, 0);
+    atomic_store(&_tc_conns, 0);
+    return thread_create(&_tc_server, 0);
+}
+
+fn _tc_end_server(th) {
+    atomic_store(&_tc_stop, 1);
+    thread_join(th);
+    sock_close(_tc_lfd);
+    _tc_lfd = 0 - 1;
+    return 0;
+}
+
+# What the server saw since the last call is `want`.
+fn _tc_saw(want, msg) {
+    mutex_lock(_tc_mtx);
+    assert_streq(_tc_trace, want, msg);
+    store8(_tc_trace, 0);
+    mutex_unlock(_tc_mtx);
+    return 0;
+}
+
+# ================================================================
+# The request paths
+# ================================================================
+
+const _TC_KINDS = 5;
+
+fn _tc_kind(k) {
+    if (k == 0) { return "_opts"; }
+    if (k == 1) { return "_auto"; }
+    if (k == 2) { return "_auto with a pool"; }
+    if (k == 3) { return "_retry"; }
+    return "a download";
+}
+
+var _tc_pool = 0;
+
+fn _tc_sink(ctx, p, n) { return 1; }
+
+# One GET of `url` by kind `k` with the jar (0: none), following redirects: its error kind.
+fn _tc_get(k, jar, url, headers) {
+    var o = sandhi_http_options_new();
+    sandhi_http_options_follow_redirects(o, 1);
+    sandhi_http_options_total_ms(o, 5000);
+    sandhi_http_options_cookies(o, jar);
+    var a = default_alloc();
+    if (k == 4) { return sandhi_download_err(sandhi_http_download_sink_headers_a(a, url, &_tc_sink, 0, headers, o)); }
+    if (k == 0) { return sandhi_http_err_kind(sandhi_http_get_opts_a(a, url, headers, o)); }
+    if (k == 2) { sandhi_http_options_pool(o, _tc_pool); }
+    if (k == 3) {
+        var rt = sandhi_retry_new();
+        sandhi_retry_initial_backoff_ms(rt, 1);
+        return sandhi_http_err_kind(sandhi_http_get_retry_a(a, url, headers, o, rt));
+    }
+    return sandhi_http_err_kind(sandhi_http_get_auto_a(a, url, headers, o));
+}
+
+fn _tc_no_server() {
+    assert_skip("cookies over HTTP/1.1: loopback or threads are unavailable");
+    return 0;
+}
+
+# A login, a 302 that sets two cookies and the page behind it, by every verb.
+fn test_live_login() {
+    var k = 0;
+    while (k < _TC_KINDS) {
+        var th = _tc_start(24800 + k);
+        if (th == 0) { return _tc_no_server(); }
+        _tc_pool = sandhi_http_pool_new(4, 60000);
+        var jar = _tc_jar(0);
+        var w = _tc_kind(k);
+        assert_eq(_tc_get(k, jar, _tc_url("/login"), 0), SANDHI_OK, w);
+        _tc_saw("/login[] /home[step=2; sid=1] ", "what the redirect set goes with the next request");
+        _tc_get(k, jar, _tc_url("/home"), 0);
+        _tc_saw("/home[step=2; sid=1; seen=1] ", "and the page's own with the one after");
+        _tc_get(k, jar, _tc_url("/x"), 0);
+        _tc_saw("/x[sid=1; seen=1] ", "a path that one cookie is not for");
+        _tc_get(k, 0, _tc_url("/home"), 0);
+        _tc_saw("/home[] ", "no jar, no cookies");
+        # another host in the chain: nothing of the first goes there, and it has its own
+        _tc_get(k, jar, _tc_url("/away"), 0);
+        _tc_saw("/away[sid=1; seen=1] /there[] /back[sid=1; seen=1; h=127] ", "a chain over two hosts");
+        _tc_get(k, jar, _tc_at("http://localhost:", "/x"), 0);
+        _tc_saw("/x[l=local] ", "the other host got its own");
+        # a blocked host in the middle
+        sandhi_cookie_jar_remove(jar, 0);
+        sandhi_cookie_jar_rule(jar, SANDHI_COOKIE_BLOCK, "localhost");
+        _tc_get(k, jar, _tc_url("/away"), 0);
+        _tc_get(k, jar, _tc_at("http://localhost:", "/x"), 0);
+        _tc_saw("/away[] /there[] /back[h=127] /x[] ", "a blocked host sets nothing and gets nothing");
+        sandhi_cookie_jar_free(jar);
+        if (k == 2) { assert_eq(_tc_conns < 12, 1, "the pool is used"); }
+        sandhi_http_pool_free(_tc_pool);
+        _tc_end_server(th);
+        k = k + 1;
+    }
+    return 0;
+}
+
+# The caller's own Cookie goes out alone; what the answer sets is taken all the same. At another host it
+# is taken off, and the jar's goes again.
+fn test_live_own_cookie() {
+    var k = 0;
+    while (k < _TC_KINDS) {
+        var th = _tc_start(24806 + k);
+        if (th == 0) { return _tc_no_server(); }
+        _tc_pool = sandhi_http_pool_new(4, 60000);
+        var jar = _tc_jar(0);
+        var h = sandhi_headers_new();
+        sandhi_headers_add(h, "cookie", "mine=1");
+        sandhi_headers_add(h, "X-A", "b");
+        _tc_get(k, jar, _tc_url("/login"), 0);
+        _tc_saw("/login[] /home[step=2; sid=1] ", _tc_kind(k));
+        _tc_get(k, jar, _tc_url("/401"), h);
+        assert_eq(strstr(_tc_last, "\r\ncookie: mine=1\r\n") > 0, 1, "the caller's own goes out");
+        _tc_saw("/401[] ", "without the jar's");
+        _tc_get(k, jar, _tc_url("/x"), 0);
+        _tc_saw("/x[sid=1; seen=1; no=1] ", "what its answer set was taken, from a 401 too");
+        _tc_get(k, jar, _tc_url("/away"), h);
+        _tc_saw("/away[] /there[] /back[sid=1; seen=1; no=1; h=127] ", "behind another host the jar's goes");
+        assert_eq(sandhi_headers_count(h), 2, "the caller's headers are as they were");
+        assert_eq(_tc_count(jar), 6, "six cookies");
+        sandhi_cookie_jar_free(jar);
+        sandhi_http_pool_free(_tc_pool);
+        _tc_end_server(th);
+        k = k + 1;
+    }
+    return 0;
+}
+
+# What is refused as malformed sets nothing; a body that is cut later does not undo what its head set.
+fn test_live_answers() {
+    var k = 0;
+    while (k < _TC_KINDS) {
+        var th = _tc_start(24812 + k);
+        if (th == 0) { return _tc_no_server(); }
+        _tc_pool = sandhi_http_pool_new(4, 60000);
+        var jar = _tc_jar(0);
+        assert_eq(_tc_get(k, jar, _tc_url("/bad"), 0), SANDHI_ERR_PROTOCOL, _tc_kind(k));
+        assert_eq(_tc_count(jar), 0, "two lengths in one answer: nothing of it is taken");
+        var ek = _tc_get(k, jar, _tc_url("/cut"), 0);
+        assert_eq(ek, SANDHI_ERR_PROTOCOL, "a body that is cut");
+        if (k == 4) { assert_eq(_tc_count(jar), 1, "a download has read its head by then"); }
+        else { assert_eq(_tc_count(jar), 0, "a buffered answer is refused whole"); }
+        sandhi_cookie_jar_remove(jar, 0);
+        _tc_get(k, jar, _tc_url("/404"), 0);
+        assert_eq(_tc_count(jar), 1, "a 404 sets a cookie like any other answer");
+        sandhi_cookie_jar_remove(jar, 0);
+        _tc_saw(_tc_trace, "the requests of this row");
+        if (k == 3) {
+            _tc_get(k, jar, _tc_url("/flaky"), 0);
+            _tc_saw("/flaky[] /flaky[try=1] ", "every try asks the jar again");
+        }
+        sandhi_cookie_jar_free(jar);
+        sandhi_http_pool_free(_tc_pool);
+        _tc_end_server(th);
+        k = k + 1;
+    }
+    return 0;
+}
+
+# Without a jar, and with one that has nothing for the host, a request is what it was in 1.14.16; with
+# one the line stands behind the caller's headers.
+fn test_live_bytes() {
+    var th = _tc_start(24818);
+    if (th == 0) { return _tc_no_server(); }
+    var h = sandhi_headers_new();
+    sandhi_headers_add(h, "X-A", "b");
+    var jar = _tc_jar(0);
+    var head = _tc_join("GET /x HTTP/1.1\r\nHost: 127.0.0.1:24818\r\nUser-Agent: sandhi/", sandhi_version(),
+      "\r\nAccept-Encoding: identity\r\nTE: trailers\r\nX-A: b\r\n");
+    var was = _tc_join(head, "Connection: close, TE\r\n\r\n", "");
+    _tc_get(0, 0, _tc_url("/x"), h);
+    assert_streq(_tc_last, was, "no jar");
+    _tc_get(0, jar, _tc_url("/x"), h);
+    assert_streq(_tc_last, was, "an empty one");
+    _tc_take(jar, _tc_url("/"), "a=1");
+    _tc_get(0, jar, _tc_url("/x"), h);
+    assert_streq(_tc_last, _tc_join(head, "Cookie: a=1\r\nConnection: close, TE\r\n\r\n", ""), "one with a cookie");
+    var post = sandhi_http_options_new();
+    sandhi_http_options_cookies(post, jar);
+    sandhi_http_post_opts(_tc_url("/x"), 0, "body", 4, post);
+    assert_eq(strstr(_tc_last, "\r\nCookie: a=1\r\n") > 0 && strstr(_tc_last, "\r\n\r\nbody") > 0, 1, "and a POST");
+    sandhi_cookie_jar_free(jar);
+    _tc_end_server(th);
+    return 0;
+}
+
+# The page's site is judged on each hop, by the hop's own method.
+fn test_live_site() {
+    var th = _tc_start(24819);
+    if (th == 0) { return _tc_no_server(); }
+    var jar = _tc_jar(0);
+    _tc_take(jar, _tc_url("/"), "u=1");
+    _tc_take(jar, _tc_url("/"), "s=1; SameSite=Strict");
+    _tc_take(jar, _tc_at("http://localhost:", "/"), "o=1");
+    var o = sandhi_http_options_new();
+    sandhi_http_options_follow_redirects(o, 1);
+    sandhi_http_options_cookies(o, jar);
+    sandhi_http_options_cookie_site(o, _tc_url("/page"));
+    sandhi_http_get_opts(_tc_url("/away"), 0, o);
+    _tc_saw("/away[u=1; s=1] /there[] /back[u=1; s=1; h=127] ", "part of a page: the other host is another site");
+    assert_eq(_tc_count(jar), 4, "and sets nothing");
+    sandhi_http_options_cookie_page_load(o, 1);
+    sandhi_http_get_opts(_tc_url("/away"), 0, o);
+    _tc_saw("/away[u=1; s=1; h=127] /there[o=1] /back[u=1; s=1; h=127] ", "a page that is loaded");
+    sandhi_http_options_cookie_site(o, "https://news.org/");
+    sandhi_http_post_opts(_tc_url("/away"), 0, "x", 1, o);
+    _tc_saw("/away[] /there[] /back[] ", "a POST from another site's page, by a 302 again a POST");
+    sandhi_http_options_post_redirect_get(o, 1);
+    sandhi_http_post_opts(_tc_url("/away"), 0, "x", 1, o);
+    _tc_saw("/away[] /there[o=1; l=local] /back[u=1; h=127] ", "once it is a GET, Lax goes and Strict does not");
+    sandhi_cookie_jar_free(jar);
+    _tc_end_server(th);
+    return 0;
+}
+
+# A line that does not fit in the request's memory: INTERNAL, and nothing is sent.
+fn test_live_no_memory() {
+    var th = _tc_start(24820);
+    if (th == 0) { return _tc_no_server(); }
+    var jar = _tc_jar(0);
+    sandhi_cookie_jar_set(jar, SANDHI_COOKIE_OPT_MAX_BYTES, 65536);
+    sandhi_cookie_jar_set(jar, SANDHI_COOKIE_OPT_SEND_BYTES, 65536);
+    _tc_take(jar, _tc_url("/"), _tc_join("a=", _tc_rep(97, 60000), ""));
+    var o = sandhi_http_options_new();
+    sandhi_http_options_max_response_bytes(o, 1000);
+    sandhi_http_options_cookies(o, jar);
+    var u = _tc_url("/x");
+    var k = 0;
+    while (k < 2) {
+        var a = arena_allocator(32768);
+        var r = 0;
+        if (k == 0) { r = sandhi_http_get_opts_a(a, u, 0, o); }
+        else { r = sandhi_http_get_auto_a(a, u, 0, o); }
+        assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_INTERNAL, "no room for the line");
+        assert_streq(sandhi_http_url(r), u, "the answer says where");
+        k = k + 1;
+    }
+    var d = arena_allocator(32768);
+    assert_eq(sandhi_download_err(sandhi_http_download_sink_a(d, u, &_tc_sink, 0, o)), SANDHI_ERR_INTERNAL, "a download");
+    var s = arena_allocator(32768);
+    assert_eq(sandhi_stream_err(sandhi_http_stream_opts_a(s, u, "GET", 0, 0, 0, &_tc_event, 0, o)), SANDHI_ERR_INTERNAL, "a stream");
+    _tc_saw("", "nothing was sent");
+    sandhi_http_options_cookies(o, 0);
+    sandhi_http_get_opts_a(arena_allocator(32768), u, 0, o);
+    _tc_saw("/x[] ", "the same memory is enough without the jar");
+    # the copy of the headers, refused at every size that does not hold it
+    var h = sandhi_headers_new();
+    var i = 0;
+    while (i < 20) {
+        sandhi_headers_add(h, "X-A", "b");
+        i = i + 1;
+    }
+    sandhi_cookie_jar_remove(jar, 0);
+    _tc_take(jar, u, "a=1");
+    sandhi_http_options_cookies(o, jar);
+    var bad = 0;
+    var fits = 0;
+    var size = 16;
+    while (size < 2048) {
+        var out[8];
+        var ok = _sandhi_http_cookies_out_a(arena_allocator(size), o, "GET", u, h, &out);
+        if (ok == 0 && fits == 1) { bad = bad + 1; }
+        if (ok == 1) {
+            fits = 1;
+            if (sandhi_headers_count(load64(&out)) != 21 || sandhi_headers_has(load64(&out), "Cookie") != 1) { bad = bad + 1; }
+        }
+        size = size + 16;
+    }
+    assert_eq(bad, 0, "the headers go out whole with the line, or not at all");
+    assert_eq(fits, 1, "and they fit in the end");
+    sandhi_cookie_jar_free(jar);
+    _tc_end_server(th);
+    return 0;
+}
+
+# ================================================================
+# Streams and RPC
+# ================================================================
+
+var _tc_events = 0;
+var _tc_stream_jar = 0;
+
+fn _tc_event(ctx, ev) {
+    _tc_events = _tc_events + 1;
+    if (_tc_events == 1) {
+        _tc_get(0, _tc_stream_jar, _tc_url("/x"), 0);
+        atomic_store(&_tc_hold, 0);
+    }
+    return 1;
+}
+
+# What a stream's answer sets goes with another request while the stream still runs.
+fn test_live_stream() {
+    var th = _tc_start(24821);
+    if (th == 0) { return _tc_no_server(); }
+    var jar = _tc_jar(0);
+    _tc_stream_jar = jar;
+    _tc_take(jar, _tc_url("/"), "a=1");
+    var o = sandhi_http_options_new();
+    sandhi_http_options_cookies(o, jar);
+    sandhi_http_options_total_ms(o, 5000);
+    var k = 0;
+    while (k < 2) {
+        var pool = 0;
+        if (k == 1) {
+            pool = sandhi_http_pool_new(4, 60000);
+            sandhi_http_options_pool(o, pool);
+        }
+        _tc_events = 0;
+        atomic_store(&_tc_hold, 1);
+        var r = sandhi_http_stream_opts(_tc_url("/events"), "GET", 0, 0, 0, &_tc_event, 0, o);
+        assert_eq(sandhi_stream_err(r), SANDHI_OK, "a stream");
+        assert_eq(_tc_events, 2, "two events");
+        if (k == 0) { _tc_saw("/events[a=1] /x[a=1; s=1] ", "its cookie went while it ran"); }
+        else { _tc_saw("/events[a=1; s=1] /x[a=1; s=1] ", "and on a pool"); }
+        r = sandhi_http_stream_opts(_tc_url("/404"), "GET", 0, 0, 0, &_tc_event, 0, o);
+        assert_eq(sandhi_stream_err(r), SANDHI_ERR_REMOTE, "one that gets a 404");
+        _tc_saw("/404[a=1; s=1] ", "asked with the jar");
+        assert_eq(_tc_count(jar), 3, "and its cookie is taken");
+        _tc_take(jar, _tc_url("/"), "gone=; Max-Age=0");
+        if (pool != 0) { sandhi_http_pool_free(pool); }
+        k = k + 1;
+    }
+    sandhi_cookie_jar_free(jar);
+    _tc_end_server(th);
+    return 0;
+}
+
+fn test_live_rpc() {
+    var th = _tc_start(24822);
+    if (th == 0) { return _tc_no_server(); }
+    var jar = _tc_jar(0);
+    var o = sandhi_http_options_new();
+    sandhi_http_options_cookies(o, jar);
+    sandhi_http_options_total_ms(o, 5000);
+    sandhi_rpc_set_default_options(_tc_url(""), o);
+    sandhi_rpc_mcp_call(_tc_url("/rpc"), "ping", "{}");
+    sandhi_rpc_mcp_call(_tc_url("/rpc"), "ping", "{}");
+    sandhi_rpc_mcp_stream(_tc_url("/rpc"), "ping", "{}", &_tc_event, 0);
+    _tc_saw("/rpc[] /rpc[rpc=1] /rpc[rpc=1] ", "calls through registered options");
+    sandhi_rpc_set_default_options(_tc_url(""), 0);
+    sandhi_rpc_mcp_call(_tc_url("/rpc"), "ping", "{}");
+    _tc_saw("/rpc[] ", "and without them");
+    sandhi_cookie_jar_free(jar);
+    _tc_end_server(th);
+    return 0;
+}
+
+# ================================================================
+# The key of a TLS session
+# ================================================================
+
+# The digest that a dispatch with `headers` and the jar keys a TLS session by.
+fn _tc_key(jar, headers) {
+    var ctx = _sandhi_reqctx_new_a(default_alloc());
+    var o = sandhi_http_options_new();
+    sandhi_http_options_cookies(o, jar);
+    store64(ctx + SANDHI_REQCTX_OFF_CRED_DIGEST, _sandhi_compute_cred_digest(headers));
+    _sandhi_http_jar_key(ctx, o);
+    return load64(ctx + SANDHI_REQCTX_OFF_CRED_DIGEST);
+}
+
+fn test_tls_key() {
+    var h = sandhi_headers_new();
+    sandhi_headers_add(h, "Authorization", "Bearer x");
+    var j1 = _tc_jar(0);
+    var j2 = _tc_jar(0);
+    var k1 = _tc_key(j1, 0);
+    assert_eq(_tc_key(0, 0), 0, "no credentials and no jar: the key that it always was");
+    assert_eq(_tc_key(0, h), _sandhi_compute_cred_digest(h), "nor does a caller without a jar see a change");
+    assert_neq(k1, 0, "a jar has a key of its own");
+    _tc_take(j1, "https://example.com/", "a=1");
+    assert_eq(_tc_key(j1, 0), k1, "which a new cookie does not change");
+    assert_neq(_tc_key(j2, 0), k1, "another jar has another");
+    assert_neq(_tc_key(j1, h), k1, "and credentials of the caller count beside it");
+    assert_neq(_tc_key(j2, h), _tc_key(j1, h), "in each jar");
+    sandhi_cookie_jar_free(j1);
+    sandhi_cookie_jar_free(j2);
+    return 0;
+}
+
+# The key is used on every path: a session that is stored under it is found by the next request, though the line
+# has changed, and by no request of another jar or without one. The handshake itself fails here: the server
+# speaks no TLS, and the session is asked for before it. 1.14.16 keys by the text of Cookie.
+fn _tc_hits(k, jar, url) {
+    sandhi_session_cache_reset_stats();
+    _tc_get(k, jar, url, 0);
+    return sandhi_session_cache_hit_count();
+}
+
+fn test_live_tls_key() {
+    if (tls_available() == 0) {
+        assert_skip("the key of a TLS session: TLS is unavailable");
+        return 0;
+    }
+    var th = _tc_start(24823);
+    if (th == 0) { return _tc_no_server(); }
+    var was = sandhi_session_cache_enabled();
+    sandhi_session_cache_enable(1);
+    var j1 = _tc_jar(0);
+    var j2 = _tc_jar(0);
+    var url = _tc_at("https://127.0.0.1:", "/x");
+    var k = 0;
+    while (k < _TC_KINDS) {
+        _tc_pool = sandhi_http_pool_new(4, 60000);
+        sandhi_cookie_jar_remove(j1, 0);
+        # The cache keys by the hook of the open as well, which is that of the ALPN offer here.
+        var ctx = _sandhi_reqctx_new_a(default_alloc());
+        var hook[8];
+        var fake[16];
+        _sandhi_alpn_hook_ctx_a(default_alloc(), ctx, &hook);
+        sandhi_session_cache_store("127.0.0.1", load64(&hook), _tc_key(j1, 0), &fake);
+        _sandhi_reqctx_set_alpn_h2(ctx, 1);
+        _sandhi_alpn_hook_ctx_a(default_alloc(), ctx, &hook);
+        sandhi_session_cache_store("127.0.0.1", load64(&hook), _tc_key(j1, 0), &fake);
+        _tc_take(j1, url, "a=1; Path=/");
+        assert_gt(_tc_hits(k, j1, url), 0, _tc_kind(k));
+        _tc_take(j1, url, "a=2; Path=/");
+        assert_gt(_tc_hits(k, j1, url), 0, "again after the cookie has changed");
+        assert_gt(_tc_hits(k, j1, _tc_url("/to-tls")), 0, "and behind a redirect, which makes the key anew");
+        assert_eq(_tc_hits(k, j2, url), 0, "another jar does not find it");
+        assert_eq(_tc_hits(k, 0, url), 0, "nor does a request without one");
+        sandhi_http_pool_free(_tc_pool);
+        k = k + 1;
+    }
+    sandhi_session_cache_enable(was);
+    sandhi_cookie_jar_free(j1);
+    sandhi_cookie_jar_free(j2);
+    _tc_end_server(th);
+    return 0;
+}
+
 fn main() {
     alloc_init();
     fl_init();
@@ -2000,6 +2611,20 @@ fn main() {
     test_no_jar();
     test_outlives_a_reset();
     test_threads();
+
+    test_group("cookie/requests");
+    test_live_login();
+    test_live_own_cookie();
+    test_live_answers();
+    test_live_bytes();
+    test_live_site();
+    test_live_no_memory();
+    test_live_stream();
+    test_live_rpc();
+
+    test_group("cookie/tls_key");
+    test_tls_key();
+    test_live_tls_key();
 
     return assert_summary();
 }

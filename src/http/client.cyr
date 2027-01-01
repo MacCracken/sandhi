@@ -1759,6 +1759,65 @@ fn _sandhi_http_hop_headers_ok_a(a, ctx, u, next, h, out_cell): bool {
     return ok == 1;
 }
 
+# ================================================================
+# Cookies (1.15.0)
+# ================================================================
+#
+# The jar is cookie.cyr. Nothing here names a function of it: `sandhi_cookie_jar_new` sets these
+# three words, so a program without a jar has none of it (pool.cyr takes the h2 glue the same way,
+# docs/architecture/002).
+var _sandhi_cookie_out_fp = 0;     # fn(a, jar, method, url, opts, out) -> 1, or 0 without memory
+var _sandhi_cookie_in_fp = 0;      # fn(jar, url, headers, opts)
+var _sandhi_cookie_id_fp = 0;      # fn(jar) -> the jar's number, 0 for none
+
+# The header block that a request of `method` to `url` goes out with, at the word `out_cell`: `h`
+# itself, or a new one in `a` that shares its entries and has the jar's Cookie behind them. 1, or
+# 0 when it does not fit in `a`; then nothing may be sent, for a request without its session
+# would be another one. `h` is never written, so no cookie of the jar is carried to another host;
+# a Cookie of the caller's own in it keeps the jar's out.
+fn _sandhi_http_cookies_out_a(a, opts, method, url, h, out_cell): bool {
+    store64(out_cell, h);
+    var jar = _sandhi_http_opt_jar(opts);
+    if (jar == 0 || _sandhi_cookie_out_fp == 0 || sandhi_headers_has(h, "Cookie") == 1) { return true; }
+    var line[8];
+    if (fncall6(_sandhi_cookie_out_fp, a, jar, method, url, opts, &line) == 0) { return false; }
+    if (load64(&line) == 0) { return true; }
+    var hs = sandhi_headers_new_a(a);
+    if (hs == 0) { return false; }
+    var n = sandhi_headers_count(h);
+    var i = 0;
+    while (i < n) {
+        if (vec_push_a(a, hs, vec_get(h, i)) < 0) { return false; }
+        i = i + 1;
+    }
+    if (_sandhi_hdr_push_entry_a(a, hs, "Cookie", load64(&line)) != 0) { return false; }
+    store64(out_cell, hs);
+    return true;
+}
+
+# Give the jar the header block of an answer from `url`.
+fn _sandhi_http_cookies_in(opts, url, headers): i64 {
+    var jar = _sandhi_http_opt_jar(opts);
+    if (jar == 0 || headers == 0 || _sandhi_cookie_in_fp == 0) { return 0; }
+    return fncall4(_sandhi_cookie_in_fp, jar, url, headers, opts);
+}
+
+# Put the jar's number into the credential digest of `ctx`, which was just made of the caller's
+# headers. The line of a jar is another one at every path and after every answer, and a key made of
+# it would find no TLS session again; with the number a session is taken up within a jar, and
+# two jars never share one, by which a server could tell that they are one person.
+fn _sandhi_http_jar_key(ctx, opts): i64 {
+    var jar = _sandhi_http_opt_jar(opts);
+    if (ctx == 0 || jar == 0 || _sandhi_cookie_id_fp == 0) { return 0; }
+    var id = fncall1(_sandhi_cookie_id_fp, jar);
+    if (id == 0) { return 0; }
+    var h = load64(ctx + SANDHI_REQCTX_OFF_CRED_DIGEST);
+    if (h == 0) { h = 0xCBF29CE484222325; }
+    h = _sandhi_fnv1a_mix(h, "J:");
+    store64(ctx + SANDHI_REQCTX_OFF_CRED_DIGEST, (h ^ id) * 0x100000001B3);
+    return 0;
+}
+
 # The request a redirect follower sends next, in a cell of _SANDHI_HOP_SIZE
 # bytes, the caller's. 1.15.0
 const _SANDHI_HOP_METHOD   = 0;
@@ -1836,9 +1895,10 @@ fn _sandhi_hop_next_a(a, hop, status, rh): i64 {
     if (_sandhi_http_hop_headers_ok_a(a, load64(hop + _SANDHI_HOP_CTX), u, next, h, &h) == 0) {
         return 0 - SANDHI_ERR_INTERNAL;
     }
+    var opts = load64(hop + _SANDHI_HOP_OPTS);
+    _sandhi_http_jar_key(load64(hop + _SANDHI_HOP_CTX), opts);
     var was = load64(hop + _SANDHI_HOP_METHOD);
     var m = _sandhi_redirect_method(status, was);
-    var opts = load64(hop + _SANDHI_HOP_OPTS);
     if (opts != 0 && load64(opts + SANDHI_HTTP_OPT_OFF_POST_GET) == 1) {
         if ((status == 301 || status == 302) && streq(was, "POST") == 1) { m = "GET"; }
         if (streq(was, m) != 1 && _sandhi_strip_body_headers_ok_a(a, h, &h) == 0) {
@@ -1856,12 +1916,23 @@ fn _sandhi_hop_next_a(a, hop, status, rh): i64 {
     return 1;
 }
 
+# The headers that the request in `hop` goes out with, at the word `out_cell`: its own and the
+# jar's Cookie for its address. 1, or 0 when they do not fit in `a`.
+fn _sandhi_hop_send_a(a, hop, out_cell): bool {
+    return _sandhi_http_cookies_out_a(a, load64(hop + _SANDHI_HOP_OPTS), load64(hop + _SANDHI_HOP_METHOD),
+      load64(hop + _SANDHI_HOP_URL), load64(hop + _SANDHI_HOP_HEADERS), out_cell);
+}
+
 # `_sandhi_hop_next_a` after the response `r` (0 when memory ran out): 1 when the
 # follower sends the request in `hop`, 0 when it returns `r`, which then has its
 # address, its body unpacked when the options name a function for it, and the kind
-# that says why when the chain ended early.
+# that says why when the chain ended early. The jar takes what every answer sets, before
+# the next request is made; one that was refused as malformed sets nothing.
 fn _sandhi_hop_after_a(a, hop, r): i64 {
     var u = load64(hop + _SANDHI_HOP_URL);
+    if (sandhi_http_err_kind(r) == SANDHI_OK) {
+        _sandhi_http_cookies_in(load64(hop + _SANDHI_HOP_OPTS), u, sandhi_http_headers(r));
+    }
     var v = _sandhi_hop_next_a(a, hop, sandhi_http_status(r), sandhi_http_headers(r));
     if (v == 1) { return 1; }
     if (v < 0) { store64(r + SANDHI_RESP_OFF_ERR_KIND, 0 - v); }
@@ -1880,9 +1951,14 @@ fn _sandhi_http_follow_a(a, method, url, headers, body, body_len, max_hops,
         return _sandhi_resp_err_a(a, SANDHI_ERR_INTERNAL);
     }
     loop {
-        var r = _sandhi_http_do_a(a, load64(&hop + _SANDHI_HOP_METHOD), load64(&hop + _SANDHI_HOP_URL),
-          load64(&hop + _SANDHI_HOP_HEADERS), load64(&hop + _SANDHI_HOP_BODY),
-          load64(&hop + _SANDHI_HOP_BODY_LEN), max_bytes, connect_ms, read_ms, write_ms, total_ms, pool, ctx);
+        var hs[8];
+        var r = 0;
+        if (_sandhi_hop_send_a(a, &hop, &hs) == 0) { r = _sandhi_resp_err_a(a, SANDHI_ERR_INTERNAL); }
+        else {
+            r = _sandhi_http_do_a(a, load64(&hop + _SANDHI_HOP_METHOD), load64(&hop + _SANDHI_HOP_URL),
+              load64(&hs), load64(&hop + _SANDHI_HOP_BODY),
+              load64(&hop + _SANDHI_HOP_BODY_LEN), max_bytes, connect_ms, read_ms, write_ms, total_ms, pool, ctx);
+        }
         if (_sandhi_hop_after_a(a, &hop, r) == 0) { return r; }
     }
     return 0;
@@ -1939,6 +2015,7 @@ fn _sandhi_http_dispatch_stop_a(a, method, url, headers, body, body_len, opts, s
     store64(ctx + SANDHI_REQCTX_OFF_LAST_ERR, SANDHI_CONN_OPEN_OK);
     store64(ctx + SANDHI_REQCTX_OFF_SSE_STOP, stop);
     store64(ctx + SANDHI_REQCTX_OFF_OPTS, opts);
+    _sandhi_http_jar_key(ctx, opts);
     return _sandhi_http_follow_a(a, method, url, headers, body, body_len, _sandhi_http_options_hops_left(opts),
       max_bytes, connect_ms, read_ms, write_ms, total_ms, pool, ctx);
 }

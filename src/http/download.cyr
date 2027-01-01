@@ -192,7 +192,10 @@ fn _sandhi_dl_open_drain_a(a, url, headers, opts): i64 {
 
     var deadline_ms = _sandhi_stream_deadline(opts);
     store64(hop + SANDHI_DL_HOP_DEADLINE, deadline_ms);
-    var req = _sandhi_stream_build_req_a(a, u, "GET", headers, 0, 0);
+    # 1.15.0 — with the jar's Cookie; the connection is opened under the caller's own headers.
+    var hs[8];
+    if (_sandhi_http_cookies_out_a(a, opts, "GET", url, headers, &hs) == 0) { return hop; }
+    var req = _sandhi_stream_build_req_a(a, u, "GET", load64(&hs), 0, 0);
     if (req == 0) { return hop; }
 
     # TLS policy — the same pre/post-open bracketing as the stream path.
@@ -477,8 +480,9 @@ fn _sandhi_dl_stream_body_a(a, hop, cb, ctx, opts): i64 {
 # these public entries withheld it.
 #
 # Redirects are followed by the rules of the buffered client
-# (`_sandhi_hop_next_a`). Each hop's working memory is given back when the hop is
-# done (1.14.1). `max_hops` <= 0 follows none (1.14.1; it meant 10, S6-19).
+# (`_sandhi_hop_next_a`), and a cookie jar in `opts` is used on each hop as there; what an
+# answer sets is taken once its head is read, also when the body is cut later. Each hop's working
+# memory is given back when the hop is done (1.14.1). `max_hops` <= 0 follows none (1.14.1; it meant 10, S6-19).
 fn sandhi_http_download_sink_headers_a(a, url, cb, ctx, headers, opts): i64 {
     # The result of a chain that ends with no body to stream, taken before anything is sent,
     # so that one which memory ends still says where (1.15.0).
@@ -499,6 +503,7 @@ fn sandhi_http_download_sink_headers_a(a, url, cb, ctx, headers, opts): i64 {
             return _sandhi_resp_set_tls(res, hop + SANDHI_DL_HOP_TLS_WHY);
         }
         var status = load64(hop + SANDHI_DL_HOP_STATUS);
+        _sandhi_http_cookies_in(opts, u, load64(hop + SANDHI_DL_HOP_HEADERS));
         var v = _sandhi_hop_next_a(a, &nx, status, load64(hop + SANDHI_DL_HOP_HEADERS));
         var out = 0;
         if (v == 0) { out = _sandhi_dl_stream_body_a(a, hop, cb, ctx, opts); }

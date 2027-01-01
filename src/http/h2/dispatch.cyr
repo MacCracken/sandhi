@@ -763,9 +763,14 @@ fn _sandhi_http_auto_follow_a(a, method, url, user_headers, body, body_len, opts
         return _sandhi_resp_err_a(a, SANDHI_ERR_INTERNAL);
     }
     loop {
-        var r = _sandhi_http_auto_once_a(a, load64(&hop + _SANDHI_HOP_METHOD), load64(&hop + _SANDHI_HOP_URL),
-          load64(&hop + _SANDHI_HOP_HEADERS), load64(&hop + _SANDHI_HOP_BODY),
-          load64(&hop + _SANDHI_HOP_BODY_LEN), opts, seed);
+        var hs[8];
+        var r = 0;
+        if (_sandhi_hop_send_a(a, &hop, &hs) == 0) { r = _sandhi_resp_err_a(a, SANDHI_ERR_INTERNAL); }
+        else {
+            r = _sandhi_http_auto_once_a(a, load64(&hop + _SANDHI_HOP_METHOD), load64(&hop + _SANDHI_HOP_URL),
+              load64(&hs), load64(&hop + _SANDHI_HOP_BODY),
+              load64(&hop + _SANDHI_HOP_BODY_LEN), opts, seed);
+        }
         if (_sandhi_hop_after_a(a, &hop, r) == 0) { return r; }
     }
     return 0;
@@ -796,6 +801,7 @@ fn sandhi_http_request_auto_a(a, method, url, user_headers, body, body_len, opts
     if (seed == 0) { return _sandhi_resp_err_a(a, SANDHI_ERR_INTERNAL); }
     store64(seed + SANDHI_REQCTX_OFF_ALLOW_0RTT, sandhi_http_options_get_allow_0rtt(opts));
     store64(seed + SANDHI_REQCTX_OFF_CRED_DIGEST, _sandhi_compute_cred_digest(user_headers));
+    _sandhi_http_jar_key(seed, opts);                                   # 1.15.0
     return _sandhi_http_auto_follow_a(a, method, url, user_headers, body, body_len, opts,
       _sandhi_http_options_hops_left(opts), seed);
 }

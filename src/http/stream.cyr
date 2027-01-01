@@ -665,6 +665,7 @@ fn _sandhi_stream_open_a(a, u, method, req, headers, opts, deadline_ms, err_cell
     var rc = _sandhi_reqctx_new_a(a);
     if (rc == 0) { return 0; }
     store64(rc + SANDHI_REQCTX_OFF_CRED_DIGEST, _sandhi_compute_cred_digest(headers));
+    _sandhi_http_jar_key(rc, opts);
     var has_policy = 0;
     var policy = sandhi_http_options_get_tls_policy(opts);
     if (policy != 0 && sandhi_url_scheme(u) == SANDHI_URL_HTTPS) {
@@ -716,7 +717,9 @@ fn _sandhi_stream_opts_mode_a(a, url, method, user_headers, body, body_len, cb, 
     # "individual event timing": one deadline for the open and every read.
     var deadline_ms = _sandhi_stream_deadline(opts);
     var hs = _sandhi_stream_req_headers_a(a, user_headers);
-    if (hs == 0) { return _sandhi_stream_result_a(a, 0, 0, SANDHI_ERR_INTERNAL, 0); }
+    if (hs == 0 || _sandhi_http_cookies_out_a(a, opts, method, url, hs, &hs) == 0) {
+        return _sandhi_stream_result_a(a, 0, 0, SANDHI_ERR_INTERNAL, 0);
+    }
     var host = sandhi_url_host(u);
     var port = sandhi_url_port(u);
     var tls = 0;
@@ -739,7 +742,8 @@ fn _sandhi_stream_opts_mode_a(a, url, method, user_headers, body, body_len, cb, 
         _sandhi_conn_set_rw_ms(conn, sandhi_http_options_get_read_ms(opts), sandhi_http_options_get_write_ms(opts));
     }
     var cap = sandhi_http_options_bytes(opts);
-    var leg[96];
+    var leg[104];
+    store64(&leg + _SANDHI_LEG_URL, url);
     var got = 0;
     loop {
         if (conn == 0) {
@@ -786,7 +790,8 @@ fn _sandhi_stream_run_a(a, conn, req, body, body_len, cb, ctx, cap, deadline_ms,
 
 # The same in stream mode `mode` (`_sandhi_stream_opts_mode_a`). 1.14.1
 fn _sandhi_stream_run_mode_a(a, conn, req, body, body_len, cb, ctx, cap, deadline_ms, opts, mode): i64 {
-    var leg[96];
+    var leg[104];
+    store64(&leg + _SANDHI_LEG_URL, 0);
     _sandhi_stream_leg_a(a, conn, req, body, body_len, cb, ctx, cap, deadline_ms, opts, mode, 0, &leg);
     sandhi_conn_close(conn);
     return _sandhi_stream_leg_result_a(a, &leg);
@@ -804,12 +809,13 @@ const _SANDHI_LEG_IO      = 48;   # what the last read of the head, or a failed 
 const _SANDHI_LEG_CLOSE   = 56;   # 1 when the conn must not carry another request
 const _SANDHI_LEG_HEAD    = 64;   # 1 when the request is a HEAD
 const _SANDHI_LEG_TLS_WHY = 72;   # conn.cyr's three words
-const _SANDHI_LEG_SIZE    = 96;
+const _SANDHI_LEG_URL     = 96;   # the address, whose cookies the answer sets, or 0: no jar is given them
+const _SANDHI_LEG_SIZE    = 104;
 
-# A new leg in the cell `leg`: nothing written or read, the conn to be closed.
+# A new leg in the cell `leg`: nothing written or read, the conn to be closed. The caller's URL word stays.
 fn _sandhi_stream_leg_init(leg): i64 {
     var i = 0;
-    while (i < _SANDHI_LEG_SIZE) { store64(leg + i, 0); i = i + 8; }
+    while (i < _SANDHI_LEG_URL) { store64(leg + i, 0); i = i + 8; }
     store64(leg + _SANDHI_LEG_ERR, SANDHI_ERR_INTERNAL);
     store64(leg + _SANDHI_LEG_IO, 0 - _SANDHI_RECV_OOM);
     store64(leg + _SANDHI_LEG_CLOSE, 1);
@@ -1125,6 +1131,11 @@ fn _sandhi_strm_head_a(a, st, deadline_ms, opts): i64 {
     var hd[24];
     var status = _sandhi_stream_parse_head_a(a, _sandhi_sb_ptr(body), he, &hd);
     if (status < 0) { return status; }
+    # 1.15.0 — what the answer sets is the jar's from here on: a stream may run for hours.
+    if (load64(st + _SANDHI_STRM_LEG) != 0) {
+        var url = load64(load64(st + _SANDHI_STRM_LEG) + _SANDHI_LEG_URL);
+        if (url != 0) { _sandhi_http_cookies_in(opts, url, load64(&hd)); }
+    }
     if (load64(st + _SANDHI_STRM_MODE) == _SANDHI_STREAM_JSON_OK && status >= 200 && status < 300
       && _sandhi_stream_is_json(load64(&hd)) == 1) {
         store64(st + _SANDHI_STRM_MODE, _SANDHI_STREAM_JSON_BODY);
@@ -1203,7 +1214,8 @@ fn _sandhi_stream_read_loop_a(a, conn, cb, ctx, cap, deadline_ms, opts): i64 {
 # _SANDHI_STREAM_JSON_OK a 2xx application/json body that ends cleanly is
 # handed to `cb` as one event once it has ended. 1.14.1
 fn _sandhi_stream_read_loop_mode_a(a, conn, cb, ctx, cap, deadline_ms, opts, mode): i64 {
-    var leg[96];
+    var leg[104];
+    store64(&leg + _SANDHI_LEG_URL, 0);
     _sandhi_stream_leg_init(&leg);
     _sandhi_stream_read_leg_a(a, conn, cb, ctx, cap, deadline_ms, opts, mode, 0, &leg);
     return _sandhi_stream_leg_result_a(a, &leg);
