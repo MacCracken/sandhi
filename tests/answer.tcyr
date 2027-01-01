@@ -902,6 +902,7 @@ fn test_post_after_a_redirect_oom() {
 # all that follow. 0 to 255: read the ClientHello, send that alert, close. Else:
 const _TA_S_CUT  = 1000;    # read the ClientHello and close
 const _TA_S_MUTE = 1001;    # read the ClientHello and say nothing until the client is done
+const _TA_S_LATE = 1002;    # read the ClientHello and send protocol_version 700 ms later
 const _TA_S_12   = 1012;    # a TLS server that speaks 1.2 alone
 const _TA_S_13   = 1013;    # one that speaks 1.3 and 1.2, as cyrius's does by itself
 const _TA_S_CERT = 1020;    # as that one, and it asks for a client certificate that nobody has
@@ -997,7 +998,12 @@ fn _ta_srv_hook(mode, handle) {
 
 # Serve requests on `c` over TLS until one says `Connection: close` or the client goes.
 # "/down" is a 302 to http, "/three" three bytes that are packed by a coding.
-fn _ta_serve_tls(c, mode) {
+# `arg` is the socket times 10,000 and the script's word. On a thread of its own, so that a
+# conn that waits in a pool does not hold the next one up.
+fn _ta_serve_tls(arg) {
+    var c = arg / 10000;
+    var mode = arg % 10000;
+    var buf = fl_alloc(16384);
     _sandhi_conn_set_timeout_ms(c, 3000, _SANDHI_SO_RCVTIMEO);
     _sandhi_conn_set_timeout_ms(c, 3000, _SANDHI_SO_SNDTIMEO);
     var creds[32];
@@ -1006,16 +1012,20 @@ fn _ta_serve_tls(c, mode) {
     store64(&creds + 16, _ta_key);
     store64(&creds + 24, _ta_key_len);
     var t = tls_accept_alloc(c, &creds, &_ta_srv_hook, mode);
-    if (t == 0) { return 0; }
+    if (t == 0) {
+        sock_close(c);
+        fl_free(buf);
+        return 0;
+    }
     var more = tls_accept_complete(t);
     while (more == 1) {
         var have = 0;
-        store8(_ta_tbuf, 0);
-        while (strstr(_ta_tbuf, "\r\n\r\n") < 0) {
-            var n = tls_read(t, _ta_tbuf + have, 16000 - have);
+        store8(buf, 0);
+        while (strstr(buf, "\r\n\r\n") < 0) {
+            var n = tls_read(t, buf + have, 16000 - have);
             if (n <= 0) { more = 0; break; }
             have = have + n;
-            store8(_ta_tbuf + have, 0);
+            store8(buf + have, 0);
         }
         if (more == 1 && mode >= _TA_S_BAD) {
             var half = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n0123456789";
@@ -1032,24 +1042,28 @@ fn _ta_serve_tls(c, mode) {
         }
         if (more == 1) {
             var a = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
-            if (strstr(_ta_tbuf, " /down ") >= 0) {
+            if (strstr(buf, " /down ") >= 0) {
                 a = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1/x\r\nContent-Length: 0\r\n\r\n";
             }
-            if (strstr(_ta_tbuf, " /event ") >= 0) { a = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\ndata: a\n\n"; }
+            if (strstr(buf, " /event ") >= 0) { a = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\ndata: a\n\n"; }
             tls_write(t, a, strlen(a));
-            if (strstr(_ta_tbuf, "Connection: close") >= 0) { more = 0; }
+            if (strstr(buf, "Connection: close") >= 0) { more = 0; }
         }
     }
     # Let what the client still sends come in, so that the close is no reset.
     while (fd_wait_ready(c, 0, 50) == 1) {
-        var rt, rn = sock_recv(c, _ta_tbuf, 16384);
+        var rt, rn = sock_recv(c, buf, 16384);
         if (is_err_result(rt) == 1 || rn <= 0) { break; }
     }
     tls_close(t);
+    sock_close(c);
+    fl_free(buf);
     return 0;
 }
 
 fn _ta_tls_server(arg) {
+    var ths: i64[64];
+    var nt = 0;
     var end = clock_now_ms() + 20000;
     while (clock_now_ms() < end) {
         if (fd_wait_ready(_ta_lfd, 0, 20) == 1) {
@@ -1058,9 +1072,18 @@ fn _ta_tls_server(arg) {
                 var k = atomic_fetch_add(&_ta_tls_conns, 1);
                 if (k >= _ta_script_n) { k = _ta_script_n - 1; }
                 var w = load64(_ta_script + k * 8);
-                if (w >= _TA_S_12) {
-                    _ta_serve_tls(c, w);
+                var own = 0;
+                if (w >= _TA_S_12 && nt < 64) {
+                    ths[nt] = thread_create(&_ta_serve_tls, c * 10000 + w);
+                    if (ths[nt] != 0) {
+                        nt = nt + 1;
+                        own = 1;
+                    }
                 } elif (_ta_hello(c) == 1) {
+                    if (w == _TA_S_LATE) {
+                        sleep_ms(700);
+                        w = 70;
+                    }
                     if (w < 256) {
                         var al[8];
                         store8(&al, 21);
@@ -1077,9 +1100,13 @@ fn _ta_tls_server(arg) {
                         while (atomic_load(&_ta_tls_done) == 0 && clock_now_ms() < end) { sleep_ms(5); }
                     }
                 }
-                sock_close(c);
+                if (own == 0) { sock_close(c); }
             }
         } elif (atomic_load(&_ta_tls_done) == 1) { end = 0; }
+    }
+    while (nt > 0) {
+        nt = nt - 1;
+        thread_join(ths[nt]);
     }
     return 0;
 }
@@ -1107,6 +1134,7 @@ fn _ta_tls_end(th) {
 }
 
 var _ta_evs = 0;
+var _ta_read_ms = 3000;
 
 fn _ta_on_event(ctx, ev) {
     _ta_evs = _ta_evs + 1;
@@ -1123,7 +1151,7 @@ const _TA_T_VERSION = 32;
 
 fn _ta_tls_one(kind, url, policy, out) {
     var o = sandhi_http_options_new();
-    sandhi_http_options_read_ms(o, 3000);
+    sandhi_http_options_read_ms(o, _ta_read_ms);
     sandhi_http_options_total_ms(o, 5000);
     sandhi_http_options_follow_redirects(o, 1);
     sandhi_http_options_tls_policy(o, policy);
@@ -1310,6 +1338,229 @@ fn test_tls_words_elsewhere() {
     return 0;
 }
 
+# ================================================================
+# TLS 1.2, by the caller's word
+# ================================================================
+
+# One request by `kind` under `policy` against the script `w0`, `w1`, and how many connections
+# it may take.
+fn _ta_12_row(kind, port, w0, w1, policy, ek, err, alert, version, conns, tail) {
+    var th = _ta_tls_start(port, 2, w0, w1);
+    if (th == 0) { assert_eq(1, 1, "tls 1.2: loopback unavailable, skipped"); return 0; }
+    _ta_h_scsv[0] = 0 - 1;
+    _ta_h_scsv[1] = 0 - 1;
+    _ta_tls_row(kind, _ta_url("https://127.0.0.1:", port, "/event"), policy, ek, err, alert, version, tail);
+    assert_eq(_ta_tls_end(th), conns, _ta_msg(_ta_msg("tls", tail), _ta_msg(_ta_tls_name(kind), "connections")));
+    return 0;
+}
+
+fn test_tls12_policy() {
+    assert_eq(sandhi_tls_policy_new_min_version(0x0302), 0, "min version: TLS 1.1 is no policy");
+    assert_eq(sandhi_tls_policy_new_min_version(0x0305), 0, "min version: nor what comes after 1.3");
+    assert_eq(sandhi_tls_policy_new_min_version(0), 0, "min version: nor 0");
+    assert_eq(sandhi_tls_policy_new_min_version_a(fail_after_n_allocs(0), 0x0303), 0, "min version: nor one that does not fit");
+    var p12 = sandhi_tls_policy_new_min_version(TLS_VERSION_1_2);
+    var p13 = sandhi_tls_policy_new_min_version(TLS_VERSION_1_3);
+    assert_eq(sandhi_tls_policy_min_version(p12), 0x0303, "min version: 1.2");
+    assert_eq(sandhi_tls_policy_has_flag(p12, SANDHI_TLS_POLICY_MIN_VERSION), 1, "min version: and its flag");
+    assert_eq(sandhi_tls_policy_min_version(sandhi_tls_policy_new_default()), 0, "min version: the default policy says nothing");
+    assert_eq(sandhi_tls_policy_min_version(0), 0, "min version: nor does none");
+
+    var pin = sandhi_tls_policy_new_pinned("00000000000000000000000000000000000000000000000000000000000000aa");
+    var c = sandhi_tls_policy_combine(pin, p12);
+    assert_eq(sandhi_tls_policy_min_version(c), 0x0303, "min version: combined with a pin");
+    assert(sandhi_tls_policy_pinned_hash(c) != 0, "min version: which stays");
+    assert_eq(sandhi_tls_policy_flags(c), SANDHI_TLS_POLICY_PINNED | SANDHI_TLS_POLICY_MIN_VERSION, "min version: both flags");
+    assert_eq(sandhi_tls_policy_min_version(sandhi_tls_policy_combine(p12, pin)), 0x0303, "min version: from the left too");
+    assert_eq(sandhi_tls_policy_min_version(sandhi_tls_policy_combine(p12, p13)), 0x0304, "min version: the right one wins");
+    assert_eq(sandhi_tls_policy_min_version(sandhi_tls_policy_combine(p13, p12)), 0x0303, "min version: the other way round too");
+
+    # What binds a connection to its request is every policy but the version alone.
+    assert_eq(_sandhi_tls_policy_binds(0), 0, "min version: no policy does not bind");
+    assert_eq(_sandhi_tls_policy_binds(p12), 0, "min version: 1.2 does not");
+    assert_eq(_sandhi_tls_policy_binds(p13), 0, "min version: nor 1.3 on the native backend");
+    assert_eq(_sandhi_tls_policy_binds(c), 1, "min version: with a pin it does");
+    assert_eq(_sandhi_tls_policy_binds(pin), 1, "min version: a pin does");
+    assert_eq(_sandhi_tls_policy_binds(sandhi_tls_policy_new_default()), 1, "min version: the default policy does, as before");
+
+    # A record that claims a version and holds none fails every open closed.
+    var bad = sandhi_tls_policy_new_min_version(0x0303);
+    store64(bad + SANDHI_TLS_POLICY_OFF_MIN_VERSION, 0);
+    assert_eq(_sandhi_tls_policy_binds(bad), 1, "min version: a record with the flag alone binds");
+    var ctx = _sandhi_reqctx_new_a(default_alloc());
+    assert_eq(_sandhi_policy_pre_open_a(default_alloc(), bad, ctx), 0 - 1, "min version: and is refused");
+    return 0;
+}
+
+fn test_tls12_second_try() {
+    if (_ta_tls_ready() == 0) { assert_eq(1, 1, "tls 1.2: TLS, threads or the fixture unavailable, skipped"); return 0; }
+    var trust = sandhi_tls_policy_new_trust_store("programs/_tls_fixtures/cert.pem");
+    var ok12 = sandhi_tls_policy_combine(trust, sandhi_tls_policy_new_min_version(0x0303));
+    var only13 = sandhi_tls_policy_combine(ok12, sandhi_tls_policy_new_min_version(0x0304));
+    var T = SANDHI_ERR_TLS;
+    var kind = 0;
+    while (kind <= 5) {
+        _ta_12_row(kind, 24750, _TA_S_12, 0, trust, T, 0 - 17, 70, 0, 1, "1.2 alone, not allowed");
+        _ta_12_row(kind, 24751, _TA_S_12, _TA_S_12, only13, T, 0 - 17, 70, 0, 1, "1.2 alone, allowed and taken back");
+        _ta_12_row(kind, 24752, _TA_S_12, _TA_S_12, ok12, SANDHI_OK, 0, 0, 0x0303, 2, "1.2 alone, allowed");
+        _ta_12_row(kind, 24753, 40, _TA_S_12, ok12, SANDHI_OK, 0, 0, 0x0303, 2, "1.2 alone, an old server that says 40");
+        _ta_12_row(kind, 24754, _TA_S_13, _TA_S_13, ok12, SANDHI_OK, 0, 0, 0x0304, 1, "a server with 1.3, allowed: stays 1.3");
+
+        # What does not bring a second try on.
+        _ta_12_row(kind, 24755, 80, _TA_S_12, ok12, T, 0 - 17, 80, 0, 1, "another alert, internal_error");
+        _ta_12_row(kind, 24756, 112, _TA_S_12, ok12, T, 0 - 17, 112, 0, 1, "another alert, unrecognized_name");
+        _ta_12_row(kind, 24757, 86, _TA_S_12, ok12, T, 0 - 17, 86, 0, 1, "another alert, inappropriate_fallback");
+        _ta_12_row(kind, 24758, 0, _TA_S_12, ok12, T, 0 - 17, 0, 0, 1, "a close_notify");
+        _ta_12_row(kind, 24760, _TA_S_CERT, _TA_S_12, ok12, T, 0 - 17, 116, 0x0304, 1, "a refusal after the handshake");
+
+        # Never a third.
+        _ta_12_row(kind, 24761, 70, 70, ok12, T, 0 - 17, 70, 0, 2, "70 twice");
+        assert_eq(_ta_h_scsv[0], 0, "tls 1.2: the first hello is no fallback");
+        assert_eq(_ta_h_13[0], 1, "tls 1.2: and offers 1.3");
+        assert_eq(_ta_h_scsv[1], 1, "tls 1.2: the second says that it is one");
+        assert_eq(_ta_h_13[1], 0, "tls 1.2: and does not offer 1.3");
+        assert_eq(_ta_h_h2[1], 0, "tls 1.2: nor h2");
+        _ta_12_row(kind, 24762, 40, 40, ok12, T, 0 - 17, 40, 0, 2, "40 twice");
+        _ta_12_row(kind, 24763, 70, 48, ok12, T, 0 - 17, 48, 0, 2, "70, and then another alert, which is the one told");
+
+        # Somebody on the way forges the alert, and the server has 1.3: it refuses the second try.
+        _ta_12_row(kind, 24764, 70, _TA_S_13, ok12, T, 0 - 17, 86, 0, 2, "a forged 70 before a server with 1.3");
+        _ta_12_row(kind, 24765, 40, _TA_S_13, ok12, T, 0 - 17, 86, 0, 2, "a forged 40 before a server with 1.3");
+        kind = kind + 1;
+    }
+    return 0;
+}
+
+# The other policies hold on the second try.
+fn test_tls12_with_other_policies() {
+    if (_ta_tls_ready() == 0) { assert_eq(1, 1, "tls 1.2 policies: TLS, threads or the fixture unavailable, skipped"); return 0; }
+    var trust = sandhi_tls_policy_new_trust_store("programs/_tls_fixtures/cert.pem");
+    var v12 = sandhi_tls_policy_new_min_version(0x0303);
+    var T = SANDHI_ERR_TLS;
+    var kind = 0;
+    while (kind <= 5) {
+        # Without the trust store the fixture is nobody's. The version alone does not bind, so this
+        # is the promotion's open too (kind 2): two connections, and no round of the 1.1 path.
+        _ta_12_row(kind, 24770, _TA_S_12, _TA_S_12, v12, T, 0 - 6, 0, 0, 2, "1.2, a certificate that nobody trusts");
+        _ta_read_ms = 300;
+        _ta_12_row(kind, 24771, 70, _TA_S_MUTE, v12, SANDHI_ERR_TIMEOUT, 0, 0, 0, 2, "1.2, a server that then says nothing");
+        _ta_read_ms = 3000;
+        _ta_12_row(kind, 24772, 70, _TA_S_CUT, sandhi_tls_policy_combine(trust, v12), SANDHI_ERR_CONNECT, 0, 0, 0, 2,
+          "1.2, a server that then closes");
+        kind = kind + 1;
+    }
+    # A promotion whose second try is cut: that is the answer, not two tries more.
+    _ta_12_row(2, 24773, 70, _TA_S_CUT, v12, SANDHI_ERR_CONNECT, 0, 0, 0, 2, "1.2, a promotion that is cut at its second try");
+    assert_eq(_ta_h_h2[0], 1, "tls 1.2 policies: a promotion offers h2 at its first try");
+    assert_eq(_ta_h_h2[1], 0, "tls 1.2 policies: and not at its second");
+
+    var th = _ta_tls_start(24774, 1, _TA_S_12, 0);
+    if (th == 0) { assert_eq(1, 1, "tls 1.2 policies: loopback unavailable, skipped"); return 0; }
+    var both = sandhi_tls_policy_combine(trust, v12);
+    _ta_tls_row(0, _ta_url("https://localhost:", 24774, "/event"), both, T, 0 - 7, 0, 0, "1.2, a certificate of another name");
+    # The fixture's own pin, read off a connection; and another one.
+    var a = default_alloc();
+    var c = sandhi_conn_open_with_policy(INADDR_LOOPBACK(), 24774, 1, "127.0.0.1", both);
+    assert(c != 0, "tls 1.2 policies: sandhi_conn_open_with_policy has its second try too");
+    if (c != 0) {
+        assert_eq(sandhi_conn_tls_version(c), 0x0303, "tls 1.2 policies: on TLS 1.2");
+        var der[4096];
+        var dn = tls_get_peer_spki_der(sandhi_conn_tls_ctx(c), &der, 4096);
+        var dg[32];
+        sha256(&der, dn, &dg);
+        var hex = sandhi_fp_encode_bytes_a(a, &dg, 32);
+        sandhi_conn_close(c);
+        var pinned = sandhi_tls_policy_combine(both, sandhi_tls_policy_new_pinned(hex));
+        _ta_tls_row(0, _ta_url("https://127.0.0.1:", 24774, "/event"), pinned, SANDHI_OK, 0, 0, 0x0303, "1.2, a pin that matches");
+        store8(hex, 48 + (load8(hex) + 1 - 48) % 10);
+        pinned = sandhi_tls_policy_combine(both, sandhi_tls_policy_new_pinned(hex));
+        _ta_tls_row(0, _ta_url("https://127.0.0.1:", 24774, "/event"), pinned, T, 0, 0, 0, "1.2, a pin that does not");
+    }
+    c = sandhi_conn_open_with_policy(INADDR_LOOPBACK(), 24774, 1, "127.0.0.1", trust);
+    assert_eq(c, 0, "tls 1.2 policies: without the word the open fails");
+    assert_eq(sandhi_conn_last_open_err(), SANDHI_CONN_OPEN_TLS, "tls 1.2 policies: as TLS");
+    c = sandhi_conn_open_alpn(INADDR_LOOPBACK(), 24774, "127.0.0.1", "acme/1", both, 2000, 2000, 2000);
+    assert(c != 0, "tls 1.2 policies: sandhi_conn_open_alpn has its second try too");
+    if (c != 0) {
+        assert_eq(sandhi_conn_tls_version(c), 0x0303, "tls 1.2 policies: on TLS 1.2 as well");
+        sandhi_conn_close(c);
+    }
+    _ta_tls_end(th);
+    return 0;
+}
+
+# total_ms is for both tries together.
+fn test_tls12_deadline() {
+    if (_ta_tls_ready() == 0) { assert_eq(1, 1, "tls 1.2 deadline: TLS, threads or the fixture unavailable, skipped"); return 0; }
+    var th = _ta_tls_start(24775, 2, _TA_S_LATE, _TA_S_MUTE);
+    if (th == 0) { assert_eq(1, 1, "tls 1.2 deadline: loopback unavailable, skipped"); return 0; }
+    var o = sandhi_http_options_new();
+    sandhi_http_options_total_ms(o, 1000);
+    sandhi_http_options_tls_policy(o, sandhi_tls_policy_new_min_version(0x0303));
+    var t0 = clock_now_ms();
+    var r = sandhi_http_get_opts(_ta_url("https://127.0.0.1:", 24775, "/"), 0, o);
+    var ms = clock_now_ms() - t0;
+    assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_TIMEOUT, "tls 1.2 deadline: a second try that is not answered");
+    assert(ms >= 980 && ms < 1500, "tls 1.2 deadline: ends at total_ms, which began with the first");
+    assert_eq(sandhi_http_tls_error(r), 0, "tls 1.2 deadline: and tells nothing of the first");
+    assert_eq(_ta_tls_end(th), 2, "tls 1.2 deadline: two connections");
+    return 0;
+}
+
+# A pool keeps a conn with TLS 1.2 apart: for requests that allow it.
+fn test_tls12_pool() {
+    if (_ta_tls_ready() == 0) { assert_eq(1, 1, "tls 1.2 pool: TLS, threads or the fixture unavailable, skipped"); return 0; }
+    var v12 = sandhi_tls_policy_new_min_version(0x0303);
+    var pool = sandhi_http_pool_new(4, 60000);
+    var with = sandhi_http_options_new();
+    sandhi_http_options_read_ms(with, 3000);
+    sandhi_http_options_pool(with, pool);
+    sandhi_http_options_tls_policy(with, v12);
+    var without = sandhi_http_options_new();
+    sandhi_http_options_read_ms(without, 3000);
+    sandhi_http_options_pool(without, pool);
+    var th = _ta_tls_start(24776, 1, _TA_S_12, 0);
+    if (th == 0) { assert_eq(1, 1, "tls 1.2 pool: loopback unavailable, skipped"); return 0; }
+    var u = _ta_url("https://127.0.0.1:", 24776, "/event");
+    assert_eq(_ta_tls_pooled(pool, u, v12), 1, "tls 1.2 pool: the setup holds");
+    assert_eq(sandhi_http_pool_idle_count(pool), 1, "tls 1.2 pool: one conn waits");
+
+    var r = sandhi_http_get_opts(u, 0, with);
+    assert_eq(sandhi_http_status(r), 200, "tls 1.2 pool: a request that allows it goes over it");
+    assert_eq(sandhi_http_tls_version(r), 0x0303, "tls 1.2 pool: and is told");
+    assert_eq(sandhi_http_pool_idle_count(pool), 1, "tls 1.2 pool: it goes back");
+    r = sandhi_http_get_auto(u, 0, with);
+    assert_eq(sandhi_http_status(r), 200, "tls 1.2 pool: the auto verb does not ask for h2 first");
+    assert_eq(sandhi_http_tls_version(r), 0x0303, "tls 1.2 pool: and is told too");
+    _ta_evs = 0;
+    r = sandhi_http_stream_opts(u, "GET", 0, 0, 0, &_ta_on_event, 0, with);
+    assert_eq(_ta_evs, 1, "tls 1.2 pool: and a stream");
+    assert_eq(sandhi_http_tls_version(r), 0x0303, "tls 1.2 pool: which is told as well");
+    assert_eq(sandhi_http_pool_idle_count(pool), 1, "tls 1.2 pool: still one conn");
+
+    # A request that does not allow it opens its own, which the server refuses.
+    r = sandhi_http_get_opts(u, 0, without);
+    assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_TLS, "tls 1.2 pool: a request that does not allow it is not given it");
+    assert_eq(sandhi_http_tls_alert(r), 70, "tls 1.2 pool: but asks the server for 1.3");
+    r = sandhi_http_get_auto(u, 0, without);
+    assert_eq(sandhi_http_tls_alert(r), 70, "tls 1.2 pool: nor is the auto verb");
+    r = sandhi_http_stream_opts(u, "GET", 0, 0, 0, &_ta_on_event, 0, without);
+    assert_eq(sandhi_http_tls_alert(r), 70, "tls 1.2 pool: nor a stream");
+    assert_eq(sandhi_http_pool_idle_count(pool), 1, "tls 1.2 pool: the conn still waits");
+    sandhi_http_pool_close(pool);
+    _ta_tls_end(th);
+
+    # The other way round a conn with TLS 1.3 is everybody's.
+    th = _ta_tls_start(24777, 1, _TA_S_13, 0);
+    u = _ta_url("https://127.0.0.1:", 24777, "/event");
+    assert_eq(_ta_tls_pooled(pool, u, 0), 1, "tls 1.2 pool: the setup holds again");
+    assert_eq(sandhi_http_tls_version(sandhi_http_get_opts(u, 0, with)), 0x0304, "tls 1.2 pool: 1.3 for one that allows both");
+    assert_eq(sandhi_http_tls_version(sandhi_http_get_opts(u, 0, without)), 0x0304, "tls 1.2 pool: and for one that does not");
+    sandhi_http_pool_free(pool);
+    _ta_tls_end(th);
+    return 0;
+}
+
 fn main() {
     alloc_init();
     fl_init();
@@ -1336,6 +1587,13 @@ fn main() {
     test_tls_reason();
     test_tls_reason_pooled();
     test_tls_words_elsewhere();
+
+    test_group("answer/tls12");
+    test_tls12_policy();
+    test_tls12_second_try();
+    test_tls12_with_other_policies();
+    test_tls12_deadline();
+    test_tls12_pool();
 
     return assert_summary();
 }

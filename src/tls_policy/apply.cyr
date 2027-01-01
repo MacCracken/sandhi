@@ -245,6 +245,17 @@ fn _sandhi_policy_pre_open_a(a, policy, ctx): i64 {
         return 0 - 1;
     }
 
+    # 1.15.0 — a version that is none, or TLS 1.3 alone of the deprecated libssl backend, which
+    # offers 1.2 beside it and cannot be told not to.
+    var min_ver = sandhi_tls_policy_min_version(policy);
+    if ((flags & SANDHI_TLS_POLICY_MIN_VERSION) != 0) {
+        if ((min_ver != _SANDHI_TLS_1_2 && min_ver != _SANDHI_TLS_1_3)
+          || (min_ver == _SANDHI_TLS_1_3 && tls_get_backend() == TLS_BACKEND_LIBSSL)) {
+            _sandhi_reqctx_set_err(ctx, SANDHI_CONN_OPEN_TLS);
+            return 0 - 1;
+        }
+    }
+
     # 1.14.1 — a trust store cannot restrict trust on the deprecated libssl
     # backend, so a policy with one fails closed there. libssl's connect
     # loads the system roots before `_sandhi_apply_hook` runs, and
@@ -333,7 +344,8 @@ fn sandhi_conn_open_with_policy_a(a, addr, port, use_tls, sni_host, policy): i64
         _sandhi_conn_last_err = _sandhi_reqctx_err(rc);
         return 0;
     }
-    var conn = _sandhi_conn_open_fully_timed_ctx_a(default_alloc(), addr, port, 1, sni_host, 0, 0, 0, rc);
+    _sandhi_reqctx_set_tls12_ok(rc, _sandhi_tls_policy_allows_12(policy));
+    var conn = _sandhi_conn_open_tries_a(default_alloc(), addr, 0, port, 1, sni_host, 0, 0, 0, 0, 0, rc);
     conn = _sandhi_policy_post_open_a(a, conn, policy, rc);
     _sandhi_conn_last_err = _sandhi_reqctx_err(rc);
     return conn;
@@ -379,8 +391,9 @@ fn sandhi_conn_open_alpn_a(a, addr, port, sni_host, protos, policy, connect_ms, 
         _sandhi_conn_last_err = _sandhi_reqctx_err(rc);
         return 0;
     }
-    var conn = _sandhi_conn_open_fully_timed_ctx_a(a, addr, port, 1, sni_host,
-      connect_ms, read_ms, write_ms, rc);
+    _sandhi_reqctx_set_tls12_ok(rc, _sandhi_tls_policy_allows_12(policy));
+    var conn = _sandhi_conn_open_tries_a(a, addr, 0, port, 1, sni_host,
+      connect_ms, read_ms, write_ms, 0, 0, rc);
     conn = _sandhi_policy_post_open_a(a, conn, policy, rc);
     _sandhi_conn_last_err = _sandhi_reqctx_err(rc);
     return conn;

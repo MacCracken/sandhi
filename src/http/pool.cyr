@@ -271,9 +271,13 @@ fn sandhi_http_pool_free(p): i64 {
 # port's digits, ":0" and the NUL, with slack.
 const _SANDHI_POOL_KEY_CAP = 296;
 
-# Write the route key "host:port:tls" (tls "0" or "1") as a cstr into `buf`
-# (`cap` bytes). 1 when written, 0 when it does not fit; no host a DNS name could
-# be is that long, so such a route is never pooled.
+# A route's third word beside 0 (plaintext) and 1 (TLS): its conns with TLS 1.2. 1.15.0
+const _SANDHI_POOL_TLS12 = 2;
+
+# Write the route key "host:port:tls" (tls "0", "1", or "2" for
+# `_SANDHI_POOL_TLS12`) as a cstr into `buf` (`cap` bytes). 1 when written, 0
+# when it does not fit; no host a DNS name could be is that long, so such a
+# route is never pooled.
 fn _sandhi_pool_route_key_into(buf, cap, host, port, tls): i64 {
     if (host == 0) { return 0; }
     var hlen = strlen(host);
@@ -285,7 +289,10 @@ fn _sandhi_pool_route_key_into(buf, cap, host, port, tls): i64 {
     memcpy(buf + hlen + 1, &digits, dlen);
     var off = hlen + 1 + dlen;
     store8(buf + off, 58);
-    if (tls == 1) { store8(buf + off + 1, 49); } else { store8(buf + off + 1, 48); }
+    var d = 48;
+    if (tls == 1) { d = 49; }
+    if (tls == _SANDHI_POOL_TLS12) { d = 50; }
+    store8(buf + off + 1, d);
     store8(buf + off + 2, 0);
     return 1;
 }
@@ -562,6 +569,24 @@ fn _sandhi_pool_take(pool, host, port, tls): i64 {
     return 0;
 }
 
+# `_sandhi_pool_take` for a request with the TLS policy `policy` (0: none). Only one that
+# allows TLS 1.2 is given a conn that speaks it, when the route has no other: a request that
+# asked for TLS 1.3 alone never goes over one that somebody else's policy opened. 1.15.0
+fn _sandhi_pool_take_policy(pool, host, port, tls, policy): i64 {
+    var conn = _sandhi_pool_take(pool, host, port, tls);
+    if (conn == 0 && tls == 1 && _sandhi_tls_policy_allows_12(policy) == 1) {
+        conn = _sandhi_pool_take(pool, host, port, _SANDHI_POOL_TLS12);
+    }
+    return conn;
+}
+
+# `_sandhi_pool_has_idle` for such a request. 1.15.0
+fn _sandhi_pool_has_idle_policy(pool, host, port, tls, policy): bool {
+    if (_sandhi_pool_has_idle(pool, host, port, tls) == 1) { return true; }
+    if (tls != 1 || _sandhi_tls_policy_allows_12(policy) == 0) { return false; }
+    return _sandhi_pool_has_idle(pool, host, port, _SANDHI_POOL_TLS12);
+}
+
 # Return a conn to the pool. If the per-route vec is at max_per_host,
 # the oldest (front of vec) is evicted to make room — bounded memory.
 # Caller guarantees the conn is still usable (2xx/3xx response, no
@@ -571,6 +596,8 @@ fn _sandhi_pool_put(pool, host, port, tls, conn): i64 {
         if (conn != 0) { sandhi_conn_close(conn); }
         return 0;
     }
+    # A conn with TLS 1.2 is kept apart (`_sandhi_pool_take_policy`). 1.15.0
+    if (tls == 1 && sandhi_conn_tls_version(conn) == _SANDHI_TLS_1_2) { tls = _SANDHI_POOL_TLS12; }
     var kb[296];
     if (_sandhi_pool_route_key_into(&kb, _SANDHI_POOL_KEY_CAP, host, port, tls) == 0) {
         sandhi_conn_close(conn);

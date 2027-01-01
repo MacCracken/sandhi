@@ -434,24 +434,6 @@ fn _sandhi_compute_cred_digest(headers): i64 {
     return h;
 }
 
-# The effective timeout of one phase under a monotonic deadline: `raw_ms`
-# when there is no deadline (0, "none", for a value <= 0), else the
-# smaller of `raw_ms` and the time left (the time left when `raw_ms` is
-# none), or -1 once the deadline has passed (caller treats as TIMEOUT).
-# 1.14.1 — with no deadline a negative `raw_ms` came back as itself, the
-# -1 "passed" value, so a request with read_ms -1 and no total_ms failed
-# as TIMEOUT before it connected (S3-10).
-fn _sandhi_http_clamp_ms(raw_ms, deadline_ms): i64 {
-    if (deadline_ms <= 0) {
-        if (raw_ms > 0) { return raw_ms; }
-        return 0;
-    }
-    var remaining = deadline_ms - clock_now_ms();
-    if (remaining <= 0) { return 0 - 1; }  # sentinel: already elapsed
-    if (raw_ms <= 0 || raw_ms > remaining) { return remaining; }
-    return raw_ms;
-}
-
 # First receive buffer of a buffered exchange; it grows toward the request's
 # `max_response_bytes` as the response needs (1.14.0).
 const _SANDHI_HTTP_RESP_BUF_FIRST = 16384;
@@ -541,8 +523,10 @@ fn _sandhi_http_do_impl_a(a, method, url, user_headers, body, body_len, max_byte
     # 1.4.6 — a TLS policy on an HTTPS request bypasses the pool
     # (a pooled conn was opened under whatever policy created it;
     # policy-bound conns are single-use) and bypasses 0-RTT.
+    # 1.15.0 — but for one that says nothing beside the version.
+    var policy = _sandhi_reqctx_tls_policy(ctx);
     var has_policy = 0;
-    if (_sandhi_reqctx_tls_policy(ctx) != 0 && use_tls == 1) { has_policy = 1; }
+    if (use_tls == 1 && _sandhi_tls_policy_binds(policy) == 1) { has_policy = 1; }
     var keep_alive = 0;
     if (pool != 0 && has_policy == 0) { keep_alive = 1; }
 
@@ -561,7 +545,7 @@ fn _sandhi_http_do_impl_a(a, method, url, user_headers, body, body_len, max_byte
 
     var conn = 0;
     if (keep_alive == 1) {
-        conn = _sandhi_pool_take(pool, host, port, use_tls);
+        conn = _sandhi_pool_take_policy(pool, host, port, use_tls, policy);
         if (conn != 0) { _sandhi_conn_set_rw_ms(conn, read_ms, write_ms); }
     }
     var retry_ok = 0;
@@ -620,11 +604,13 @@ fn _sandhi_http_do_impl(method, url, user_headers, body, body_len, max_bytes,
 # _retry verbs do not retry (R9-CLIENT-1).
 #
 # 1.15.0 — where the TLS layer refused, its reason is in the context
-# (`_sandhi_reqctx_tls_why`).
+# (`_sandhi_reqctx_tls_why`). With a policy that allows TLS 1.2, which need
+# not bind (`has_policy` 0), a server without 1.3 gets a second try
+# (`_sandhi_conn_open_tries_a`).
 fn _sandhi_http_open_a(a, u, method, req, connect_ms, read_ms, write_ms,
   deadline_ms, has_policy, ctx, err_cell): i64 {
     store64(err_cell, SANDHI_ERR_CONNECT);
-    if (ctx != 0) { _sandhi_tls_why_clear(_sandhi_reqctx_tls_why(ctx)); }
+    _sandhi_reqctx_set_tls12_ok(ctx, _sandhi_tls_policy_allows_12(_sandhi_reqctx_tls_policy(ctx)));
     var use_tls = 0;
     if (sandhi_url_scheme(u) == SANDHI_URL_HTTPS) { use_tls = 1; }
     var port = sandhi_url_port(u);
@@ -687,14 +673,8 @@ fn _sandhi_http_open_a(a, u, method, req, connect_ms, read_ms, write_ms,
         ed_ptr = str_data(req);
         ed_len = strlen(ed_ptr);
     }
-    var conn = 0;
-    if (addr6 != 0) {
-        conn = _sandhi_conn_open_v6_fully_timed_with_early_data_a(a, addr6,
-          port, use_tls, host, eff_connect, eff_read, eff_write, ed_ptr, ed_len, ctx);
-    } else {
-        conn = _sandhi_conn_open_fully_timed_with_early_data_a(a, addr,
-          port, use_tls, host, eff_connect, eff_read, eff_write, ed_ptr, ed_len, ctx);
-    }
+    var conn = _sandhi_conn_open_tries_a(a, addr, addr6, port, use_tls, host,
+      eff_connect, eff_read, eff_write, ed_ptr, ed_len, ctx);
     # 1.4.6 — clear the policy hook override + run the post-handshake
     # SPKI pin check. _post always clears the override (even on a 0
     # conn from a failed open) and, on an SPKI mismatch, closes the
@@ -1172,7 +1152,8 @@ fn sandhi_http_options_total_ms(opts, ms): i64 {
 # closes it. A reused conn that fails before any of the response arrives is
 # closed and the request sent once more on a fresh conn, when its method is
 # idempotent (GET, HEAD, OPTIONS, TRACE, PUT, DELETE) or none of it was
-# written. A request with a TLS policy never uses the pool. 1.14.0
+# written. A request with a TLS policy never uses the pool, unless the policy
+# says nothing beside the version (1.15.0). 1.14.0
 #
 # 1.14.12 — a stream (`sandhi_http_stream_opts`, `sandhi_rpc_mcp_stream`) uses the pool
 # by the same rules, over HTTP/1.1. Its conn goes back once the body has ended as its
@@ -1206,6 +1187,8 @@ fn sandhi_http_options_allow_0rtt(opts, on): i64 {
 # check, and the connection is NOT pooled (policy-bound conns are
 # single-use). A policy on a plain-HTTP request is ignored (no TLS to
 # enforce). See docs/issues/2026-06-09-https-client-tls-policy-threading.md.
+# 1.15.0 — `sandhi_tls_policy_new_min_version` allows TLS 1.2, and alone it
+# leaves the request its pool and h2.
 fn sandhi_http_options_tls_policy(opts, policy): i64 {
     store64(opts + SANDHI_HTTP_OPT_OFF_TLS_POLICY, policy);
     return 0;

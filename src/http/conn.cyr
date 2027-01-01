@@ -522,6 +522,16 @@ fn _sandhi_alpn_wire_get(): i64 {
     return w;
 }
 
+# The hook of a second try: first the one that the first try had, its policy and ALPN list, then
+# the announcement that this is a second try, which also sets TLS 1.2 (`tls_set_fallback`, cyrius
+# 6.8.8). `hook_ctx` is {fn, its ctx}. An answer but 0 ends the connect: without the announcement
+# anyone on the way could choose the weaker version for us. 1.15.0
+fn _sandhi_tls12_hook(hook_ctx, handle): i64 {
+    if (fncall2(load64(hook_ctx), load64(hook_ctx + 8), handle) != 0) { return 1; }
+    if (tls_set_fallback(handle) != 0) { return 1; }
+    return 0;
+}
+
 # Hook fired by stdlib tls_connect_with_ctx_hook on the bare SSL_CTX
 # before SSL_new / SSL_connect. hook_ctx points to a pair
 # { protos_ptr, protos_len } (16 bytes); ssl_ctx is the SSL_CTX*.
@@ -786,9 +796,11 @@ enum SandhiReqCtxOff {
     SANDHI_REQCTX_OFF_SSE_STOP    = 72;
     SANDHI_REQCTX_OFF_OPTS        = 80;
     SANDHI_REQCTX_OFF_TLS_WHY     = 88;
+    SANDHI_REQCTX_OFF_TLS12_OK    = 112;
+    SANDHI_REQCTX_OFF_TLS12_TRY   = 120;
 }
 
-var SANDHI_REQCTX_SIZE = 112;
+var SANDHI_REQCTX_SIZE = 128;
 
 # A zeroed per-call request context from `a` (no 0-RTT, no credential
 # digest, no policy, no hook armed, open-error OK, http/1.1-only ALPN),
@@ -956,6 +968,19 @@ fn _sandhi_conn_tls_why(conn, failed, why): i64 {
     store64(why + _SANDHI_TLS_WHY_VERSION, sandhi_conn_tls_version(conn));
     if (failed == 1 && sandhi_conn_tls_ctx(conn) != 0) { _sandhi_tls_why_ctx(sandhi_conn_tls_ctx(conn), why); }
     return 0;
+}
+
+# The caller's word for TLS 1.2 (`sandhi_tls_policy_new_min_version`), set before an open.
+fn _sandhi_reqctx_set_tls12_ok(ctx, on): i64 {
+    if (ctx != 0) { store64(ctx + SANDHI_REQCTX_OFF_TLS12_OK, on); }
+    return 0;
+}
+
+# 1 when the open on `ctx` is, or ended as, the second try with TLS 1.2
+# (`_sandhi_conn_open_tries_a`).
+fn _sandhi_reqctx_tls12_try(ctx): i64 {
+    if (ctx == 0) { return 0; }
+    return load64(ctx + SANDHI_REQCTX_OFF_TLS12_TRY);
 }
 
 # The cell of the request context, or 0 when there is none: an open that the TLS layer refused
@@ -1307,6 +1332,15 @@ fn _sandhi_conn_finalize_tls_kept(fd, sni_host, read_ms, early_data, early_data_
         hook_fp = load64(&fpc);
         if (_sandhi_reqctx_alpn_list(ctx) != 0) { cacheable = 0; }
     }
+    if (_sandhi_reqctx_tls12_try(ctx) == 1) {
+        var again = alloc_via(ca, 16);
+        if (again == 0) { return _sandhi_conn_finalize_fail(fd, 0, rec, ctx, SANDHI_CONN_OPEN_TLS); }
+        store64(again, hook_fp);
+        store64(again + 8, hook_ctx);
+        hook_fp = &_sandhi_tls12_hook;
+        hook_ctx = again;
+        cacheable = 0;
+    }
     # 1.3.1 staged-connect with session-resumption hook.
     # When `sandhi_session_cache_enable(1)` is set AND the
     # cache has a session for (sni_host, hook_fp), we install
@@ -1382,8 +1416,12 @@ fn _sandhi_conn_finalize_tls_kept(fd, sni_host, read_ms, early_data, early_data_
         return _sandhi_conn_finalize_fail(fd, tls_ctx, rec, ctx, SANDHI_CONN_OPEN_TLS);
     }
     _sandhi_conn_init(conn, SANDHI_CONN_TLS, fd, tls_ctx, alpn_data, early_data_status, rec);
-    # The version is that of the offer: a native client offers one alone. 1.15.0
-    if (backend == TLS_BACKEND_NATIVE) { store64(conn + SANDHI_CONN_OFF_TLS_VERSION, _SANDHI_TLS_1_3); }
+    # The version is that of the try: a native client offers one alone. 1.15.0
+    if (backend == TLS_BACKEND_NATIVE) {
+        var ver = _SANDHI_TLS_1_3;
+        if (_sandhi_reqctx_tls12_try(ctx) == 1) { ver = _SANDHI_TLS_1_2; }
+        store64(conn + SANDHI_CONN_OFF_TLS_VERSION, ver);
+    }
     return conn;
 }
 
@@ -1695,6 +1733,81 @@ fn _sandhi_conn_open_fully_timed_with_early_data_a(a, addr, port, use_tls,
 
     return _sandhi_conn_finalize_with_early_data_a(a, fd, use_tls, sni_host,
       read_ms, write_ms, early_data, early_data_len, ctx);
+}
+
+# The effective timeout of one phase under a monotonic deadline: `raw_ms`
+# when there is no deadline (0, "none", for a value <= 0), else the
+# smaller of `raw_ms` and the time left (the time left when `raw_ms` is
+# none), or -1 once the deadline has passed (caller treats as TIMEOUT).
+# 1.14.1 — with no deadline a negative `raw_ms` came back as itself, the
+# -1 "passed" value, so a request with read_ms -1 and no total_ms failed
+# as TIMEOUT before it connected (S3-10).
+fn _sandhi_http_clamp_ms(raw_ms, deadline_ms): i64 {
+    if (deadline_ms <= 0) {
+        if (raw_ms > 0) { return raw_ms; }
+        return 0;
+    }
+    var remaining = deadline_ms - clock_now_ms();
+    if (remaining <= 0) { return 0 - 1; }  # sentinel: already elapsed
+    if (raw_ms <= 0 || raw_ms > remaining) { return remaining; }
+    return raw_ms;
+}
+
+# One open of `_sandhi_conn_open_tries_a`: to the IPv6 address at `addr16` when it is not 0, else
+# to `addr`.
+fn _sandhi_conn_open_once_a(a, addr, addr16, port, use_tls, sni_host, connect_ms, read_ms, write_ms,
+  early_data, early_data_len, ctx): i64 {
+    if (addr16 != 0) {
+        return _sandhi_conn_open_v6_fully_timed_with_early_data_a(a, addr16, port, use_tls, sni_host,
+          connect_ms, read_ms, write_ms, early_data, early_data_len, ctx);
+    }
+    return _sandhi_conn_open_fully_timed_with_early_data_a(a, addr, port, use_tls, sni_host,
+      connect_ms, read_ms, write_ms, early_data, early_data_len, ctx);
+}
+
+# 1 when the open on `ctx` that just failed is to be made once more with TLS 1.2: the caller
+# allows it, and the server refused the handshake with protocol_version (70), or with
+# handshake_failure (40), as servers do that are older than TLS 1.3. A libssl client has offered
+# both versions already.
+fn _sandhi_conn_tls12_due(ctx): bool {
+    if (ctx == 0 || load64(ctx + SANDHI_REQCTX_OFF_TLS12_OK) != 1) { return false; }
+    if (_sandhi_reqctx_err(ctx) != SANDHI_CONN_OPEN_TLS || tls_get_backend() != TLS_BACKEND_NATIVE) { return false; }
+    var why = _sandhi_reqctx_tls_why(ctx);
+    if (load64(why + _SANDHI_TLS_WHY_ERR) != TLS_ERR_ALERT) { return false; }
+    var alert = load64(why + _SANDHI_TLS_WHY_ALERT);
+    return alert == 70 || alert == 40;
+}
+
+# Open a conn, and where the caller allows TLS 1.2 and the server refused 1.3
+# (`_sandhi_conn_tls12_due`) once more with it, on a new socket: the two tries of
+# `sandhi_tls_policy_new_min_version`, and never a third. The one open below every path that can
+# have a policy. The second try has what is left of the context's deadline, offers no early
+# data, and no h2: a conn with TLS 1.2 carries HTTP/1.1. What failed is told of the last try.
+# 1.15.0
+fn _sandhi_conn_open_tries_a(a, addr, addr16, port, use_tls, sni_host, connect_ms, read_ms, write_ms,
+  early_data, early_data_len, ctx): i64 {
+    if (ctx != 0) {
+        store64(ctx + SANDHI_REQCTX_OFF_TLS12_TRY, 0);
+        _sandhi_tls_why_clear(_sandhi_reqctx_tls_why(ctx));
+    }
+    var conn = _sandhi_conn_open_once_a(a, addr, addr16, port, use_tls, sni_host, connect_ms, read_ms, write_ms,
+      early_data, early_data_len, ctx);
+    if (conn != 0 || _sandhi_conn_tls12_due(ctx) == 0) { return conn; }
+    var dl = _sandhi_reqctx_deadline(ctx);
+    var c_ms = _sandhi_http_clamp_ms(connect_ms, dl);
+    var r_ms = _sandhi_http_clamp_ms(read_ms, dl);
+    var w_ms = _sandhi_http_clamp_ms(write_ms, dl);
+    _sandhi_tls_why_clear(_sandhi_reqctx_tls_why(ctx));
+    if (c_ms < 0 || r_ms < 0 || w_ms < 0) {
+        _sandhi_reqctx_set_err(ctx, SANDHI_CONN_OPEN_TIMEOUT);
+        return 0;
+    }
+    var h2 = _sandhi_reqctx_alpn_h2(ctx);
+    _sandhi_reqctx_set_alpn_h2(ctx, 0);
+    store64(ctx + SANDHI_REQCTX_OFF_TLS12_TRY, 1);
+    conn = _sandhi_conn_open_once_a(a, addr, addr16, port, use_tls, sni_host, c_ms, r_ms, w_ms, 0, 0, ctx);
+    _sandhi_reqctx_set_alpn_h2(ctx, h2);
+    return conn;
 }
 
 # The transport under a client connection, plaintext or TLS. 1.12.4

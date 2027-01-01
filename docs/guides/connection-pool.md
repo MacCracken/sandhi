@@ -73,7 +73,9 @@ var r2 = sandhi_http_stream_opts(url, "POST", hdrs, body, body_len, &on_event, c
   let it answer `1` and the stream ends by itself.
 - Streams speak HTTP/1.1. A pooled h2 connection is not used by one, and is left as it is.
 - A stream with a TLS policy on an `https://` URL passes the pool by, as a buffered request
-  with one does. Downloads take no pool.
+  with one does. Downloads take no pool. Since 1.15.0 a policy that says no more than that
+  TLS 1.2 is allowed (`sandhi_tls_policy_new_min_version`) keeps the pool: a connection with
+  TLS 1.2 waits in it too, for the requests that allow it.
 
 ## When a reused connection fails
 

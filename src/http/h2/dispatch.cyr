@@ -477,7 +477,7 @@ fn _sandhi_http_try_h2_promote_a(a, url, opts, host, port, pool, seed): i64 {
     var dl = 0;
     var total_ms = sandhi_http_options_get_total_ms(opts);
     if (total_ms > 0) { dl = clock_now_ms() + total_ms; }
-    var e[8];
+    var e[16];
     return _h2_promote_dl_a(a, u, "GET", opts, host, port, pool, seed, dl, &e);
 }
 
@@ -485,7 +485,10 @@ fn _sandhi_http_try_h2_promote_a(a, url, opts, host, port, pool, seed): i64 {
 # none). The h2 conn to use, or 0, with the SANDHI_ERR_* kind of a failed
 # open or handshake at `err_cell` (SANDHI_OK when the server chose
 # HTTP/1.1, or the conn could not be pooled), and the TLS layer's reason in
-# `seed`'s context (1.15.0).
+# `seed`'s context (1.15.0). The word at `err_cell + 8` is 1 when the open had
+# its second try, with TLS 1.2 (`_sandhi_conn_open_tries_a`). That one offers no
+# h2: when it succeeds its conn goes to the HTTP/1.1 slot, and when it fails that
+# is the answer, for the 1.1 path would begin again with two tries of its own.
 #
 # 1.10.7 — a context of its own (no hook armed), so this open never picks
 # up a policy hook another thread armed and then pools the result.
@@ -504,8 +507,11 @@ fn _sandhi_http_try_h2_promote_a(a, url, opts, host, port, pool, seed): i64 {
 # `_sandhi_h2_pool_install`, which revives the route's retired conn (S5-11).
 fn _h2_promote_dl_a(a, u, method, opts, host, port, pool, seed, dl, err_cell): i64 {
     store64(err_cell, SANDHI_OK);
+    store64(err_cell + 8, 0);
     var rc = _sandhi_reqctx_new_seeded_a(a, seed);
     if (rc == 0) { return 0; }
+    # The policy is one that does not bind here: what it says of the version.
+    store64(rc + SANDHI_REQCTX_OFF_TLS_POLICY, sandhi_http_options_get_tls_policy(opts));
     store64(rc + SANDHI_REQCTX_OFF_ALLOW_0RTT, 0);
     _sandhi_reqctx_set_alpn_h2(rc, 1);
     var read_ms = sandhi_http_options_get_read_ms(opts);
@@ -515,6 +521,7 @@ fn _h2_promote_dl_a(a, u, method, opts, host, port, pool, seed, dl, err_cell): i
       read_ms, write_ms, dl, 0, rc, &oe);
     if (conn == 0) {
         store64(err_cell, load64(&oe));
+        store64(err_cell + 8, _sandhi_reqctx_tls12_try(rc));
         if (seed != 0) { memcpy(_sandhi_reqctx_tls_why(seed), _sandhi_reqctx_tls_why(rc), _SANDHI_TLS_WHY_SIZE); }
         return 0;
     }
@@ -663,7 +670,9 @@ fn _sandhi_http_auto_once_a(a, method, url, user_headers, body, body_len, opts, 
             # conns are single-use. The `tls == 1` term matches do_impl's
             # `has_policy` definition, so a policy on a plaintext URL stays the
             # no-op it has always been and plaintext pooling is unaffected.
-            if (policy == 0 || tls == 0) {
+            # 1.15.0: nor one that says nothing beside the version, which the
+            # promotion's own open honours.
+            if (tls == 0 || _sandhi_tls_policy_binds(policy) == 0) {
                 if (total_ms > 0) { deadline = clock_now_ms() + total_ms; }
                 # 1.13.6 — the h2 path applies this request's own timeouts;
                 # through 1.13.5 it ran on whatever the conn's opener set.
@@ -691,15 +700,15 @@ fn _sandhi_http_auto_once_a(a, method, url, user_headers, body, body_len, opts, 
                     # handshake every request instead of reusing the idle
                     # 1.1 conn. A route the pool cannot key is not promoted
                     # at all (1.14.1, S5-20).
-                    if (h2c == 0 && tls == 1 && _sandhi_pool_has_idle(pool, host, port, 1) == 0
+                    if (h2c == 0 && tls == 1 && _sandhi_pool_has_idle_policy(pool, host, port, 1, policy) == 0
                       && _h2_route_keyable(host, port, tls) == 1) {
-                        var pe[8];
+                        var pe[16];
                         h2c = _h2_promote_dl_a(a, u, method, opts, host, port, pool, seed, deadline, &pe);
                         # 1.14.1 — a failed lookup is the answer too: the 1.1 path would
                         # ask the same resolver again, doubling a DNS black hole's
                         # 10 s (R13-CROSS-1). 1.14.5 — and so is a TLS refusal on the
                         # native backend (`_h2_promote_final`).
-                        if (h2c == 0 && _h2_promote_final(load64(&pe)) == 1) {
+                        if (h2c == 0 && (_h2_promote_final(load64(&pe)) == 1 || load64(&pe + 8) == 1)) {
                             return _sandhi_resp_open_err_a(a, load64(&pe), seed);
                         }
                     }

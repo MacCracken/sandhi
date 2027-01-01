@@ -23,6 +23,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   its name, the server's alert, the clock. `sandhi_http_tls_alert(r)` is the alert's number. Every one of these was
   `SANDHI_ERR_TLS` and nothing else. A failure after the handshake has its reason too. They answer for a response, a stream's
   result and a download's.
+- **tls: a server with TLS 1.2 only can be reached when the caller allows it** (filed by voyager).
+  `sandhi_tls_policy_new_min_version(TLS_VERSION_1_2)` is a policy like the others and combines with them. TLS 1.3 still comes
+  first for every server. Only after the alert protocol_version or handshake_failure does sandhi connect once more, with 1.2, and
+  never a third time. That second connection says what it is (RFC 7507), so nobody on the way can force 1.2 on a server that has
+  1.3. Alone this policy leaves a request its pool and its HTTP/2; the pool gives a connection with TLS 1.2 only to a request
+  that allows it. Also for `sandhi_conn_open_with_policy` and `sandhi_conn_open_alpn`. Without the policy nothing changes.
 - **tls: the version of a connection**: `sandhi_http_tls_version(r)` and `sandhi_conn_tls_version(conn)`, `0x0304` for TLS 1.3 and
   `0x0303` for 1.2; 0 over http and on the deprecated libssl backend.
 
@@ -37,7 +43,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Changed
 
 - **Struct sizes:** `SANDHI_RESP_STRUCT_SIZE` 56 → 88, `SANDHI_STREAM_RESULT_SIZE` 56 → 88, `SANDHI_DOWNLOAD_RESULT_SIZE` 32 → 88,
-  `SANDHI_HTTP_OPT_STRUCT_SIZE` 96 → 128, `SANDHI_CONN_STRUCT_SIZE` 64 → 72, `SANDHI_REQCTX_SIZE` 80 → 112.
+  `SANDHI_HTTP_OPT_STRUCT_SIZE` 96 → 128, `SANDHI_CONN_STRUCT_SIZE` 64 → 72, `SANDHI_REQCTX_SIZE` 80 → 128.
+- **The bundles need cyrius 6.8.8** (6.7.22 before): they call `tls_get_last_error`, `tls_get_peer_alert` and `tls_set_fallback`.
 - A response, and a download's result, keep a copy of the URL in the request's allocator. When it does not fit, the request is
   `SANDHI_ERR_INTERNAL` and nothing is sent.
 - The buffered verbs, the `_auto` verbs and the download follow redirects by one rule in the source. They had a copy each.

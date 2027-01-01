@@ -668,7 +668,7 @@ fn _sandhi_stream_open_a(a, u, method, req, headers, opts, deadline_ms, err_cell
     var has_policy = 0;
     var policy = sandhi_http_options_get_tls_policy(opts);
     if (policy != 0 && sandhi_url_scheme(u) == SANDHI_URL_HTTPS) {
-        has_policy = 1;
+        if (_sandhi_tls_policy_binds(policy) == 1) { has_policy = 1; }
         store64(rc + SANDHI_REQCTX_OFF_TLS_POLICY, policy);
     }
     var conn = _sandhi_http_open_a(a, u, method, req,
@@ -723,7 +723,8 @@ fn _sandhi_stream_opts_mode_a(a, url, method, user_headers, body, body_len, cb, 
     if (sandhi_url_scheme(u) == SANDHI_URL_HTTPS) { tls = 1; }
     # A TLS policy on an HTTPS stream passes the pool by, as in `_sandhi_http_do_impl_a`.
     var pool = sandhi_http_options_get_pool(opts);
-    if (tls == 1 && sandhi_http_options_get_tls_policy(opts) != 0) { pool = 0; }
+    var policy = sandhi_http_options_get_tls_policy(opts);
+    if (tls == 1 && _sandhi_tls_policy_binds(policy) == 1) { pool = 0; }
     var keep = 0;
     if (pool != 0) { keep = 1; }
     var req = _sandhi_stream_build_req_a(a, u, method, hs, body_len, keep);
@@ -732,7 +733,7 @@ fn _sandhi_stream_opts_mode_a(a, url, method, user_headers, body, body_len, cb, 
     if (_sandhi_method_is_idempotent(method) == 1) { retry_ok = 1; }
     var reused = 0;
     var conn = 0;
-    if (pool != 0) { conn = _sandhi_pool_take(pool, host, port, tls); }
+    if (pool != 0) { conn = _sandhi_pool_take_policy(pool, host, port, tls, policy); }
     if (conn != 0) {
         reused = 1;
         _sandhi_conn_set_rw_ms(conn, sandhi_http_options_get_read_ms(opts), sandhi_http_options_get_write_ms(opts));

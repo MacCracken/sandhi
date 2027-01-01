@@ -2,25 +2,27 @@
 #
 # A TLS policy carries declarative intent that the connection layer
 # applies at handshake time: pin to a specific SPKI hash, present an
-# mTLS client certificate, override the system trust store.
+# mTLS client certificate, override the system trust store, allow TLS 1.2.
 #
 # Policies are additive — `sandhi_tls_policy_combine(a, b)` merges
 # two policies so callers can compose pinning + mTLS + custom CA
 # without a combinatorial explosion of constructors.
 #
 # Struct layout (48 bytes):
-#   +0   flags              (bitmask: PINNED | MTLS | CUSTOM_TRUST)
+#   +0   flags              (bitmask: PINNED | MTLS | CUSTOM_TRUST | MIN_VERSION)
 #   +8   pinned_spki_hex    (cstr — SHA-256 hex of Subject Public Key Info, or 0)
 #   +16  mtls_cert_path     (cstr — PEM cert path, or 0)
 #   +24  mtls_key_path      (cstr — PEM key path, or 0)
 #   +32  trust_store_path   (cstr — CA bundle file, or 0 for system default)
-#   +40  reserved           (future: verify callback fn ptr or flags)
+#   +40  min_version        (int — 0x0303 or 0x0304, or 0 for the default, 1.3
+#                            alone; 1.15.0, reserved before)
 
 enum SandhiTlsPolicyFlag {
     SANDHI_TLS_POLICY_DEFAULT      = 0;
     SANDHI_TLS_POLICY_PINNED       = 1;
     SANDHI_TLS_POLICY_MTLS         = 2;
     SANDHI_TLS_POLICY_CUSTOM_TRUST = 4;
+    SANDHI_TLS_POLICY_MIN_VERSION  = 8;
 }
 
 enum SandhiTlsPolicyOff {
@@ -30,6 +32,7 @@ enum SandhiTlsPolicyOff {
     SANDHI_TLS_POLICY_OFF_MTLS_KEY    = 24;
     SANDHI_TLS_POLICY_OFF_TRUST_STORE = 32;
     SANDHI_TLS_POLICY_OFF_RESERVED    = 40;
+    SANDHI_TLS_POLICY_OFF_MIN_VERSION = 40;
 }
 
 var SANDHI_TLS_POLICY_STRUCT_SIZE = 48;
@@ -156,6 +159,43 @@ fn sandhi_tls_policy_new_trust_store(bundle_path): i64 {
     return sandhi_tls_policy_new_trust_store_a(default_alloc(), bundle_path);
 }
 
+# The oldest TLS version that the caller accepts, allocated from `a`: 0x0303 (TLS 1.2,
+# `TLS_VERSION_1_2` of lib/tls_native.cyr) or 0x0304 (1.3). 0 for any other, and on OOM.
+#
+# Without this policy a request speaks TLS 1.3 alone, and a server that has 1.2 only refuses
+# it. With 0x0303 that server is reached:
+#   - TLS 1.3 comes first, always. Only when the server answers with the alert protocol_version
+#     (70) or handshake_failure (40), which is what such servers say, a second connection
+#     offers TLS 1.2. Nothing else brings it on: no cut connection, no timeout, no other alert.
+#     There is no third.
+#   - Somebody on the way can forge that alert. So the second connection says that it is one
+#     (RFC 7507), and a server that has TLS 1.3 refuses it, or shows it in its signed random
+#     (RFC 8446 §4.1.3): the request then fails as SANDHI_ERR_TLS. What is left to an attacker is
+#     to stop the request, which cutting the connection does as well.
+#   - The certificate and its name are checked as on TLS 1.3, and every other policy combined
+#     with this one holds on both tries.
+#   - `sandhi_http_tls_version` says which version an answer came over.
+#
+# Unlike the other policies it does not take the request off the pool and off HTTP/2. A
+# TLS 1.2 connection is kept apart there: only a request with this policy is given one. It
+# carries HTTP/1.1.
+#
+# 0x0304 takes a 0x0303 back in `_combine`. On the deprecated libssl backend, which negotiates
+# both versions by itself, 0x0303 changes nothing and 0x0304 fails closed. 1.15.0 (filed by
+# voyager)
+fn sandhi_tls_policy_new_min_version_a(a, version): i64 {
+    if (version != _SANDHI_TLS_1_2 && version != _SANDHI_TLS_1_3) { return 0; }
+    var p = _sandhi_tls_policy_empty_a(a);
+    if (p == 0) { return 0; }
+    store64(p + SANDHI_TLS_POLICY_OFF_FLAGS, SANDHI_TLS_POLICY_MIN_VERSION);
+    store64(p + SANDHI_TLS_POLICY_OFF_MIN_VERSION, version);
+    return p;
+}
+
+fn sandhi_tls_policy_new_min_version(version): i64 {
+    return sandhi_tls_policy_new_min_version_a(default_alloc(), version);
+}
+
 # ================================================================
 # Combine — merge two policies into one.
 # ================================================================
@@ -199,6 +239,11 @@ fn sandhi_tls_policy_combine_a(alloc, a, b): i64 {
     if (trust_b != 0) { store64(out + SANDHI_TLS_POLICY_OFF_TRUST_STORE, trust_b); }
     else              { store64(out + SANDHI_TLS_POLICY_OFF_TRUST_STORE, trust_a); }
 
+    var min_a = load64(a + SANDHI_TLS_POLICY_OFF_MIN_VERSION);
+    var min_b = load64(b + SANDHI_TLS_POLICY_OFF_MIN_VERSION);
+    if (min_b != 0) { store64(out + SANDHI_TLS_POLICY_OFF_MIN_VERSION, min_b); }
+    else            { store64(out + SANDHI_TLS_POLICY_OFF_MIN_VERSION, min_a); }
+
     return out;
 }
 
@@ -233,6 +278,29 @@ fn sandhi_tls_policy_mtls_key(p): i64 {
 fn sandhi_tls_policy_trust_store(p): i64 {
     if (p == 0) { return 0; }
     return load64(p + SANDHI_TLS_POLICY_OFF_TRUST_STORE);
+}
+
+# The oldest TLS version that `p` accepts, 0x0303 or 0x0304, or 0 when it says nothing of it
+# (1.3 alone then). 1.15.0
+fn sandhi_tls_policy_min_version(p): i64 {
+    if (p == 0) { return 0; }
+    return load64(p + SANDHI_TLS_POLICY_OFF_MIN_VERSION);
+}
+
+# 1 when `p` allows TLS 1.2.
+fn _sandhi_tls_policy_allows_12(p): bool {
+    return sandhi_tls_policy_min_version(p) == _SANDHI_TLS_1_2;
+}
+
+# 1 when a connection opened under `p` is for the request that asked for it alone, so neither
+# pooled nor promoted to h2: every policy, but one that says nothing beside the version. That one
+# asks nothing of a connection that the pool does not know (`_SANDHI_POOL_TLS12`), unless it
+# wants TLS 1.3 of a backend that cannot promise it. 1.15.0
+fn _sandhi_tls_policy_binds(p): bool {
+    if (p == 0) { return false; }
+    if (sandhi_tls_policy_flags(p) != SANDHI_TLS_POLICY_MIN_VERSION) { return true; }
+    if (sandhi_tls_policy_min_version(p) == _SANDHI_TLS_1_2) { return false; }
+    return sandhi_tls_policy_min_version(p) != _SANDHI_TLS_1_3 || tls_get_backend() != TLS_BACKEND_NATIVE;
 }
 
 fn sandhi_tls_policy_has_flag(p, flag): i64 {

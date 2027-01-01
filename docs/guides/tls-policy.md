@@ -14,6 +14,8 @@ a combinatorial mess of constructors.
   auth with cert-based identity).
 - **Custom trust store** — air-gapped environment, private CA, or just
   "ignore the system store and use this bundle".
+- **TLS 1.2** — you have to reach servers that speak nothing newer. Without a policy sandhi
+  speaks TLS 1.3 alone.
 
 If none of those apply, you don't need a policy — plain `sandhi_conn_open` /
 `sandhi_http_get` uses the system trust store with peer verification enabled.
@@ -34,6 +36,9 @@ var p_mtls = sandhi_tls_policy_new_mtls("/etc/sandhi/client.pem",
 
 # Custom CA bundle.
 var p_trust = sandhi_tls_policy_new_trust_store("/etc/sandhi/ca-bundle.pem");
+
+# TLS 1.2 allowed, for a server without 1.3 (since 1.15.0).
+var p_old = sandhi_tls_policy_new_min_version(TLS_VERSION_1_2);
 ```
 
 SPKI hash format: the SHA-256 digest of the Subject Public Key Info as 64 hex digits,
@@ -107,13 +112,42 @@ each advertises only what the client then speaks.
 
 Attach the policy to an options struct; the request opens through it (HTTPS only —
 a policy on a plain-HTTP URL is ignored). Policy-bound connections are single-use
-(not pooled).
+(not pooled), but for a policy that says nothing beside the TLS version.
 
 ```
 var opts = sandhi_http_options_new();
 sandhi_http_options_tls_policy(opts, pinned_policy);
 var r = sandhi_http_get_opts(url, 0, opts);
 ```
+
+## A server with TLS 1.2 only
+
+sandhi offers TLS 1.3 alone, and a server without it refuses the handshake: `SANDHI_ERR_TLS`,
+with `sandhi_http_tls_error(r)` -17 and the alert 70 or 40. To reach such servers, say so
+(since 1.15.0):
+
+```
+sandhi_http_options_tls_policy(opts, sandhi_tls_policy_new_min_version(TLS_VERSION_1_2));
+var r = sandhi_http_get_opts(url, 0, opts);
+if (sandhi_http_tls_version(r) == TLS_VERSION_1_2) { }       # an old server: tell the user
+```
+
+- **TLS 1.3 comes first, for every server.** Only after the alert protocol_version (70) or
+  handshake_failure (40) does sandhi connect once more, with TLS 1.2. No cut connection, no
+  timeout and no other alert brings that on, and there is no third try.
+- **It cannot be used to force the older version on a server that has the newer.** Anyone on the
+  way can write such an alert. So the second connection says that it is one (RFC 7507), and a
+  server that has TLS 1.3 refuses it, with the alert 86 or `TLS_ERR_VERSION`. Then something broke
+  the first try. Do not go on with TLS 1.2 by another road. (`TLS_ERR_VERSION` is also what a
+  server older than TLS 1.2 ends in.)
+- It combines with a pin, a trust store and a client certificate, which hold on both tries.
+  `sandhi_tls_policy_new_min_version(TLS_VERSION_1_3)` at the right of `_combine` takes the word
+  back.
+- Alone it leaves the request its pool and its HTTP/2. The pool keeps a connection with TLS 1.2
+  apart, and gives it only to a request that allows it. Such a connection carries HTTP/1.1.
+- To such a server every new connection is two, so a pool is worth more than usual.
+- The deprecated libssl backend negotiates both versions by itself: the word changes nothing
+  there, and a policy that asks for 1.3 alone fails closed.
 
 ## Why a connection failed, and the version it spoke
 
@@ -129,7 +163,8 @@ answer for a response, a stream's result and a download's result:
 |---|---|---|
 | `TLS_ERR_CERT_INVALID` (-6) | 0 | nobody trusted has signed this site's certificate, or its dates are over |
 | `TLS_ERR_CERT_HOSTNAME_MISMATCH` (-7) | 0 | the certificate is for another name |
-| `TLS_ERR_ALERT` (-17) | 70 or 40 | the site speaks no TLS that we do: it may be too old |
+| `TLS_ERR_ALERT` (-17) | 70 or 40 | the site speaks no TLS that we do: it may be too old ([above](#a-server-with-tls-12-only)) |
+| `TLS_ERR_ALERT` (-17) | 86 | the site has TLS 1.3 and refused a second try with 1.2: something on the way broke the first |
 | `TLS_ERR_ALERT` (-17) | 116 | the site wants a client certificate |
 | `TLS_ERR_CLOCK` (-24) | 0 | this machine has no usable clock, so no certificate's dates can be judged |
 | 0 | 0 | sandhi refused it: a redirect from https to http, a pin that does not match, a policy that cannot be enforced |
