@@ -21,9 +21,9 @@ at 1.0.0 / Cyrius v5.7.0 ([ADR 0002](docs/adr/0002-clean-break-fold-at-cyrius-v5
 Patches land here first; `dist/sandhi.cyr` is regenerated each release and a
 small cyrius slot re-folds it.
 
-Current: **1.15.0**, pinned to **Cyrius 6.8.8**. **9,199 test assertions green** across thirteen
+Current: **1.15.0**, pinned to **Cyrius 6.8.8**. **9,212 test assertions green** across thirteen
 suites (sandhi, h2, alloc, rpc, server, client, h2_live, stream, discovery, answer, cookie, clock,
-raw-include) on Linux. CI also runs the suites on macOS and on Windows (9,021 under wine, where rows
+raw-include) on Linux. CI also runs the suites on macOS and on Windows (9,034 under wine, where rows
 that need fork, signals or AF_UNIX skip), plus a `cyrius fuzz` harness suite (18
 parser-robustness harnesses). Builds clean for x86_64,
 aarch64, and the **AGNOS** target. `cyrius build --release` makes an optimized build of a program and of
@@ -173,7 +173,7 @@ cyrius test  tests/h2_live.tcyr                             # h2 over loopback (
 cyrius test  tests/stream.tcyr                              # SSE / stream / download (626 assertions)
 cyrius test  tests/discovery.tcyr                           # discovery (77 assertions)
 cyrius test  tests/answer.tcyr                              # what an answer tells, and what its caller decides (1,796 assertions)
-cyrius test  tests/cookie.tcyr                              # the cookie jar (1,077 assertions)
+cyrius test  tests/cookie.tcyr                              # the cookie jar (1,090 assertions)
 cyrius test  tests/clock.tcyr                               # a host with no readable clock (34 assertions, Linux)
 cyrius fuzz                                                 # parser-robustness harnesses (fuzz/*.fcyr + tests/sandhi.fcyr)
 cyrius lint  $(find src -name '*.cyr')                      # static checks (warn-as-fail in CI; recurses into src/http/h2/)

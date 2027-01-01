@@ -100,10 +100,10 @@ cyrius 6.8.9 is to do that.
 
 ### Verified
 
-- **9,199 assertions** on Linux x86_64 in thirteen suites (6,298 at 1.14.16), the same plain and optimized: sandhi 1,154, h2 1,798,
-  alloc 677, rpc 500, server 437, client 720, h2_live 302, stream 626, discovery 77, clock 34, answer 1,796, cookie 1,077,
+- **9,212 assertions** on Linux x86_64 in thirteen suites (6,298 at 1.14.16), the same plain and optimized: sandhi 1,154, h2 1,798,
+  alloc 677, rpc 500, server 437, client 720, h2_live 302, stream 626, discovery 77, clock 34, answer 1,796, cookie 1,090,
   raw include 1. All 18 fuzz harnesses plain, optimized and under poison.
-- The jar against a second implementation, written in Python from the RFC's text: the same answers over 1,159,000 random rows of
+- The jar against a second implementation of the same rules, written in Python: the same answers over 2,897,000 random rows of
   dates, `Set-Cookie` fields, `Cookie` lines, rules, limits, and saving and loading.
 - Against OpenSSL's server on the deprecated libssl backend: a TLS 1.2 session is taken up again within a jar though its cookies
   change, and never by another jar. cyrius's own TLS keeps no sessions.

@@ -19344,10 +19344,17 @@ const _SANDHI_COOKIE_HOST_CELL = 264;    # '=', a host of 253 bytes, its NUL
 # the host as a cstr. Its length, or 0 when it is no host that can have cookies. Lower case, without
 # the dot that may end a name, an IPv6 address as its eight groups: a second spelling would get
 # round a rule. Labels are 1 to 63 of a-z, 0-9, '-' and '_'.
+#
+# An address with a dot behind it is none. A request for http://127.0.0.1./ asks a nameserver for
+# that name, and whoever answers would get the cookies of 127.0.0.1.
 fn _sandhi_cookie_canon(s, n, cell): i64 {
     store8(cell, 61);
     store8(cell + 1, 0);
-    if (n > 0 && load8(s + n - 1) == 46) { n = n - 1; }
+    var dot = 0;
+    if (n > 0 && load8(s + n - 1) == 46) {
+        dot = 1;
+        n = n - 1;
+    }
     if (n <= 0 || n > _SANDHI_COOKIE_HOST_MAX) { return 0; }
     var h = cell + 1;
     var label = 0;
@@ -19368,6 +19375,7 @@ fn _sandhi_cookie_canon(s, n, cell): i64 {
         i = i + 1;
     }
     store8(h + n, 0);
+    if (dot == 1 && _sandhi_cookie_is_addr(h) == 1) { return 0; }
     if (v6 == 1) { return _sandhi_cookie_canon_v6(h); }
     if (label == 0) { return 0; }
     return n;
@@ -19423,8 +19431,8 @@ fn _sandhi_cookie_below(h, d): bool {
 
 # Where in the host `h` the name of its site begins: the shortest name above or equal to `h` that
 # is no public suffix, by the program's `check(ctx, name)`. -1 without a check. The word at
-# `self_cell` becomes 1 when `h` is a public suffix itself. A name without a dot counts as one and
-# is not asked; an address is its own site.
+# `self_cell` becomes 1 when `h` is a public suffix itself: it is a site alone, and the names below it
+# are others'. A name without a dot counts as one and is not asked; an address is its own site.
 #
 # §5.7 asks of the one name in `Domain` alone. Below a suffix such as *.compute.amazonaws.com
 # a host could then set a cookie for amazonaws.com, which is no suffix; so the walk begins at the
@@ -19876,7 +19884,8 @@ fn _sandhi_jar_tick(jar): i64 {
 
 # Put the new cookie `c` into the jar, in the place of slot `old`, or with -1 behind the others,
 # for which room is made: in its domain, in `site` (0: none is known) and in the jar. 0, or
-# SANDHI_COOKIE_WHY_NO_ROOM, and then `c` is gone. Under the lock.
+# SANDHI_COOKIE_WHY_NO_ROOM, and then `c` is gone. `site` is 0 for a public suffix too: what
+# is below it is no part of its site, and would be put out for it. Under the lock.
 fn _sandhi_jar_put(jar, c, old, site, now, safe): i64 {
     store64(c + _SANDHI_COOKIE_OFF_USED, _sandhi_jar_tick(jar));
     if (old >= 0) {
@@ -20503,7 +20512,9 @@ fn _sandhi_jar_take_one(jar, q, s, n): i64 {
     var c = _sandhi_cookie_make(nm, nl, va, vl, dom, path, pl, flags, end);
     if (c == 0) { return SANDHI_COOKIE_WHY_NO_ROOM; }
     var site = 0;
-    if (load64(q + _SANDHI_COOKIE_Q_SITE) >= 0) { site = _sandhi_cookie_host(q) + load64(q + _SANDHI_COOKIE_Q_SITE); }
+    if (load64(q + _SANDHI_COOKIE_Q_SITE) >= 0 && load64(q + _SANDHI_COOKIE_Q_SUFFIX) == 0) {
+        site = _sandhi_cookie_host(q) + load64(q + _SANDHI_COOKIE_Q_SITE);
+    }
     return _sandhi_jar_put(jar, c, old, site, now, safe);
 }
 
@@ -20763,7 +20774,7 @@ fn _sandhi_jar_load_line(jar, s, b, e): bool {
     _sandhi_jar_unlock(jar);
     var self[8];
     var site = _sandhi_cookie_site(dom, check, ctx, &self);
-    if (site >= 0) { site = dom + site; }
+    if (site >= 0 && load64(&self) == 0) { site = dom + site; }
     else { site = 0; }
     _sandhi_jar_lock(jar);
     var ok = _sandhi_jar_load_one(jar, f, n, dom, site, path, pl, fl, end);
