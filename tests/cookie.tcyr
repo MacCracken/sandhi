@@ -1975,7 +1975,8 @@ fn _tc_answer(p) {
     return "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
 }
 
-# Read one request's head and its Content-Length body into `buf`: 1, or 0 when the client has gone.
+# Read one request's head and its Content-Length body into `buf`: 1, or 0 when the client has gone or
+# begins a TLS handshake (22), which this server does not speak.
 fn _tc_read(c, buf) {
     var have = 0;
     var want = 0;
@@ -1984,6 +1985,7 @@ fn _tc_read(c, buf) {
         if (have >= 130000) { return 0; }
         var rt, n = sock_recv(c, buf + have, 130000 - have);
         if (is_err_result(rt) == 1 || n <= 0) { return 0; }
+        if (load8(buf) == 22) { return 0; }
         have = have + n;
         store8(buf + have, 0);
         var e = strstr(buf, "\r\n\r\n");

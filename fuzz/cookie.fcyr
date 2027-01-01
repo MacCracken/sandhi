@@ -5,6 +5,11 @@
 #
 #   fields   the parser of Set-Cookie: every offset is inside the field, and what it takes can
 #            stand in a Cookie line as it is.
+#   jar      one jar, forty steps of answers, requests, rules, options and time over few hosts. The
+#            harness writes into each value who set it: a cookie goes only where that host could
+#            send it, a Secure one never over http, nothing to a blocked host; the limits hold.
+#   file     a saved text that was changed: what is loaded is saved and loaded again without a
+#            difference, and is under the same limits.
 # Stdlib auto-included via cyrius.cyml; sandhi modules below (single-pass order).
 
 include "src/version_str.cyr"
@@ -164,6 +169,242 @@ fn _ck_fields_case(k) {
     return 0;
 }
 
+# ================================================================
+# The jar
+# ================================================================
+
+const _CK_HOSTS = 12;
+var _ck_hosts = 0;
+var _ck_paths = 0;
+var _ck_pages = 0;
+var _ck_rules = 0;
+var _ck_tails = 0;
+
+# The public suffixes of the harness: com, uk, co.uk, io, github.io and what is right below cw.example.com.
+fn _ck_is_suffix(ctx, name) {
+    if (streq(name, "co.uk") == 1 || streq(name, "github.io") == 1) { return 1; }
+    return streq(name, "b.cw.example.com");
+}
+
+# "<scheme>://<host><path>" in `a`.
+fn _ck_url(a, https, host, path) {
+    var s = "http://";
+    if (https == 1) { s = "https://"; }
+    var n = strlen(s);
+    var u = alloc_via(a, n + strlen(host) + strlen(path) + 1);
+    memcpy(u, s, n);
+    memcpy(u + n, host, strlen(host));
+    memcpy(u + n + strlen(host), path, strlen(path) + 1);
+    return u;
+}
+
+# 1 when a cookie that host `s` set may go to host `t`, by the harness's own look at the names: the same host,
+# or with the check two of one site.
+fn _ck_may(check, s, t) {
+    if (streq(s, t) == 1) { return 1; }
+    if (check == 0) { return 0; }
+    var w[8];
+    var so = _sandhi_cookie_site(s, &_ck_is_suffix, 0, &w);
+    var to = _sandhi_cookie_site(t, &_ck_is_suffix, 0, &w);
+    if (_sandhi_cookie_is_addr(s) == 1 || _sandhi_cookie_is_addr(t) == 1) { return 0; }
+    return streq(s + so, t + to);
+}
+
+# Look at the line `l` for host number `h`: every value that the harness wrote is "v<set by><s or p>.", s for
+# an answer over https with Secure.
+fn _ck_line_ok(l, check, h, https) {
+    var i = 0;
+    while (load8(l + i) != 0) {
+        var c = load8(l + i);
+        if ((c < 32 && c != 9) || c == 127) { syscall(60, 50); }
+        if (c == 126) {
+            var by = load8(l + i + 1) - 97;
+            if (by >= 0 && by < _CK_HOSTS) {
+                if (_ck_may(check, load64(_ck_hosts + 8 + by * 8), load64(_ck_hosts + 8 + h * 8)) != 1) { syscall(60, 51); }
+                if (load8(l + i + 2) == 115 && https == 0) { syscall(60, 52); }
+            }
+        }
+        i = i + 1;
+    }
+    return i;
+}
+
+# The cookies of the jar, looked at one by one.
+fn _ck_jar_ok(jar, most, per) {
+    var n = load64(jar + _SANDHI_JAR_COUNT);
+    if (n > most) { syscall(60, 53); }
+    var i = 0;
+    var made = 0;
+    while (i < n) {
+        var c = _sandhi_jar_at(jar, i);
+        if (load64(c + _SANDHI_COOKIE_OFF_MADE) <= made) { syscall(60, 54); }
+        made = load64(c + _SANDHI_COOKIE_OFF_MADE);
+        var d = sandhi_cookie_domain(c);
+        if (load64(c + _SANDHI_COOKIE_OFF_HASH) != _sandhi_cookie_hash(d)) { syscall(60, 55); }
+        if (load8(sandhi_cookie_path(c)) != 47) { syscall(60, 56); }
+        var k = 0;
+        var j = 0;
+        while (j < n) {
+            var o = _sandhi_jar_at(jar, j);
+            if (streq(sandhi_cookie_domain(o), d) == 1) { k = k + 1; }
+            if (j != i && streq(sandhi_cookie_domain(o), d) == 1
+              && streq(sandhi_cookie_name(o), sandhi_cookie_name(c)) == 1
+              && streq(sandhi_cookie_path(o), sandhi_cookie_path(c)) == 1
+              && ((sandhi_cookie_flags(o) ^ sandhi_cookie_flags(c)) & SANDHI_COOKIE_F_HOST_ONLY) == 0) {
+                syscall(60, 57);
+            }
+            j = j + 1;
+        }
+        if (k > per) { syscall(60, 58); }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn _ck_jar_case(k) {
+    var a = fz_arena();
+    var jar = sandhi_cookie_jar_new();
+    if (jar == 0) { syscall(60, 40); }
+    var check = fz_below(2);
+    if (check == 1) { sandhi_cookie_jar_suffix_check(jar, &_ck_is_suffix, 0); }
+    var most = 3 + fz_below(30);
+    var per = 1 + fz_below(6);
+    var room = 16 + fz_below(200);
+    sandhi_cookie_jar_set(jar, SANDHI_COOKIE_OPT_TOTAL, most);
+    sandhi_cookie_jar_set(jar, SANDHI_COOKIE_OPT_PER_DOMAIN, per);
+    sandhi_cookie_jar_set(jar, SANDHI_COOKIE_OPT_SEND_BYTES, room);
+    sandhi_cookie_jar_set(jar, SANDHI_COOKIE_OPT_TAKE, fz_below(3));
+    sandhi_cookie_jar_set(jar, SANDHI_COOKIE_OPT_SAME_SITE, fz_below(3));
+    var steps = 0;
+    while (steps < 40) {
+        var h = fz_below(_CK_HOSTS);
+        var https = fz_below(2);
+        var url = _ck_url(a, https, load64(_ck_hosts + 8 + h * 8), _ck_any(_ck_paths));
+        var o = sandhi_http_options_new_a(a);
+        sandhi_http_options_cookie_site(o, _ck_any(_ck_pages));
+        if (fz_below(2) == 1) { sandhi_http_options_cookie_site(o, 0); }
+        sandhi_http_options_cookie_page_load(o, fz_below(2));
+        var what = fz_below(10);
+        var blocked[8];
+        var v = sandhi_cookie_jar_judge_a(a, jar, url, o, &blocked);
+        if (what < 5) {
+            # "<name>=~<who><s or p>.<something>", so that a line tells who set what is in it.
+            var n = _ck_add(0, _ck_any(_ck_names));
+            n = _ck_add(n, "=~");
+            store8(_ck_f + n, 97 + h);
+            store8(_ck_f + n + 1, 112);
+            n = n + 2;
+            var secure = fz_below(2);
+            if (secure == 1) { store8(_ck_f + n - 1, 115); }
+            n = _ck_add(n, _ck_any(_ck_tails));
+            if (secure == 1) { n = _ck_add(n, "; Secure"); }
+            var parts = fz_below(5);
+            while (parts > 0) {
+                n = _ck_add(n, "; ");
+                n = _ck_add(n, _ck_any(_ck_attrs));
+                parts = parts - 1;
+            }
+            if (fz_one_in(6) == 1) { n = fz_mutate(_ck_f, n, _CK_CAP); }
+            store8(_ck_f + n, 0);
+            # A mark that a mutation made, or one that says Secure no more, says nothing.
+            var f = fz_exact(a, _ck_f, strlen(_ck_f) + 1);
+            var p[104];
+            if (_sandhi_cookie_parse(f, strlen(f), 4096, &p) == 0) {
+                var at = 0;
+                while (at < 32) {
+                    var i = load64(&p + at);
+                    var end = load64(&p + at + 8);
+                    while (i < end) {
+                        if (load8(f + i) == 126) {
+                            if (i + 1 < end) { store8(f + i + 1, 97 + h); }
+                            if (i + 2 < end) { store8(f + i + 2, 112 + (load64(&p + 64) & 1) * 3); }
+                        }
+                        i = i + 1;
+                    }
+                    at = at + 16;
+                }
+            }
+            var hs = sandhi_headers_new_a(a);
+            vec_push_a(a, hs, _sandhi_hdr_entry_new_a(a, "Set-Cookie", f));
+            var was = load64(jar + _SANDHI_JAR_COUNT);
+            var got = sandhi_cookie_jar_take(jar, url, hs, o);
+            fz_mix(got);
+            if (v == SANDHI_COOKIE_BLOCK && (got != 0 || load64(jar + _SANDHI_JAR_COUNT) != was)) { syscall(60, 41); }
+        } elif (what < 8) {
+            var m = "GET";
+            if (fz_one_in(3) == 1) { m = "POST"; }
+            var l = sandhi_cookie_jar_line_a(a, jar, m, url, o);
+            fz_mix_cstr(l);
+            if (l != 0) {
+                if (v == SANDHI_COOKIE_BLOCK) { syscall(60, 42); }
+                if (strlen(l) > room || strlen(l) == 0) { syscall(60, 43); }
+                _ck_line_ok(l, check, h, https);
+            }
+        } elif (what == 8) {
+            var verdict = 1 << fz_below(3);
+            if (fz_one_in(3) == 1) { fz_mix(sandhi_cookie_jar_rule_remove(jar, verdict, _ck_any(_ck_rules))); }
+            else { fz_mix(sandhi_cookie_jar_rule(jar, verdict, _ck_any(_ck_rules))); }
+        } else {
+            if (fz_one_in(4) == 1) { fz_mix(sandhi_cookie_jar_remove(jar, _ck_any(_ck_rules))); }
+            elif (load64(jar + _SANDHI_JAR_COUNT) > 0) {
+                # time goes by: one of them has ended
+                var c = _sandhi_jar_at(jar, fz_below(load64(jar + _SANDHI_JAR_COUNT)));
+                store64(c + _SANDHI_COOKIE_OFF_EXPIRES, 1);
+                store64(jar + _SANDHI_JAR_SWEPT, 0);
+            }
+        }
+        _ck_jar_ok(jar, most, per);
+        steps = steps + 1;
+    }
+    sandhi_cookie_jar_free(jar);
+    return 0;
+}
+
+# ================================================================
+# The file
+# ================================================================
+
+fn _ck_file_case(k) {
+    var a = fz_arena();
+    var t = "sandhi cookies 1\nexample.com\t/\t2\t1900000000\ta=b=c\td\nwww.example.com\t/x\t69\t1900000001\t__Secure-n=\nwww.example.com\t/\t5\t1900000002\t__Host-h=1\n0:0:0:0:0:0:0:1\t/\t4\t1900000003\t=six\n10.1.2.3\t/a b\t4\t1\tx=y\ncom\t/\t0\t99999999999999\tq=\"r\"\n";
+    var n = strlen(t);
+    memcpy(_ck_f, t, n);
+    var rounds = fz_below(4);
+    while (rounds > 0) {
+        n = fz_mutate(_ck_f, n, _CK_CAP);
+        rounds = rounds - 1;
+    }
+    var s = fz_exact(a, _ck_f, n);
+    var j1 = sandhi_cookie_jar_new();
+    var j2 = sandhi_cookie_jar_new();
+    if (j1 == 0 || j2 == 0) { syscall(60, 60); }
+    if (fz_below(2) == 1) { sandhi_cookie_jar_suffix_check(j1, &_ck_is_suffix, 0); }
+    sandhi_cookie_jar_set(j1, SANDHI_COOKIE_OPT_MAX_AGE, 1 << 40);
+    sandhi_cookie_jar_set(j2, SANDHI_COOKIE_OPT_MAX_AGE, 1 << 40);
+    var got = sandhi_cookie_jar_load(j1, s, n);
+    fz_mix(got);
+    if (got < 0 && load64(j1 + _SANDHI_JAR_COUNT) != 0) { syscall(60, 61); }
+    if (got >= 0 && load64(j1 + _SANDHI_JAR_COUNT) > got) { syscall(60, 62); }
+    _ck_jar_ok(j1, 3000, 50);
+    var t1 = sandhi_cookie_jar_save_a(a, j1);
+    if (sandhi_cookie_jar_load(j2, t1, strlen(t1)) != load64(j1 + _SANDHI_JAR_COUNT)) { syscall(60, 63); }
+    if (streq(sandhi_cookie_jar_save_a(a, j2), t1) != 1) { syscall(60, 64); }
+    # Not the text itself: an end that was brought nearer has today in it.
+    var i = 0;
+    while (i < load64(j1 + _SANDHI_JAR_COUNT)) {
+        var c = _sandhi_jar_at(j1, i);
+        fz_mix_cstr(sandhi_cookie_domain(c));
+        fz_mix_cstr(sandhi_cookie_path(c));
+        fz_mix_cstr(sandhi_cookie_name(c));
+        fz_mix_cstr(sandhi_cookie_value(c));
+        fz_mix(sandhi_cookie_flags(c));
+        i = i + 1;
+    }
+    sandhi_cookie_jar_free(j1);
+    sandhi_cookie_jar_free(j2);
+    return 0;
+}
+
 fn main() {
     alloc_init();
     fl_init();
@@ -172,7 +413,16 @@ fn main() {
     _ck_values = _ck_list("1\n2\nx y\n\n\"q\"\n__Host-x\nv=w\n\xe9\nt\tt\n  z  \n%00\n");
     _ck_attrs = _ck_list("Secure\nsecure \nHttpOnly\nPath=/\nPath=/a\npath=/a/b\nPath=\nPath=x\nPath=/a b\nDomain=example.com\nDomain=.example.com\nDomain=www.example.com\nDomain=other.co.uk\nDomain=co.uk\nDomain=\nDomain=com\ndomain=..example.com\nDomain=10.1.2.3\nMax-Age=1000000\nMax-Age=0\nmax-age=-5\nMax-Age=+5\nMax-Age=\nMax-Age=99999999999999999999999\nMax-Age=5x\nSameSite=Lax\nSameSite=strict\nSameSite=None\nSameSite=None; Secure\nSameSite=\nSameSite=foo\nFoo=bar\n\n=\n");
     _ck_dates = _ck_list("Wed, 21 Oct 2037 07:28:00 GMT\nThu, 01 Jan 1970 00:00:00 GMT\nSunday, 06-Nov-94 08:49:37 GMT\nSun Nov  6 08:49:37 2094\n31 Dec 9999 23:59:59\n29 Feb 2100 12:00:00\n1 Jan 1601 0:0:0\njunk\n08:49:37 2040 6 nov\n\n");
-    return fz_run("cookie fields fuzz", 50000, &_ck_fields_case);
+    _ck_hosts = _ck_list("example.com\nwww.example.com\na.b.example.com\nother.co.uk\nx.other.co.uk\nu.github.io\ngithub.io\n10.1.2.3\nlocalhost\nt.b.cw.example.com\nv.t.b.cw.example.com\ncom\n");
+    _ck_paths = _ck_list("\n/\n/a\n/a/\n/a/b\n/a/b/c?x=/y\n/ab\n");
+    _ck_pages = _ck_list("example.com\nhttps://www.example.com/x\nhttp://example.com/\nhttps://other.co.uk/\n\nno host\ngithub.io\n10.1.2.3\n");
+    _ck_rules = _ck_list("example.com\n=example.com\nwww.example.com\ncom\nco.uk\n=x.other.co.uk\ngithub.io\n10.1.2.3\nlocalhost\nEXAMPLE.com.\nno host\n");
+    _ck_tails = _ck_list(".\n.1\n. x y\n.\"q\"\n.xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n.=\n");
+    var rc = fz_run("cookie fields fuzz", 50000, &_ck_fields_case);
+    if (rc != 0) { return rc; }
+    rc = fz_run("cookie jar fuzz", 10000, &_ck_jar_case);
+    if (rc != 0) { return rc; }
+    return fz_run("cookie file fuzz", 20000, &_ck_file_case);
 }
 
 var _ec = main();

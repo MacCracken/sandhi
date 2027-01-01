@@ -32,6 +32,7 @@ include "src/http/h2/dispatch.cyr"
 include "src/http/sse.cyr"
 include "src/http/stream.cyr"
 include "src/http/retry.cyr"
+include "src/http/cookie.cyr"
 include "src/tls_policy/alpn.cyr"
 include "src/rpc/json.cyr"
 include "src/rpc/dispatch.cyr"
@@ -3416,6 +3417,100 @@ fn _l_kept_entries(c): i64 {
     return n;
 }
 
+# ================================================================
+# 1.15.0 — the cookie jar
+# ================================================================
+
+var _l_ck_trace = 0;
+var _l_ck_len = 0;
+
+# Answer `arg` requests. Each is written down as "<path>[<its Cookie>] ", a line of over 1,000 bytes as
+# its length. "/login" is a 302 to /home that sets two cookies, "/home" a 200 that sets one.
+fn _l_peer_cookies(arg) {
+    var dec = sandhi_h2_conn_dec_table(_l_peer);
+    var hb = alloc(1024);
+    var k = 0;
+    while (k < arg) {
+        reset_via(_l_pa);
+        var res = alloc_via(_l_pa, 16);
+        if (sandhi_h2_conn_recv_frame_a(_l_pa, _l_peer, res) < 0) { return 0; }
+        var hdr = load64(res);
+        if (sandhi_h2_hdr_type(hdr) != SANDHI_H2_FRAME_HEADERS) { continue; }
+        var sid = sandhi_h2_hdr_stream_id(hdr);
+        var n = sandhi_h2_hdr_length(hdr);
+        var path = "";
+        var ck = "";
+        var cells[24];
+        store64(&cells, 0);
+        while (load64(&cells) < n) {
+            var r = sandhi_hpack_decode_field_a(_l_pa, dec, load64(res + 8), n, &cells, &cells + 8, &cells + 16);
+            if (r < 0) { return 0; }
+            if (r != _SANDHI_HPACK_TBL_UPDATE) {
+                if (streq(load64(&cells + 8), ":path") == 1) { path = load64(&cells + 16); }
+                if (streq(load64(&cells + 8), "cookie") == 1) { ck = load64(&cells + 16); }
+            }
+        }
+        if (strlen(ck) > 1000) {
+            _l_ck_len = strlen(ck);
+            ck = "long";
+        }
+        str_builder_add_cstr(_l_ck_trace, path);
+        str_builder_add_cstr(_l_ck_trace, "[");
+        str_builder_add_cstr(_l_ck_trace, ck);
+        str_builder_add_cstr(_l_ck_trace, "] ");
+        var o = 0;
+        if (streq(path, "/login") == 1) {
+            o = _l_lit(hb, 0, ":status", "302");
+            o = _l_lit(hb, o, "location", "/home");
+            o = _l_lit(hb, o, "set-cookie", "sid=1; Path=/");
+            o = _l_lit(hb, o, "set-cookie", "step=2; Path=/home");
+        } else {
+            o = _l_lit(hb, 0, ":status", "200");
+            if (streq(path, "/home") == 1) { o = _l_lit(hb, o, "set-cookie", "seen=1; Path=/"); }
+        }
+        _l_send(SANDHI_H2_FRAME_HEADERS, SANDHI_H2_FLAG_END_HEADERS | SANDHI_H2_FLAG_END_STREAM, sid, hb, o);
+        k = k + 1;
+    }
+    return 0;
+}
+
+# The jar over HTTP/2: each hop of `_auto` has its own line, every answer is read, and the longest line that a jar
+# makes arrives whole.
+fn test_h2l_cookie_jar() {
+    if (_l_setup(29934) != 0) { _l_skip("h2 cookies: loopback or threads unavailable — skipped"); return 0; }
+    var h2c = sandhi_h2_conn_new(_l_conn(_l_cfd));
+    _l_ck_trace = str_builder_new();
+    var jar = sandhi_cookie_jar_new();
+    var o = _l_opts(29934, h2c, 5000);
+    sandhi_http_options_follow_redirects(o, 1);
+    sandhi_http_options_cookies(o, jar);
+    var peer = thread_create(&_l_peer_cookies, 5);
+    var r = sandhi_http_get_auto("http://127.0.0.1:29934/login", 0, o);
+    assert_eq(sandhi_http_status(r), 200, "h2 cookies: the page behind the login");
+    sandhi_http_get_auto("http://127.0.0.1:29934/home", 0, o);
+    sandhi_http_options_cookies(o, 0);
+    sandhi_http_get_auto("http://127.0.0.1:29934/x", 0, o);
+    sandhi_http_options_cookies(o, jar);
+    var h = sandhi_headers_new();
+    var v = alloc(4096);
+    memset(v, 97, 4090);
+    store8(v + 4090, 0);
+    sandhi_headers_add(h, "Set-Cookie", str_cstr(str_cat(str_from("a="), str_from(v))));
+    store8(v + 4079, 0);
+    sandhi_headers_add(h, "Set-Cookie", str_cstr(str_cat(str_from("b="), str_from(v))));
+    sandhi_cookie_jar_take(jar, "http://127.0.0.1:29934/", h, 0);
+    r = sandhi_http_get_auto("http://127.0.0.1:29934/y", 0, o);
+    assert_eq(sandhi_http_err_kind(r), SANDHI_OK, "h2 cookies: a line near the limit");
+    thread_join(peer);
+    assert_streq(str_cstr(str_builder_build(_l_ck_trace)),
+      "/login[] /home[step=2; sid=1] /home[step=2; sid=1; seen=1] /x[] /y[long] ", "h2 cookies: what each request had");
+    assert_eq(_l_ck_len, 8190, "h2 cookies: the longest line that a jar makes");
+    sandhi_cookie_jar_free(jar);
+    sandhi_http_pool_free(_l_pool);
+    sock_close(_l_sfd);
+    return 0;
+}
+
 fn main() {
     alloc_init();
 
@@ -3547,6 +3642,9 @@ fn main() {
 
     test_group("h2_live/promoted_conn_stays_home");
     test_h2l_promoted_conn_stays_home();
+
+    test_group("h2_live/1150/cookie_jar");
+    test_h2l_cookie_jar();
 
     test_group("h2_live/value_whitespace_trimmed");
     test_h2l_value_whitespace_trimmed();
