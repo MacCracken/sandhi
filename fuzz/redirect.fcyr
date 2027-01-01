@@ -1,0 +1,154 @@
+# Fuzz: the rule that the redirect followers share (`_sandhi_hop_next_a`), with a Location from a
+# hostile server against a base of ours. Half the cases build a reference from parts, the others
+# mutate one or are random bytes. Whatever comes, the next request never goes from https to http,
+# never takes the credentials to another scheme, host or port, never holds a '#', and a
+# reference without a scheme or an authority stays at the base's. A case that breaks that, or
+# faults, is named by fuzz/fz_driver.cyr.
+# Stdlib auto-included via cyrius.cyml; sandhi modules below (single-pass order).
+
+include "src/version_str.cyr"
+include "src/error.cyr"
+include "src/obs/trace.cyr"
+include "src/obs/prof.cyr"
+include "src/http/headers.cyr"
+include "src/http/url.cyr"
+include "src/tls_policy/session_cache.cyr"
+include "src/http/conn.cyr"
+include "src/tls_policy/policy.cyr"
+include "src/tls_policy/fingerprint.cyr"
+include "src/tls_policy/apply.cyr"
+include "src/http/response.cyr"
+include "src/net/resolve.cyr"
+include "src/http/client.cyr"
+include "src/http/pool.cyr"
+include "src/main.cyr"
+include "src/rpc/json.cyr"
+include "fuzz/fz_driver.cyr"
+
+const _RD_CAP = 4096;
+var _rd_loc = 0;
+var _rd_bases = 0;
+const _RD_NBASES = 8;
+var _rd_parts = 0;
+const _RD_NPARTS = 30;
+
+fn _rd_case(k) {
+    var a = fz_arena();
+    var base = load64(_rd_bases + fz_below(_RD_NBASES) * 8);
+    var n = 0;
+    var how = fz_below(6);
+    if (how == 5) {
+        n = fz_below(120);
+        var i = 0;
+        while (i < n) {
+            store8(_rd_loc + i, 1 + fz_below(255));
+            i = i + 1;
+        }
+    } else {
+        var parts = 1 + fz_below(7);
+        while (parts > 0) {
+            var p = load64(_rd_parts + fz_below(_RD_NPARTS) * 8);
+            memcpy(_rd_loc + n, p, strlen(p));
+            n = n + strlen(p);
+            parts = parts - 1;
+        }
+        if (how >= 3) { n = fz_mutate(_rd_loc, n, _RD_CAP - 1); }
+    }
+    store8(_rd_loc + n, 0);
+    n = strlen(_rd_loc);
+    var loc = fz_exact(a, _rd_loc, n + 1);
+
+    # The caller's request: a POST with a body, credentials and two headers.
+    var h = sandhi_headers_new_a(a);
+    sandhi_headers_add_a(a, h, "Authorization", "Bearer s");
+    sandhi_headers_add_a(a, h, "Content-Type", "text/plain");
+    sandhi_headers_add_a(a, h, "cookie", "a=b");
+    sandhi_headers_add_a(a, h, "X-Keep", "1");
+    var rh = sandhi_headers_new_a(a);
+    sandhi_headers_add_a(a, rh, "Location", loc);
+    var o = sandhi_http_options_new_a(a);
+    var prg = fz_below(2);
+    sandhi_http_options_post_redirect_get(o, prg);
+    var status = 301 + fz_below(8);
+    var left = fz_below(3);
+    var hop[64];
+    if (_sandhi_hop_init_a(a, &hop, "POST", base, h, "abc", 3, left, 0, o) == 0) { syscall(60, 20); }
+    var v = _sandhi_hop_next_a(a, &hop, status, rh);
+    fz_mix(v);
+    var url = load64(&hop + _SANDHI_HOP_URL);
+    if (v != 1) {
+        # Nothing of the request has changed.
+        if (v != 0 && v != 0 - SANDHI_ERR_TLS) { syscall(60, 21); }
+        if (streq(url, base) != 1 || load64(&hop + _SANDHI_HOP_HEADERS) != h) { syscall(60, 22); }
+        if (load64(&hop + _SANDHI_HOP_LEFT) != left || load64(&hop + _SANDHI_HOP_BODY_LEN) != 3) { syscall(60, 23); }
+        return 0;
+    }
+    if (left == 0 || _sandhi_is_redirect(status) == 0) { syscall(60, 24); }
+    if (load64(&hop + _SANDHI_HOP_LEFT) != left - 1) { syscall(60, 25); }
+    fz_mix_cstr(url);
+    var nh = load64(&hop + _SANDHI_HOP_HEADERS);
+    if (sandhi_headers_has(nh, "X-Keep") != 1) { syscall(60, 26); }
+    var i2 = 0;
+    while (load8(url + i2) != 0) {
+        if (load8(url + i2) == 35) { syscall(60, 27); }
+        i2 = i2 + 1;
+    }
+    # The next request parses the address itself, so what it would connect to is what counts.
+    var ub = sandhi_url_parse_a(a, base);
+    var un = sandhi_url_parse_a(a, url);
+    var same = 0;
+    if (un != 0) {
+        if (sandhi_url_scheme(ub) == SANDHI_URL_HTTPS && sandhi_url_scheme(un) != SANDHI_URL_HTTPS) { syscall(60, 28); }
+        if (sandhi_url_scheme(ub) == sandhi_url_scheme(un) && sandhi_url_port(ub) == sandhi_url_port(un)
+          && streq(sandhi_url_host(ub), sandhi_url_host(un)) == 1) {
+            same = 1;
+        }
+        fz_mix(same);
+    }
+    var creds = sandhi_headers_has(nh, "Authorization") + sandhi_headers_has(nh, "Cookie");
+    if (same == 0 && creds != 0) { syscall(60, 29); }
+    if (same == 1 && creds != 2) { syscall(60, 30); }
+    # A reference with no scheme and no authority cannot leave the base's.
+    var c0 = load8(loc);
+    var net = 0;
+    if (c0 == 47 && load8(loc + 1) == 47) { net = 1; }
+    if (un != 0 && net == 0 && _sandhi_loc_has_scheme(loc, _sandhi_loc_ref_len(loc)) == 0 && same == 0) { syscall(60, 31); }
+    # The method, the body and the headers about it.
+    var get = 0;
+    if (status == 303 || (prg == 1 && (status == 301 || status == 302))) { get = 1; }
+    if (streq(load64(&hop + _SANDHI_HOP_METHOD), "GET") != get) { syscall(60, 32); }
+    if ((load64(&hop + _SANDHI_HOP_BODY) == 0) != (get == 1)) { syscall(60, 33); }
+    if ((sandhi_headers_has(nh, "Content-Type") == 0) != (get == 1 && prg == 1)) { syscall(60, 34); }
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    _rd_loc = alloc(_RD_CAP + 64);
+    _rd_bases = alloc(_RD_NBASES * 8);
+    store64(_rd_bases + 0, "http://a.test/x/y?q=1");
+    store64(_rd_bases + 8, "https://a.test/x/y?q=1");
+    store64(_rd_bases + 16, "https://a.test");
+    store64(_rd_bases + 24, "https://a.test:8443/");
+    store64(_rd_bases + 32, "http://[::1]:8080/a/b/c");
+    store64(_rd_bases + 40, "https://[::1]/");
+    store64(_rd_bases + 48, "HTTPS://A.test/p");
+    store64(_rd_bases + 56, "http://a.test:443/deep/er/path/");
+    var t = "http://\nhttps://\nHTTP:\nHttps://\n//\n/\n..\n.\n../\n/./\n?\n#\n:\n@\na.test\nA.TEST\nb.test\n:80\n:443\n:8443\n[::1]\n%2e%2e\n\\\nx\ny=1\nftp://\njavascript:\n \n:0\na.test.\n";
+    _rd_parts = alloc(_RD_NPARTS * 8);
+    var copy = alloc(strlen(t) + 1);
+    memcpy(copy, t, strlen(t) + 1);
+    var i = 0;
+    var p = copy;
+    while (i < _RD_NPARTS) {
+        store64(_rd_parts + i * 8, p);
+        while (load8(p) != 10) { p = p + 1; }
+        store8(p, 0);
+        p = p + 1;
+        i = i + 1;
+    }
+    return fz_run("redirect fuzz", 200000, &_rd_case);
+}
+
+var _ec = main();
+syscall(60, _ec);
