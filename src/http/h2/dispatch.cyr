@@ -743,8 +743,8 @@ fn _sandhi_http_auto_once(method, url, user_headers, body, body_len, opts): i64 
 # `_sandhi_http_follow_a` for the auto path: the same rules (`_sandhi_hop_next_a`),
 # each request by `_sandhi_http_auto_once_a`.
 fn _sandhi_http_auto_follow_a(a, method, url, user_headers, body, body_len, opts, max_hops, seed): i64 {
-    var hop[56];
-    if (_sandhi_hop_init_a(a, &hop, method, url, user_headers, body, body_len, max_hops, seed) == 0) {
+    var hop[64];
+    if (_sandhi_hop_init_a(a, &hop, method, url, user_headers, body, body_len, max_hops, seed, opts) == 0) {
         return _sandhi_resp_err_a(a, SANDHI_ERR_INTERNAL);
     }
     loop {

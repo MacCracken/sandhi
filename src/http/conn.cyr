@@ -782,9 +782,10 @@ enum SandhiReqCtxOff {
     SANDHI_REQCTX_OFF_DEADLINE    = 56;
     SANDHI_REQCTX_OFF_ALPN_LIST   = 64;
     SANDHI_REQCTX_OFF_SSE_STOP    = 72;
+    SANDHI_REQCTX_OFF_OPTS        = 80;
 }
 
-var SANDHI_REQCTX_SIZE = 80;
+var SANDHI_REQCTX_SIZE = 88;
 
 # A zeroed per-call request context from `a` (no 0-RTT, no credential
 # digest, no policy, no hook armed, open-error OK, http/1.1-only ALPN),
@@ -905,6 +906,12 @@ fn _sandhi_reqctx_set_alpn_list(ctx, protos): i64 {
 fn _sandhi_reqctx_sse_stop(ctx): i64 {
     if (ctx == 0) { return 0; }
     return load64(ctx + SANDHI_REQCTX_OFF_SSE_STOP);
+}
+
+# The caller's options of a buffered dispatch, or 0 (1.15.0).
+fn _sandhi_reqctx_opts(ctx): i64 {
+    if (ctx == 0) { return 0; }
+    return load64(ctx + SANDHI_REQCTX_OFF_OPTS);
 }
 
 # The open's whole-request deadline (clock_now_ms scale; 0 = none), which

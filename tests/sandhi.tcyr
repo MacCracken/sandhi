@@ -6134,7 +6134,7 @@ fn _t_hop(hop, url, left, status, loc) {
     var h = sandhi_headers_new();
     sandhi_headers_add(h, "Authorization", "Bearer s");
     sandhi_headers_add(h, "X-Keep", "1");
-    _sandhi_hop_init_a(default_alloc(), hop, "POST", url, h, "k=1", 3, left, 0);
+    _sandhi_hop_init_a(default_alloc(), hop, "POST", url, h, "k=1", 3, left, 0, 0);
     var rh = sandhi_headers_new();
     if (loc != 0) { sandhi_headers_add(rh, "Location", loc); }
     return _sandhi_hop_next_a(default_alloc(), hop, status, rh);
@@ -6143,7 +6143,7 @@ fn _t_hop(hop, url, left, status, loc) {
 # The one rule of the three redirect followers (1.15.0; they had a copy each, and
 # the download's was asked here alone).
 fn test_redirect_next_hop() {
-    var hop[56];
+    var hop[64];
     var cur = "http://a.example/x";
     assert_eq(_t_hop(&hop, cur, 5, 302, "http://b.example/y"), 1, "hop: 302 yields a request");
     assert_streq(load64(&hop + _SANDHI_HOP_URL), "http://b.example/y", "hop: at the Location");

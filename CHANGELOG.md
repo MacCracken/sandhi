@@ -11,10 +11,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   refused redirect from https to http, at a `Location` that cannot be followed or does not fit, when the hops run out, and for a
   request that failed. It holds no `#fragment`, and lives as long as the response. A download's result answers too: that
   follower had dropped the address as well. 0 for a stream, which follows nothing.
+- **http: `sandhi_http_options_content_decoder(opts, fn, ctx, max_bytes)`, a function of the program's that unpacks a body**
+  (filed by voyager). sandhi calls it for each coding in `Content-Encoding`, with the body, the coding's name and room for the
+  result, and never lets a body unpack to more than `max_bytes`. Without it nothing changes: a packed body comes as it came. It
+  is for the buffered verbs, `_auto` and `_retry` among them, not for streams and downloads. The guide *Getting started* has an
+  example with sankoch, and says that `max_response_bytes` counts the packed bytes.
 
 ### Changed
 
-- **Struct sizes:** `SANDHI_RESP_STRUCT_SIZE` 56 → 64, `SANDHI_STREAM_RESULT_SIZE` 56 → 64, `SANDHI_DOWNLOAD_RESULT_SIZE` 32 → 64.
+- **Struct sizes:** `SANDHI_RESP_STRUCT_SIZE` 56 → 64, `SANDHI_STREAM_RESULT_SIZE` 56 → 64, `SANDHI_DOWNLOAD_RESULT_SIZE` 32 → 64,
+  `SANDHI_HTTP_OPT_STRUCT_SIZE` 96 → 120, `SANDHI_REQCTX_SIZE` 80 → 88.
 - A response, and a download's result, keep a copy of the URL in the request's allocator. When it does not fit, the request is
   `SANDHI_ERR_INTERNAL` and nothing is sent.
 - The buffered verbs, the `_auto` verbs and the download follow redirects by one rule in the source. They had a copy each.

@@ -62,6 +62,7 @@ Every public verb returns a `sandhi_response*`. The accessors live in
 | `sandhi_http_body(r)`       | NUL-terminated body cstr (alloc-owned)          |
 | `sandhi_http_body_len(r)`   | Body length in bytes                            |
 | `sandhi_http_headers(r)`    | `sandhi_headers*` block (never 0)               |
+| `sandhi_http_url(r)`        | The address the answer came from, after redirects too (1.15.0; see [redirects-and-security.md](redirects-and-security.md#where-the-answer-came-from)) |
 | `sandhi_http_err_kind(r)`   | `SandhiErrorKind` — `SANDHI_OK` on success      |
 | `sandhi_http_err_message(r)`| Optional context cstr, or 0                     |
 | `sandhi_http_err_reused(r)` | 1 when it failed on a reused connection before any answer (1.14.12; see [connection-pool.md](connection-pool.md#when-a-reused-connection-fails)) |
@@ -111,6 +112,47 @@ if (ctype != 0) {
 
 `sandhi_headers_get` is case-insensitive. For multi-valued headers (Set-Cookie),
 iterate with `sandhi_headers_count` + `sandhi_headers_name_at` + `sandhi_headers_value_at`.
+
+## A large or a packed body
+
+A response is held in memory, up to `max_response_bytes` (256 KiB unless you set
+`sandhi_http_options_max_response_bytes`). One that is larger fails as `PROTOCOL`, with a
+message. To stream a body of any size to a file or a function, use
+`sandhi_http_download*`.
+
+sandhi asks for `identity`, so a server sends its bodies unpacked. To get them packed, name
+the codings in your own `Accept-Encoding`, and give sandhi a function that unpacks them
+(since 1.15.0). sandhi has none itself: a program that wants no gzip carries none. With
+sankoch, for gzip:
+
+```
+fn unpack(ctx, coding, src, len, dst, room): i64 {
+    if (streq(coding, "gzip") != 1) { return -1; }              # a coding we do not know
+    var n = gzip_decompress_capped(src, len, dst, room, room);
+    if (n == -SANKOCH_ERR_BUFFER_TOO_SMALL || n == -SANKOCH_ERR_OUTPUT_LIMIT) { return room + 1; }
+    return n;                                                   # the bytes written, or below 0
+}
+
+sandhi_http_options_content_decoder(opts, &unpack, 0, 8388608);    # at most 8 MiB unpacked
+sandhi_headers_add(headers, "Accept-Encoding", "gzip");
+var r = sandhi_http_get_opts(url, headers, opts);
+```
+
+- ⚠ **`max_response_bytes` counts the bytes that came**, so for a packed body the packed
+  ones: 1 MB of gzip can hold 1 GB. What a body may unpack to is the last argument above,
+  and 0 there takes `max_response_bytes`. Without a function of this kind, whoever unpacks
+  the body needs a limit of its own.
+- The function gets the coding's name in lower case, and room for the result. It answers how
+  many bytes it wrote; a number above `room` when they do not fit, and sandhi calls again
+  with more; a number below 0 to refuse. `room` never goes past the limit.
+- A body with two codings is unpacked twice, the last one applied first. More than five are
+  refused.
+- A response that is `SANDHI_OK` then has its body unpacked. Its headers are still the
+  server's, `Content-Encoding` among them. One that cannot be unpacked, or unpacks to more
+  than the limit, is `PROTOCOL` with a message: its status and headers are there, its body is
+  not.
+- A `206` stays as it came, for it is a part of the packed body. So do the events of a stream
+  and the bytes of a download.
 
 ## Where to go next
 

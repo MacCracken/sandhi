@@ -902,3 +902,196 @@ fn sandhi_http_response_parse(buf, blen): i64 {
     return sandhi_http_response_parse_a(default_alloc(), buf, blen);
 }
 
+# ================================================================
+# Content codings, undone by the program's own function (1.15.0)
+# ================================================================
+#
+# sandhi unpacks nothing itself. It reads the Content-Encoding, calls the function that
+# the options name (`sandhi_http_options_content_decoder`) once for each coding, and
+# holds what comes back to its limit.
+
+# The most codings one body may have, and the longest name of one. Each coding is a whole
+# unpacking, so the peer does not choose how many there are.
+const _SANDHI_CODING_MAX      = 5;
+const _SANDHI_CODING_NAME_MAX = 31;
+
+# The room for the first try at a body: eight times the packed one and at least this.
+const _SANDHI_CODING_FIRST = 16384;
+
+# 1 when the coding p[0, n) is `name` (in lower case), without regard to case.
+fn _sandhi_coding_is(p, n, name): bool {
+    if (strlen(name) != n) { return false; }
+    var i = 0;
+    while (i < n) {
+        var c = load8(p + i);
+        if (c >= 65 && c <= 90) { c = c + 32; }
+        if (c != load8(name + i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+# The codings of the Content-Encoding fields in `h`, in the order they were applied: a
+# pointer and a length each into the cells from `out` on (room for _SANDHI_CODING_MAX
+# pairs). Their number; -1 when an element is no coding's name (a token of at most
+# _SANDHI_CODING_NAME_MAX bytes) or there are too many. An empty element and `identity`
+# are none (RFC 9110 §8.4, §5.6.1).
+fn _sandhi_coding_list(h, out): i64 {
+    var cnt = 0;
+    var i = 0;
+    var n = sandhi_headers_count(h);
+    while (i < n) {
+        if (_sandhi_resp_streq_ci(sandhi_headers_name_at(h, i), "Content-Encoding") == 1) {
+            var v = sandhi_headers_value_at(h, i);
+            var p = 0;
+            loop {
+                while (load8(v + p) == 32 || load8(v + p) == 9) { p = p + 1; }
+                var s = p;
+                while (load8(v + p) != 0 && load8(v + p) != 44) { p = p + 1; }
+                var e = p;
+                while (e > s && (load8(v + e - 1) == 32 || load8(v + e - 1) == 9)) { e = e - 1; }
+                var k = s;
+                while (k < e) {
+                    if (_sandhi_hdr_tchar(load8(v + k)) == 0) { return 0 - 1; }
+                    k = k + 1;
+                }
+                if (e > s && _sandhi_coding_is(v + s, e - s, "identity") == 0) {
+                    if (cnt >= _SANDHI_CODING_MAX || e - s > _SANDHI_CODING_NAME_MAX) { return 0 - 1; }
+                    store64(out + cnt * 16, v + s);
+                    store64(out + cnt * 16 + 8, e - s);
+                    cnt = cnt + 1;
+                }
+                if (load8(v + p) == 0) { break; }
+                p = p + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return cnt;
+}
+
+# The name of the coding p[0, n) as the program's function gets it, into `out` (room for
+# _SANDHI_CODING_NAME_MAX + 1 bytes): in lower case, and `gzip` and `compress` for the old
+# `x-gzip` and `x-compress` (RFC 9110 §8.4.1).
+fn _sandhi_coding_name(p, n, out): i64 {
+    if (_sandhi_coding_is(p, n, "x-gzip") == 1 || _sandhi_coding_is(p, n, "x-compress") == 1) {
+        p = p + 2;
+        n = n - 2;
+    }
+    var i = 0;
+    while (i < n) {
+        var c = load8(p + i);
+        if (c >= 65 && c <= 90) { c = c + 32; }
+        store8(out + i, c);
+        i = i + 1;
+    }
+    store8(out + n, 0);
+    return 0;
+}
+
+# The message of a body that unpacks to more than `max`, in `a`, or 0 on OOM.
+fn _sandhi_coding_cap_msg_a(a, max): i64 {
+    var sb = str_builder_new_a(a);
+    if (sb == 0) { return 0; }
+    var bad = str_builder_add_cstr_a(a, sb, "http: the unpacked body exceeds its limit (");
+    bad = bad | str_builder_add_int_a(a, sb, max);
+    bad = bad | str_builder_add_cstr_a(a, sb, ")");
+    if (bad != 0) { return 0; }
+    var b = str_builder_build_a(a, sb);
+    if (b == 0) { return 0; }
+    return str_data(b);
+}
+
+# One coding `name` undone: fn(ctx, name, src, len, dst, room) with room that grows until the
+# body fits, never past `max`. The bytes are at `out_cell`, a freelist block that is the
+# caller's, and their number is the answer. Else 0 - SANDHI_ERR_PROTOCOL: the function refused
+# (0 at `out_cell`), or the body is over `max` (1 there); or 0 - SANDHI_ERR_INTERNAL.
+#
+# What the function answers is its own program's, yet it is checked: the unpacked size is the
+# peer's to choose, and a function that hands on a wrong number must not make sandhi read or
+# ask for more than `max`.
+fn _sandhi_coding_step(fp, ctx, name, src, len, max, out_cell): i64 {
+    store64(out_cell, 0);
+    var room = max;
+    if (len <= max / 8) { room = len * 8; }
+    if (room < _SANDHI_CODING_FIRST) { room = _SANDHI_CODING_FIRST; }
+    if (room > max) { room = max; }
+    loop {
+        var dst = fl_alloc(room + 1);
+        if (dst == 0) { return 0 - SANDHI_ERR_INTERNAL; }
+        var n = fncall6(fp, ctx, name, src, len, dst, room);
+        if (n >= 0 && n <= room) {
+            store64(out_cell, dst);
+            return n;
+        }
+        fl_free(dst);
+        if (n < 0) { return 0 - SANDHI_ERR_PROTOCOL; }
+        if (n > max) {
+            store64(out_cell, 1);
+            return 0 - SANDHI_ERR_PROTOCOL;
+        }
+        var more = max;
+        if (room <= max / 4) { more = room * 4; }
+        if (more < n) { more = n; }
+        room = more;
+    }
+    return 0 - SANDHI_ERR_INTERNAL;
+}
+
+# `r` with no body and the error `kind`, and `msg` (0 for none).
+fn _sandhi_coding_fail(r, kind, msg): i64 {
+    store64(r + SANDHI_RESP_OFF_BODY_PTR, 0);
+    store64(r + SANDHI_RESP_OFF_BODY_LEN, 0);
+    store64(r + SANDHI_RESP_OFF_ERR_KIND, kind);
+    store64(r + SANDHI_RESP_OFF_ERR_MSG, msg);
+    return r;
+}
+
+# Undo the content codings of the response `r` with the program's `fp` and `ctx`, the last
+# one applied first, each step held to `max` bytes. The body is then a copy in `a`; the
+# headers stay as the server sent them. Nothing happens to a response that failed, has no
+# body or no coding, or is a 206, whose body is a part of the packed one. A body that cannot
+# be unpacked is dropped, and `r` keeps its status and headers beside the error. Returns `r`.
+fn _sandhi_resp_undo_codings_a(a, r, fp, ctx, max): i64 {
+    if (r == 0 || fp == 0) { return r; }
+    if (sandhi_http_err_kind(r) != SANDHI_OK || sandhi_http_status(r) == 206) { return r; }
+    var src = sandhi_http_body(r);
+    var len = sandhi_http_body_len(r);
+    if (src == 0 || len <= 0) { return r; }
+    var list[80];
+    var k = _sandhi_coding_list(sandhi_http_headers(r), &list);
+    if (k < 0) {
+        return _sandhi_coding_fail(r, SANDHI_ERR_PROTOCOL, "http: the Content-Encoding cannot be read");
+    }
+    if (k == 0) { return r; }
+    var held = 0;
+    while (k > 0 && len > 0) {
+        k = k - 1;
+        var name[32];
+        _sandhi_coding_name(load64(&list + k * 16), load64(&list + k * 16 + 8), &name);
+        var out[8];
+        var n = _sandhi_coding_step(fp, ctx, &name, src, len, max, &out);
+        if (held != 0) { fl_free(held); }
+        if (n < 0) {
+            var msg = 0;
+            if (n == 0 - SANDHI_ERR_PROTOCOL) {
+                msg = "http: the body's content coding could not be undone";
+                if (load64(&out) == 1) { msg = _sandhi_coding_cap_msg_a(a, max); }
+            }
+            return _sandhi_coding_fail(r, 0 - n, msg);
+        }
+        held = load64(&out);
+        src = held;
+        len = n;
+    }
+    var body = alloc_via(a, len + 1);
+    if (body != 0) {
+        if (len > 0) { memcpy(body, src, len); }
+        store8(body + len, 0);
+    }
+    fl_free(held);
+    if (body == 0) { return _sandhi_coding_fail(r, SANDHI_ERR_INTERNAL, 0); }
+    store64(r + SANDHI_RESP_OFF_BODY_PTR, body);
+    store64(r + SANDHI_RESP_OFF_BODY_LEN, len);
+    return r;
+}

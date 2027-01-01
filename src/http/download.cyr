@@ -43,6 +43,9 @@
 # it are not written, a malformed one is PROTOCOL, and so is a head that
 # repeats Content-Length or Transfer-Encoding or carries both (1.14.1).
 #
+# The sink gets the bytes as they came: a body with a Content-Encoding stays packed,
+# whatever `sandhi_http_options_content_decoder` says.
+#
 # Note: the download path deliberately IGNORES `opts.max_response_bytes`.
 # That field bounds an in-memory body buffer in the buffered client
 # (default 256 KiB); a streaming download has no such buffer, and the
@@ -470,8 +473,8 @@ fn sandhi_http_download_sink_headers_a(a, url, cb, ctx, headers, opts): i64 {
     # so that one which memory ends still says where (1.15.0).
     var res = _sandhi_dl_result_a(a, 0, 0, SANDHI_ERR_INTERNAL, 0);
     if (res == 0) { return 0; }
-    var nx[56];
-    if (_sandhi_hop_init_a(a, &nx, "GET", url, headers, 0, 0, _sandhi_http_options_hops_left(opts), 0) == 0) {
+    var nx[64];
+    if (_sandhi_hop_init_a(a, &nx, "GET", url, headers, 0, 0, _sandhi_http_options_hops_left(opts), 0, opts) == 0) {
         return res;
     }
     loop {

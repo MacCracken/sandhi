@@ -89,6 +89,13 @@ fn _ta_listen(port) {
     return lfd;
 }
 
+# assert_streq for a string that may be 0.
+fn _ta_streq(got, want, msg) {
+    if (got == 0) { got = "(none)"; }
+    assert_streq(got, want, msg);
+    return 0;
+}
+
 # 1 when `s` starts with `p`.
 fn _ta_pfx(s, p) {
     var n = strlen(p);
@@ -111,6 +118,9 @@ var _ta_last = 0;
 var _ta_out = 0;
 
 const _TA_BUF = 65536;
+
+var _ta_ce = 0;
+var _ta_cb = 0;
 
 # Send a 3xx of `status` to `loc`.
 fn _ta_redirect(cfd, status, loc) {
@@ -151,6 +161,21 @@ fn _ta_answer(cfd, req, p) {
     if (_ta_pfx(p, "/404 ") == 1) {
         var nf = "HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n\r\nnone";
         sock_send_all(cfd, nf, strlen(nf));
+        return 0;
+    }
+    # /coded: 200 with the Content-Encoding lines `_ta_ce` and the body `_ta_cb`.
+    if (_ta_pfx(p, "/coded ") == 1) { return _ta_ok(cfd, _ta_ce, _ta_cb, strlen(_ta_cb)); }
+    if (_ta_pfx(p, "/coded206 ") == 1 || _ta_pfx(p, "/coded404 ") == 1 || _ta_pfx(p, "/coded-moved ") == 1
+      || _ta_pfx(p, "/coded-chunked ") == 1) {
+        var o = _ta_cat(_ta_out, 0, "HTTP/1.1 ");
+        if (_ta_pfx(p, "/coded206 ") == 1) { o = _ta_cat(_ta_out, o, "206 Partial Content\r\n"); }
+        elif (_ta_pfx(p, "/coded404 ") == 1) { o = _ta_cat(_ta_out, o, "404 Not Found\r\n"); }
+        elif (_ta_pfx(p, "/coded-moved ") == 1) { o = _ta_cat(_ta_out, o, "302 Found\r\nLocation: /coded\r\n"); }
+        else { o = _ta_cat(_ta_out, o, "200 OK\r\nTransfer-Encoding: chunked\r\n"); }
+        o = _ta_cat(_ta_out, o, _ta_ce);
+        if (_ta_pfx(p, "/coded-chunked ") == 1) { o = _ta_cat(_ta_out, o, "\r\n3\r\nGx4\r\n2\r\n0;\r\n0\r\n\r\n"); }
+        else { o = _ta_cat(_ta_out, o, "Content-Length: 5\r\n\r\nGx40;"); }
+        sock_send_all(cfd, _ta_out, o);
         return 0;
     }
     # /hop/<d> goes to /hop/<d + 1>, for ever.
@@ -314,9 +339,7 @@ fn _ta_addr(kind, path, follow, err, status, want, tail) {
     var what = _ta_msg(_ta_kind_name(kind), tail);
     assert_eq(load64(&out + _TA_ERR), err, what);
     assert_eq(load64(&out + _TA_STATUS), status, what);
-    var got = load64(&out + _TA_URL);
-    if (got == 0) { got = "(none)"; }
-    assert_streq(got, want, what);
+    _ta_streq(load64(&out + _TA_URL), want, what);
     return 0;
 }
 
@@ -362,7 +385,7 @@ fn test_address_is_a_copy() {
         var out[24];
         _ta_get(default_alloc(), kind, u, 5, &out);
         memset(u, 120, strlen(u));
-        assert_streq(load64(&out + _TA_URL), "http://127.0.0.1:24701/new/page.html",
+        _ta_streq(load64(&out + _TA_URL), "http://127.0.0.1:24701/new/page.html",
           _ta_msg(_ta_kind_name(kind), "the caller's string is overwritten after the call"));
         kind = kind + 1;
     }
@@ -421,12 +444,313 @@ fn test_address_without_a_request() {
     assert_eq(sandhi_http_url(sandhi_http_response_parse(b, strlen(b))), 0, "address: of a parsed buffer");
     assert_eq(sandhi_http_url(_sandhi_stream_result(200, 1, 0, 0)), 0, "address: of a stream result");
     assert_eq(sandhi_http_url(_sandhi_dl_result_a(default_alloc(), 200, 1, 0, 0)), 0, "address: of a bare download result");
-    assert_streq(sandhi_http_url(sandhi_http_get("no url#x", 0)), "no url", "address: of a URL that is none");
+    _ta_streq(sandhi_http_url(sandhi_http_get("no url#x", 0)), "no url", "address: of a URL that is none");
     assert_eq(sandhi_http_url(sandhi_http_get(0, 0)), 0, "address: of no URL at all");
     assert_eq(sandhi_http_err_kind(sandhi_http_get(0, 0)), SANDHI_ERR_PARSE, "address: which is PARSE, as before");
     var bad = sandhi_http_request_auto("G T", "http://127.0.0.1:24799/x", 0, 0, 0, 0);
     assert_eq(sandhi_http_err_kind(bad), SANDHI_ERR_PARSE, "address: a method that is no token is PARSE");
-    assert_streq(sandhi_http_url(bad), "http://127.0.0.1:24799/x", "address: and tells its URL too");
+    _ta_streq(sandhi_http_url(bad), "http://127.0.0.1:24799/x", "address: and tells its URL too");
+    return 0;
+}
+
+# ================================================================
+# A body with a content coding
+# ================================================================
+#
+# The coding of these rows is a toy with gzip's name: "Gx40;" is forty times 'x', and what
+# stands after the ';' goes through as it is. So a row can ask for any size, and two codings
+# in the wrong order do not give the right body.
+
+var _ta_dec_n = 0;          # calls
+var _ta_dec_names = 0;      # the codings' names, each with a ' ' behind it
+var _ta_dec_room = 0;       # the last room
+var _ta_dec_most = 0;       # the largest room
+var _ta_dec_shrank = 0;     # 1 when a room was no larger than the one before, in one unpacking
+var _ta_dec_ctx = 0;
+var _ta_dec_mode = 0;
+
+# The decoder. By `_ta_dec_mode`: 0 the toy, asking for what it takes; 1 the same, but room + 1
+# when it does not fit; 2 refuses; 3 always room + 1; 4 a number beyond all memory; 5 the
+# smallest number there is; 6 writes nothing and says 0.
+fn _ta_dec(ctx, coding, src, len, dst, room) {
+    _ta_dec_n = _ta_dec_n + 1;
+    _ta_dec_ctx = ctx;
+    if (strlen(_ta_dec_names) < 300) {
+        var at = _ta_cat(_ta_dec_names, strlen(_ta_dec_names), coding);
+        _ta_cat(_ta_dec_names, at, " ");
+    }
+    if (_ta_dec_room != 0 && room <= _ta_dec_room) { _ta_dec_shrank = 1; }
+    _ta_dec_room = room;
+    if (room > _ta_dec_most) { _ta_dec_most = room; }
+    if (_ta_dec_mode == 2) { return 0 - 1; }
+    if (_ta_dec_mode == 3) { return room + 1; }
+    if (_ta_dec_mode == 4) { return 0x4000000000000000; }
+    if (_ta_dec_mode == 5) { return 0x8000000000000000; }
+    if (_ta_dec_mode == 6) { return 0; }
+    if (len < 4 || load8(src) != 71) { return 0 - 1; }
+    var k = 2;
+    var n = 0;
+    while (k < len && load8(src + k) != 59) {
+        n = n * 10 + load8(src + k) - 48;
+        k = k + 1;
+    }
+    var rest = len - k - 1;
+    if (n + rest > room) {
+        if (_ta_dec_mode == 1) { return room + 1; }
+        return n + rest;
+    }
+    memset(dst, load8(src + 1), n);
+    memcpy(dst + n, src + k + 1, rest);
+    return n + rest;
+}
+
+# Options with the decoder in `mode` and the limits `cap` (max_response_bytes, 0: its default)
+# and `max`, the counters cleared.
+fn _ta_dec_opts(mode, cap, max) {
+    if (_ta_dec_names == 0) { _ta_dec_names = alloc(1024); }
+    store8(_ta_dec_names, 0);
+    _ta_dec_n = 0;
+    _ta_dec_room = 0;
+    _ta_dec_most = 0;
+    _ta_dec_shrank = 0;
+    _ta_dec_ctx = 0;
+    _ta_dec_mode = mode;
+    var o = sandhi_http_options_new();
+    if (cap > 0) { sandhi_http_options_max_response_bytes(o, cap); }
+    sandhi_http_options_content_decoder(o, &_ta_dec, 77, max);
+    return o;
+}
+
+# GET `path` of the running server with `o`.
+fn _ta_cget(path, o) {
+    return sandhi_http_get_opts(_ta_url("http://127.0.0.1:", _ta_port, path), 0, o);
+}
+
+# 1 when the body of `r` is `n` times `c` and ends in a NUL.
+fn _ta_all(r, c, n) {
+    if (sandhi_http_body_len(r) != n) { return 0; }
+    var b = sandhi_http_body(r);
+    var i = 0;
+    while (i < n) {
+        if (load8(b + i) != c) { return 0; }
+        i = i + 1;
+    }
+    if (load8(b + n) != 0) { return 0; }
+    return 1;
+}
+
+fn test_coding_undone() {
+    var th = _ta_start(24710);
+    if (th == 0) { assert_eq(1, 1, "coding: loopback or threads unavailable, skipped"); return 0; }
+    _ta_ce = "Content-Encoding: gzip\r\n";
+    _ta_cb = "Gx40;";
+
+    var r = _ta_cget("/coded", 0);
+    _ta_streq(sandhi_http_body(r), "Gx40;", "coding: with no decoder the body is as it came");
+    r = _ta_cget("/coded", sandhi_http_options_new());
+    assert_eq(sandhi_http_body_len(r), 5, "coding: with options that name none too");
+
+    r = _ta_cget("/coded", _ta_dec_opts(0, 0, 1000));
+    assert_eq(sandhi_http_err_kind(r), SANDHI_OK, "coding: unpacked, OK");
+    assert_eq(_ta_all(r, 120, 40), 1, "coding: forty x and a NUL behind them");
+    assert_eq(_ta_dec_ctx, 77, "coding: the decoder gets its ctx");
+    _ta_streq(_ta_dec_names, "gzip ", "coding: and the coding's name");
+    _ta_streq(sandhi_headers_get(sandhi_http_headers(r), "Content-Encoding"), "gzip",
+      "coding: the headers stay the server's");
+    _ta_streq(sandhi_http_url(r), "http://127.0.0.1:24710/coded", "coding: and the address is there");
+
+    assert_eq(_ta_all(_ta_cget("/coded-chunked", _ta_dec_opts(0, 0, 1000)), 120, 40), 1, "coding: of a chunked body");
+    r = _ta_cget("/coded404", _ta_dec_opts(0, 0, 1000));
+    assert_eq(sandhi_http_status(r), 404, "coding: a 404");
+    assert_eq(_ta_all(r, 120, 40), 1, "coding: has its body unpacked too");
+
+    # The other verbs. A pool gets its connection back before the body is unpacked.
+    var o = _ta_dec_opts(0, 0, 1000);
+    var u = _ta_url("http://127.0.0.1:", 24710, "/coded");
+    assert_eq(_ta_all(sandhi_http_post_opts(u, 0, "a=1", 3, o), 120, 40), 1, "coding: POST");
+    assert_eq(_ta_all(sandhi_http_get_auto(u, 0, o), 120, 40), 1, "coding: auto");
+    assert_eq(_ta_all(sandhi_http_get_retry(u, 0, o, 0), 120, 40), 1, "coding: retry");
+    var pool = sandhi_http_pool_new(4, 60000);
+    sandhi_http_options_pool(o, pool);
+    assert_eq(_ta_all(sandhi_http_get_auto(u, 0, o), 120, 40), 1, "coding: auto with a pool");
+    assert_eq(sandhi_http_pool_idle_count(pool), 1, "coding: whose connection went back");
+    sandhi_http_pool_close(pool);
+    sandhi_rpc_set_default_options("http://127.0.0.1:24710/coded", _ta_dec_opts(0, 0, 1000));
+    var rr = sandhi_rpc_call(u, "GET", 0, SANDHI_RPC_DIALECT_GENERIC);
+    assert_eq(sandhi_rpc_body_len(rr), 40, "coding: options registered for an RPC endpoint carry the decoder");
+    sandhi_rpc_set_default_options("http://127.0.0.1:24710/coded", 0);
+
+    # A followed redirect: the 302's own body is not unpacked.
+    o = _ta_dec_opts(0, 0, 1000);
+    sandhi_http_options_follow_redirects(o, 1);
+    r = _ta_cget("/coded-moved", o);
+    assert_eq(_ta_all(r, 120, 40), 1, "coding: behind a redirect");
+    assert_eq(_ta_dec_n, 1, "coding: the decoder ran for the answer alone");
+
+    _ta_end(th);
+    return 0;
+}
+
+fn test_coding_not_asked() {
+    var th = _ta_start(24711);
+    if (th == 0) { assert_eq(1, 1, "coding none: loopback or threads unavailable, skipped"); return 0; }
+    _ta_cb = "Gx40;";
+    var o = _ta_dec_opts(2, 0, 1000);           # a decoder that refuses: a call would show
+    _ta_ce = "";
+    _ta_streq(sandhi_http_body(_ta_cget("/coded", o)), "Gx40;", "coding none: no Content-Encoding");
+    _ta_ce = "Content-Encoding: identity\r\n";
+    _ta_streq(sandhi_http_body(_ta_cget("/coded", o)), "Gx40;", "coding none: identity");
+    _ta_ce = "Content-Encoding: \r\nContent-Encoding: , IDENTITY ,\r\n";
+    _ta_streq(sandhi_http_body(_ta_cget("/coded", o)), "Gx40;", "coding none: an empty value, empty elements");
+    _ta_ce = "Content-Encoding: gzip\r\n";
+    var r = _ta_cget("/coded206", o);
+    assert_eq(sandhi_http_status(r), 206, "coding none: a 206");
+    _ta_streq(sandhi_http_body(r), "Gx40;", "coding none: is a part of the packed body");
+    _ta_cb = "";
+    assert_eq(sandhi_http_err_kind(_ta_cget("/coded", o)), SANDHI_OK, "coding none: a body of no bytes");
+    _ta_cb = "Gx40;";
+    r = sandhi_http_download_sink(_ta_url("http://127.0.0.1:", 24711, "/coded"), &_ta_sink, 0, o);
+    assert_eq(sandhi_download_bytes(r), 5, "coding none: a download hands on what came");
+    assert_eq(_ta_dec_n, 0, "coding none: the decoder was never called");
+    _ta_end(th);
+    return 0;
+}
+
+# The list in Content-Encoding: `want` are the names in the order of the calls, or 0 for a list
+# that is refused before any.
+fn _ta_list(ce, body, want, tail) {
+    _ta_ce = ce;
+    _ta_cb = body;
+    var r = _ta_cget("/coded", _ta_dec_opts(0, 0, 1000));
+    var what = _ta_msg("coding list", tail);
+    if (want == 0) {
+        assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_PROTOCOL, what);
+        assert_eq(_ta_dec_n, 0, what);
+        _ta_streq(sandhi_http_err_message(r), "http: the Content-Encoding cannot be read", what);
+        assert_eq(sandhi_http_status(r), 200, what);
+        assert_eq(sandhi_http_body_len(r), 0, what);
+        return 0;
+    }
+    assert_eq(sandhi_http_err_kind(r), SANDHI_OK, what);
+    _ta_streq(_ta_dec_names, want, what);
+    assert_eq(_ta_all(r, 120, 40), 1, what);
+    return 0;
+}
+
+fn test_coding_list() {
+    var th = _ta_start(24712);
+    if (th == 0) { assert_eq(1, 1, "coding list: loopback or threads unavailable, skipped"); return 0; }
+    _ta_list("Content-Encoding: GZip\r\n", "Gx40;", "gzip ", "the name in lower case");
+    _ta_list("Content-Encoding: X-GZIP\r\n", "Gx40;", "gzip ", "x-gzip is gzip");
+    _ta_list("Content-Encoding: x-compress\r\n", "Gx40;", "compress ", "x-compress is compress");
+    _ta_list("Content-Encoding: x-gzipp\r\n", "Gx40;", "x-gzipp ", "x-gzipp is not");
+    _ta_list("Content-Encoding: br, gzip\r\n", "GG1;x40;", "gzip br ", "two, the last one first");
+    _ta_list("Content-Encoding: br\r\ncontent-encoding: gzip\r\n", "GG1;x40;", "gzip br ", "on two lines");
+    _ta_list("Content-Encoding: , br ,\t, gzip ,identity\r\n", "GG1;x40;", "gzip br ", "blanks, empty elements, identity");
+    _ta_list("Content-Encoding: a, b, c, d, e\r\n", "GG1;G1;G1;G1;x40;", "e d c b a ", "five");
+    _ta_list("Content-Encoding: a, b, c, d, e, f\r\n", "GG1;G1;G1;G1;G1;x40;", 0, "six");
+    _ta_list("Content-Encoding: a,b,c,identity,d\r\nContent-Encoding: e,f\r\n", "GG1;G1;G1;G1;G1;x40;", 0, "six on two lines");
+    _ta_list("Content-Encoding: abcdefghijklmnopqrstuvwxyz01234\r\n", "Gx40;", "abcdefghijklmnopqrstuvwxyz01234 ",
+      "a name of 31 bytes");
+    _ta_list("Content-Encoding: abcdefghijklmnopqrstuvwxyz012345\r\n", "Gx40;", 0, "one of 32");
+    _ta_list("Content-Encoding: gz ip\r\n", "Gx40;", 0, "a blank inside a name");
+    _ta_list("Content-Encoding: gzip;q=1\r\n", "Gx40;", 0, "a parameter");
+    _ta_list("Content-Encoding: \"gzip\"\r\n", "Gx40;", 0, "a quoted name");
+    _ta_end(th);
+    return 0;
+}
+
+# One body against its limits: the kind and the length that are wanted.
+fn _ta_lim(mode, cap, max, body, kind, n, tail) {
+    _ta_cb = body;
+    var r = _ta_cget("/coded", _ta_dec_opts(mode, cap, max));
+    var what = _ta_msg("coding limit", tail);
+    assert_eq(sandhi_http_err_kind(r), kind, what);
+    assert_eq(sandhi_http_status(r), 200, what);
+    assert_eq(sandhi_http_body_len(r), n, what);
+    if (kind == SANDHI_OK) { assert_eq(_ta_all(r, 120, n), 1, what); }
+    else { assert_eq(sandhi_http_body(r), 0, what); }
+    var most = max;
+    if (most <= 0) { most = cap; }
+    if (most <= 0) { most = 262144; }
+    assert(_ta_dec_most <= most, _ta_msg(what, "no more room than the limit"));
+    assert_eq(_ta_dec_shrank, 0, _ta_msg(what, "each try has more room than the last"));
+    return r;
+}
+
+fn test_coding_limit() {
+    var th = _ta_start(24713);
+    if (th == 0) { assert_eq(1, 1, "coding limit: loopback or threads unavailable, skipped"); return 0; }
+    _ta_ce = "Content-Encoding: gzip\r\n";
+    _ta_lim(0, 0, 1000, "Gx999;", SANDHI_OK, 999, "one under it");
+    _ta_lim(0, 0, 1000, "Gx1000;", SANDHI_OK, 1000, "at it");
+    var r = _ta_lim(0, 0, 1000, "Gx1001;", SANDHI_ERR_PROTOCOL, 0, "one over it");
+    _ta_streq(sandhi_http_err_message(r), "http: the unpacked body exceeds its limit (1000)", "coding limit: says so");
+    _ta_lim(0, 0, 0, "Gx262144;", SANDHI_OK, 262144, "none given, max_response_bytes at its default");
+    _ta_lim(0, 0, 0, "Gx262145;", SANDHI_ERR_PROTOCOL, 0, "and one over that");
+    _ta_lim(0, 100, 0, "Gx100;", SANDHI_OK, 100, "none given, a smaller max_response_bytes");
+    _ta_lim(0, 100, 0 - 5, "Gx101;", SANDHI_ERR_PROTOCOL, 0, "and one over that, a negative limit being none");
+    _ta_lim(0, 100, 1000, "Gx1000;", SANDHI_OK, 1000, "above max_response_bytes, which counts the packed bytes");
+    _ta_lim(0, 0, 3000000, "Gx2999999;", SANDHI_OK, 2999999, "a body of 3 MB");
+    assert_eq(_ta_dec_n, 2, "coding limit: that said its size, two calls");
+    _ta_lim(1, 0, 3000000, "Gx3000000;", SANDHI_OK, 3000000, "one that does not say its size");
+    assert(_ta_dec_n <= 5, "coding limit: five calls at most for 3 MB");
+    r = _ta_lim(1, 0, 3000000, "Gx3000001;", SANDHI_ERR_PROTOCOL, 0, "one byte over, its size not said");
+    _ta_streq(sandhi_http_err_message(r), "http: the unpacked body exceeds its limit (3000000)", "coding limit: says so");
+    _ta_lim(0, 0, 3000000, "Gx99999999999;", SANDHI_ERR_PROTOCOL, 0, "a bomb");
+    assert_eq(_ta_dec_n, 1, "coding limit: that is one call");
+    _ta_lim(0, 0, 1, "Gx1;", SANDHI_OK, 1, "a limit of one byte");
+    _ta_end(th);
+    return 0;
+}
+
+# A decoder that refuses, or answers nonsense, costs the body and nothing else.
+fn test_coding_refused() {
+    var th = _ta_start(24714);
+    if (th == 0) { assert_eq(1, 1, "coding refused: loopback or threads unavailable, skipped"); return 0; }
+    _ta_ce = "Content-Encoding: gzip\r\n";
+    var r = _ta_lim(2, 0, 100000, "Gx5;", SANDHI_ERR_PROTOCOL, 0, "refused");
+    _ta_streq(sandhi_http_err_message(r), "http: the body's content coding could not be undone", "coding refused: says so");
+    assert_eq(_ta_dec_n, 1, "coding refused: after one call");
+    _ta_streq(sandhi_headers_get(sandhi_http_headers(r), "Content-Encoding"), "gzip", "coding refused: the headers stay");
+    _ta_lim(0, 0, 100000, "no toy", SANDHI_ERR_PROTOCOL, 0, "a damaged body");
+    _ta_lim(3, 0, 100000, "Gx5;", SANDHI_ERR_PROTOCOL, 0, "always room + 1");
+    assert_eq(_ta_dec_n, 3, "coding refused: ends at the limit, 16384, 65536, 100000");
+    _ta_lim(4, 0, 100000, "Gx5;", SANDHI_ERR_PROTOCOL, 0, "a number beyond all memory");
+    assert_eq(_ta_dec_n, 1, "coding refused: is asked once");
+    _ta_lim(4, 0, 0x7FFFFFFFFFFFFFFF, "Gx5;", SANDHI_ERR_INTERNAL, 0, "the same with no limit to speak of: no memory");
+    _ta_lim(5, 0, 100000, "Gx5;", SANDHI_ERR_PROTOCOL, 0, "the smallest number there is");
+    _ta_lim(6, 0, 100000, "Gx5;", SANDHI_OK, 0, "nothing at all is a body of no bytes");
+    _ta_end(th);
+    return 0;
+}
+
+# In every size of arena: the unpacked body, or INTERNAL with no body. Never the packed one
+# as an answer.
+fn test_coding_oom() {
+    var th = _ta_start(24715);
+    if (th == 0) { assert_eq(1, 1, "coding OOM: loopback or threads unavailable, skipped"); return 0; }
+    _ta_ce = "Content-Encoding: gzip\r\n";
+    _ta_cb = "Gx3000;";
+    var u = _ta_url("http://127.0.0.1:", 24715, "/coded");
+    var o = _ta_dec_opts(0, 0, 100000);
+    var bad = 0;
+    var none = 0;
+    var good = 0;
+    var n = 17000;
+    while (n < 24000) {
+        var r = sandhi_http_get_opts_a(arena_allocator(n), u, 0, o);
+        var k = sandhi_http_err_kind(r);
+        if (k == SANDHI_OK && _ta_all(r, 120, 3000) == 1) { good = good + 1; }
+        elif (k == SANDHI_ERR_INTERNAL && sandhi_http_body_len(r) == 0) {
+            if (sandhi_http_status(r) == 200) { none = none + 1; }
+        } else { bad = bad + 1; }
+        n = n + 200;
+    }
+    assert_eq(bad, 0, "coding OOM: no arena gives half an answer");
+    assert(none > 0, "coding OOM: some hold the response and not the unpacked body, INTERNAL with its status");
+    assert(good > 0, "coding OOM: larger ones all of it");
+    _ta_end(th);
     return 0;
 }
 
@@ -439,6 +763,14 @@ fn main() {
     test_address_is_a_copy();
     test_address_oom();
     test_address_without_a_request();
+
+    test_group("answer/coding");
+    test_coding_undone();
+    test_coding_not_asked();
+    test_coding_list();
+    test_coding_limit();
+    test_coding_refused();
+    test_coding_oom();
 
     return assert_summary();
 }

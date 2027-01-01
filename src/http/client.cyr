@@ -1022,12 +1022,13 @@ fn _sandhi_http_exchange_keepalive(conn, req, body, body_len, max_bytes,
 # Location may be absolute ("https://other.example.com/x") or relative
 # ("/x" — resolve against the current URL's scheme+authority).
 
-# Options struct (64 bytes):
+# Options struct (SANDHI_HTTP_OPT_STRUCT_SIZE bytes):
 #   +0   follow_redirects   (int: 0 default, 1 to enable)
 #   +8   max_hops           (int: default 5)
 #   +16  max_response_bytes (int: default 262144 = 256 KB; applies to
 #                            the buffered client's scratch buffer and
-#                            to streaming's per-buffer cap)
+#                            to streaming's per-buffer cap). The bytes
+#                            that came: a packed body counts packed.
 #   +24  read_ms            (int: SO_RCVTIMEO in ms; 0 = blocking).
 #                            Added 0.7.2.
 #   +32  write_ms           (int: SO_SNDTIMEO in ms; 0 = blocking).
@@ -1058,9 +1059,12 @@ enum SandhiHttpOptOff {
     SANDHI_HTTP_OPT_OFF_TLS_POLICY   = 72;   # 1.4.6 — opt-in TLS policy (pin/mTLS/trust)
     SANDHI_HTTP_OPT_OFF_IDLE_MS      = 80;   # 1.10.5 — stream idle-turn interval, ms
     SANDHI_HTTP_OPT_OFF_IDLE_CB      = 88;   # 1.10.5 — stream idle-turn fn pointer
+    SANDHI_HTTP_OPT_OFF_DECODER      = 96;   # 1.15.0 — content decoder fn pointer
+    SANDHI_HTTP_OPT_OFF_DECODER_CTX  = 104;  # 1.15.0 — its first argument
+    SANDHI_HTTP_OPT_OFF_DECODED_MAX  = 112;  # 1.15.0 — the most a body may unpack to
 }
 
-var SANDHI_HTTP_OPT_STRUCT_SIZE = 96;
+var SANDHI_HTTP_OPT_STRUCT_SIZE = 120;
 var SANDHI_HTTP_DEFAULT_MAX_HOPS = 5;
 var SANDHI_HTTP_DEFAULT_MAX_BYTES = 262144;
 
@@ -1079,6 +1083,9 @@ fn sandhi_http_options_new_a(a): i64 {
     store64(o + SANDHI_HTTP_OPT_OFF_TLS_POLICY, 0);
     store64(o + SANDHI_HTTP_OPT_OFF_IDLE_MS, 0);
     store64(o + SANDHI_HTTP_OPT_OFF_IDLE_CB, 0);
+    store64(o + SANDHI_HTTP_OPT_OFF_DECODER, 0);
+    store64(o + SANDHI_HTTP_OPT_OFF_DECODER_CTX, 0);
+    store64(o + SANDHI_HTTP_OPT_OFF_DECODED_MAX, 0);
     return o;
 }
 
@@ -1190,6 +1197,52 @@ fn sandhi_http_options_idle_ms(opts, ms): i64 {
 fn sandhi_http_options_idle_cb(opts, fp): i64 {
     store64(opts + SANDHI_HTTP_OPT_OFF_IDLE_CB, fp);
     return 0;
+}
+
+# Give the program's own function for bodies with a Content-Encoding (gzip, br, zstd ..).
+# sandhi has none of its own, and without one the body stays as it came.
+#
+#   decode_fn(ctx, coding, src, len, dst, room) -> i64
+#     coding   the coding's name in lower case ("gzip", also for x-gzip)
+#     src, len the packed body
+#     dst      where the unpacked body goes, `room` bytes at most
+#     answer   the bytes written, 0 to `room`; a number above `room` when they do not fit
+#              (how many it takes, or room + 1 when that is not known), and sandhi calls
+#              again with more room; below 0 to refuse: a body that is damaged, or a coding
+#              that the function does not know
+#
+# `max_bytes` is the most that a body may unpack to; <= 0 takes max_response_bytes. That
+# one counts the bytes that came, so alone it does not bound this: 1 MB of gzip can hold 1 GB.
+# `room` never goes past the limit, and a body that is larger fails.
+#
+# A body with several codings (five at most) is unpacked one after the other, the last one
+# applied first. It is the buffered verbs', `_auto` and `_retry` too, over both versions of
+# HTTP, and for the answer they return: not for a redirect that was followed, a 206 (a part of
+# the packed body) or a body of no bytes. A stream and a download hand on what came.
+#
+# So with a function set, a response that is SANDHI_OK and no 206 has its body unpacked. Its
+# headers are still the server's, Content-Encoding and Content-Length of the packed body among
+# them. A body that cannot be unpacked is SANDHI_ERR_PROTOCOL with a message, the status and
+# headers kept, and no body.
+#
+# sandhi asks for no coding by itself (it sends `Accept-Encoding: identity`): name those that the
+# function knows in the request's own Accept-Encoding header. 1.15.0
+fn sandhi_http_options_content_decoder(opts, decode_fn, ctx, max_bytes): i64 {
+    store64(opts + SANDHI_HTTP_OPT_OFF_DECODER, decode_fn);
+    store64(opts + SANDHI_HTTP_OPT_OFF_DECODER_CTX, ctx);
+    store64(opts + SANDHI_HTTP_OPT_OFF_DECODED_MAX, max_bytes);
+    return 0;
+}
+
+# The answer `r` of a request with `opts`, its body unpacked when they name a function for it.
+fn _sandhi_http_decoded_a(a, r, opts): i64 {
+    if (opts == 0) { return r; }
+    var fp = load64(opts + SANDHI_HTTP_OPT_OFF_DECODER);
+    if (fp == 0) { return r; }
+    var max = load64(opts + SANDHI_HTTP_OPT_OFF_DECODED_MAX);
+    if (max <= 0) { max = sandhi_http_options_bytes(opts); }
+    if (max <= 0) { max = _SANDHI_HTTP_RESP_BUF_SIZE; }
+    return _sandhi_resp_undo_codings_a(a, r, fp, load64(opts + SANDHI_HTTP_OPT_OFF_DECODER_CTX), max);
 }
 
 fn sandhi_http_options_get_idle_ms(opts): i64 {
@@ -1635,13 +1688,14 @@ const _SANDHI_HOP_BODY     = 24;
 const _SANDHI_HOP_BODY_LEN = 32;
 const _SANDHI_HOP_LEFT     = 40;   # redirects that may still be followed
 const _SANDHI_HOP_CTX      = 48;   # the request context whose credential digest follows the headers, or 0
-const _SANDHI_HOP_SIZE     = 56;
+const _SANDHI_HOP_OPTS     = 56;   # the caller's options, or 0
+const _SANDHI_HOP_SIZE     = 64;
 
 # The first request of a chain that follows at most `max_hops` redirects (<= 0:
 # none), into the cell `hop`: 1, or 0 when `a` has no room for its address. Nothing
 # is sent then. The address is a copy, for an answer tells it (`sandhi_http_url`)
 # and may outlive the caller's own string.
-fn _sandhi_hop_init_a(a, hop, method, url, headers, body, body_len, max_hops, ctx): bool {
+fn _sandhi_hop_init_a(a, hop, method, url, headers, body, body_len, max_hops, ctx, opts): bool {
     var own[8];
     if (_sandhi_url_own_a(a, url, &own) == 0) { return false; }
     store64(hop + _SANDHI_HOP_METHOD, method);
@@ -1651,6 +1705,7 @@ fn _sandhi_hop_init_a(a, hop, method, url, headers, body, body_len, max_hops, ct
     store64(hop + _SANDHI_HOP_BODY_LEN, body_len);
     store64(hop + _SANDHI_HOP_LEFT, max_hops);
     store64(hop + _SANDHI_HOP_CTX, ctx);
+    store64(hop + _SANDHI_HOP_OPTS, opts);
     return true;
 }
 
@@ -1712,13 +1767,15 @@ fn _sandhi_hop_next_a(a, hop, status, rh): i64 {
 
 # `_sandhi_hop_next_a` after the response `r` (0 when memory ran out): 1 when the
 # follower sends the request in `hop`, 0 when it returns `r`, which then has its
-# address, and the kind that says why when the chain ended early.
+# address, its body unpacked when the options name a function for it, and the kind
+# that says why when the chain ended early.
 fn _sandhi_hop_after_a(a, hop, r): i64 {
     var u = load64(hop + _SANDHI_HOP_URL);
     var v = _sandhi_hop_next_a(a, hop, sandhi_http_status(r), sandhi_http_headers(r));
     if (v == 1) { return 1; }
     if (v < 0) { store64(r + SANDHI_RESP_OFF_ERR_KIND, 0 - v); }
     _sandhi_resp_set_url(r, u);
+    _sandhi_http_decoded_a(a, r, load64(hop + _SANDHI_HOP_OPTS));
     return 0;
 }
 
@@ -1726,8 +1783,9 @@ fn _sandhi_hop_after_a(a, hop, r): i64 {
 # (`_sandhi_hop_next_a` has the rules).
 fn _sandhi_http_follow_a(a, method, url, headers, body, body_len, max_hops,
   max_bytes, connect_ms, read_ms, write_ms, total_ms, pool, ctx): i64 {
-    var hop[56];
-    if (_sandhi_hop_init_a(a, &hop, method, url, headers, body, body_len, max_hops, ctx) == 0) {
+    var hop[64];
+    if (_sandhi_hop_init_a(a, &hop, method, url, headers, body, body_len, max_hops, ctx,
+        _sandhi_reqctx_opts(ctx)) == 0) {
         return _sandhi_resp_err_a(a, SANDHI_ERR_INTERNAL);
     }
     loop {
@@ -1789,6 +1847,7 @@ fn _sandhi_http_dispatch_stop_a(a, method, url, headers, body, body_len, opts, s
     store64(ctx + SANDHI_REQCTX_OFF_TLS_POLICY, sandhi_http_options_get_tls_policy(opts));
     store64(ctx + SANDHI_REQCTX_OFF_LAST_ERR, SANDHI_CONN_OPEN_OK);
     store64(ctx + SANDHI_REQCTX_OFF_SSE_STOP, stop);
+    store64(ctx + SANDHI_REQCTX_OFF_OPTS, opts);
     return _sandhi_http_follow_a(a, method, url, headers, body, body_len, _sandhi_http_options_hops_left(opts),
       max_bytes, connect_ms, read_ms, write_ms, total_ms, pool, ctx);
 }
