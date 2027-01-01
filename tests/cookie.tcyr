@@ -380,6 +380,11 @@ fn test_hosts() {
     _tc_no_host("a:80");
     _tc_no_host("::1::");
     _tc_no_host("fe80::1%eth0");
+    # an address with a dot behind it is a name that a nameserver is asked for
+    _tc_no_host("10.1.2.3.");
+    _tc_no_host("127.1.");
+    _tc_no_host("::1.");
+    _tc_no_host("::ffff:1.2.3.4.");
     _tc_no_host("\xc3\xa9.example");
     return 0;
 }
@@ -1024,6 +1029,11 @@ fn test_option_secure() {
     _tc_why_of(jar, "http://127.9.8.7/", "a=4; Secure", 0);
     _tc_why_of(jar, "http://[::1]/", "__Host-a=5; Secure; Path=/", 0);
     _tc_sent(jar, "http://localhost/", "a=1", "a Secure cookie goes over http to this machine");
+    # 127.0.0.1. is not dialled as the address: whoever answers the lookup gets the request
+    _tc_sent(jar, "http://127.0.0.1/", "a=3", "and to its address");
+    _tc_sent(jar, "http://127.0.0.1./", "", "but not to a name that looks like it");
+    _tc_sent(jar, "http://[::1.]/", "", "in brackets too");
+    _tc_sent(jar, "http://LocalHost./", "a=1", "a name may have its dot");
     _tc_why_of(jar, "http://127.1/", "a=6; Secure", SANDHI_COOKIE_WHY_NOT_SECURE);
     _tc_why_of(jar, "http://127.example/", "a=6; Secure", SANDHI_COOKIE_WHY_NOT_SECURE);
     _tc_why_of(jar, "http://localhost.example/", "a=6; Secure", SANDHI_COOKIE_WHY_NOT_SECURE);

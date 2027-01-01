@@ -355,10 +355,17 @@ const _SANDHI_COOKIE_HOST_CELL = 264;    # '=', a host of 253 bytes, its NUL
 # the host as a cstr. Its length, or 0 when it is no host that can have cookies. Lower case, without
 # the dot that may end a name, an IPv6 address as its eight groups: a second spelling would get
 # round a rule. Labels are 1 to 63 of a-z, 0-9, '-' and '_'.
+#
+# An address with a dot behind it is none. A request for http://127.0.0.1./ asks a nameserver for
+# that name, and whoever answers would get the cookies of 127.0.0.1.
 fn _sandhi_cookie_canon(s, n, cell): i64 {
     store8(cell, 61);
     store8(cell + 1, 0);
-    if (n > 0 && load8(s + n - 1) == 46) { n = n - 1; }
+    var dot = 0;
+    if (n > 0 && load8(s + n - 1) == 46) {
+        dot = 1;
+        n = n - 1;
+    }
     if (n <= 0 || n > _SANDHI_COOKIE_HOST_MAX) { return 0; }
     var h = cell + 1;
     var label = 0;
@@ -379,6 +386,7 @@ fn _sandhi_cookie_canon(s, n, cell): i64 {
         i = i + 1;
     }
     store8(h + n, 0);
+    if (dot == 1 && _sandhi_cookie_is_addr(h) == 1) { return 0; }
     if (v6 == 1) { return _sandhi_cookie_canon_v6(h); }
     if (label == 0) { return 0; }
     return n;
