@@ -25,6 +25,7 @@ include "src/http/h2/dispatch.cyr"
 include "src/http/sse.cyr"
 include "src/http/stream.cyr"
 include "src/http/retry.cyr"
+include "src/http/cookie.cyr"
 include "src/tls_policy/alpn.cyr"
 include "src/server/mod.cyr"
 include "src/rpc/json.cyr"
@@ -116,6 +117,56 @@ fn _b_json_extract() {
     return 0;
 }
 
+# A jar with 3,000 cookies, its default limit: 50 of www.example.com and one of each of 2,950 other
+# hosts. Made once.
+var _b_jar = 0;
+var _b_ck_arena = 0;
+var _b_ck_n = 0;
+
+fn _b_jar_make() {
+    _b_jar = sandhi_cookie_jar_new();
+    _b_ck_arena = arena_allocator(65536);
+    var i = 0;
+    while (i < 3000) {
+        var u = alloc(64);
+        memcpy(u, "https://www.example.com/", 25);
+        if (i >= 50) {
+            memcpy(u, "https://h", 9);
+            var n = 9 + fmt_int_buf(i, u + 9);
+            memcpy(u + n, ".com/", 6);
+        }
+        _b_jar_set(u, i);
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn _b_jar_set(url, i) {
+    reset_via(_b_ck_arena);
+    var v = alloc_via(_b_ck_arena, 64);
+    memcpy(v, "n", 1);
+    var n = 1 + fmt_int_buf(i, v + 1);
+    memcpy(v + n, "=0123456789abcdef; Path=/; Secure", 34);
+    var h = sandhi_headers_new_a(_b_ck_arena);
+    sandhi_headers_add_a(_b_ck_arena, h, "Set-Cookie", v);
+    sandhi_cookie_jar_take(_b_jar, url, h, 0);
+    return 0;
+}
+
+# The Cookie line of 50 cookies out of the 3,000.
+fn _b_cookie_line() {
+    reset_via(_b_ck_arena);
+    sandhi_cookie_jar_line_a(_b_ck_arena, _b_jar, "GET", "https://www.example.com/a/b", 0);
+    return 0;
+}
+
+# A new cookie for a jar that is full: the one that was not used for the longest time goes.
+fn _b_cookie_take_full() {
+    _b_ck_n = _b_ck_n + 1;
+    _b_jar_set("https://new.example.org/", 3000 + _b_ck_n % 40);
+    return 0;
+}
+
 fn main() {
     alloc_init();
     bench_report_clock();
@@ -131,6 +182,10 @@ fn main() {
     var b6 = bench_new("chunked_decode/2");       bench_run(b6, &_b_chunked_decode, 20000);      vec_push(benches, b6);
     var b7 = bench_new("route_match/2params");    bench_run(b7, &_b_route_match, 20000);         vec_push(benches, b7);
     var b8 = bench_new("json_extract/depth4");    bench_run(b8, &_b_json_extract, 20000);        vec_push(benches, b8);
+
+    _b_jar_make();
+    var b9 = bench_new("cookie_line/50of3000");   bench_run(b9, &_b_cookie_line, 5000);          vec_push(benches, b9);
+    var b10 = bench_new("cookie_take/full");      bench_run(b10, &_b_cookie_take_full, 5000);    vec_push(benches, b10);
 
     bench_report_all(benches);
     return 0;
