@@ -1,0 +1,428 @@
+# sandhi/http/cookie — the cookie jar (RFC 10025, which took the place of RFC 6265 in December 2026).
+#
+# A jar reads the `Set-Cookie` fields of the answers, keeps what its rules allow, and writes the
+# `Cookie` line of the requests that follow. Section numbers below are those of RFC 10025.
+# How to use one: docs/guides/cookies.md. Why it is as it is: docs/adr/0008-the-cookie-jar.md.
+
+# ================================================================
+# Limits
+# ================================================================
+
+const _SANDHI_COOKIE_ATTR_MAX   = 1024;          # an attribute's value, and a cookie's path
+
+# ================================================================
+# What a cookie is, and why one is refused
+# ================================================================
+
+# `sandhi_cookie_flags`. The numbers are written in saved files, so they stay as they are.
+enum SandhiCookieFlag {
+    SANDHI_COOKIE_F_SECURE    = 1;      # https alone
+    SANDHI_COOKIE_F_HTTP_ONLY = 2;      # not for a script of the page
+    SANDHI_COOKIE_F_HOST_ONLY = 4;      # for the very host that set it
+    SANDHI_COOKIE_F_SESSION   = 8;      # a rule holds it to this session: it is never saved
+    SANDHI_COOKIE_F_LAX       = 16;     # SameSite=Lax
+    SANDHI_COOKIE_F_STRICT    = 32;     # SameSite=Strict
+    SANDHI_COOKIE_F_CROSS     = 64;     # SameSite=None
+}
+
+# Why a cookie was not taken, as `sandhi_cookie_jar_on_refused` tells it.
+enum SandhiCookieWhy {
+    SANDHI_COOKIE_WHY_RULE           = 1;
+    SANDHI_COOKIE_WHY_SETTING        = 2;
+    SANDHI_COOKIE_WHY_BAD            = 3;
+    SANDHI_COOKIE_WHY_TOO_LONG       = 4;
+    SANDHI_COOKIE_WHY_NOT_ITS_DOMAIN = 5;
+    SANDHI_COOKIE_WHY_SUFFIX         = 6;
+    SANDHI_COOKIE_WHY_NOT_SECURE     = 7;
+    SANDHI_COOKIE_WHY_SAME_SITE      = 8;
+    SANDHI_COOKIE_WHY_PREFIX         = 9;
+    SANDHI_COOKIE_WHY_NO_ROOM        = 10;
+    SANDHI_COOKIE_WHY_TOO_MANY       = 11;
+}
+
+# ================================================================
+# Small readers
+# ================================================================
+
+fn _sandhi_cookie_digit(c): bool { return c >= 48 && c <= 57; }
+
+# 1 when s[b, e) is the lower-case word `w`, in any case.
+fn _sandhi_cookie_word(s, b, e, w): bool {
+    var i = 0;
+    while (b + i < e) {
+        if (load8(w + i) == 0 || _sandhi_hdr_to_lower(load8(s + b + i)) != load8(w + i)) { return false; }
+        i = i + 1;
+    }
+    return load8(w + i) == 0;
+}
+
+# The digits at s[i, e), at most `max` + 1 of them: how many, their value in the word at `cell`.
+fn _sandhi_cookie_num(s, i, e, max, cell): i64 {
+    var k = 0;
+    var v = 0;
+    while (i + k < e && k <= max && _sandhi_cookie_digit(load8(s + i + k)) == 1) {
+        v = v * 10 + load8(s + i + k) - 48;
+        k = k + 1;
+    }
+    store64(cell, v);
+    return k;
+}
+
+# ================================================================
+# The date of an Expires (§5.1.1)
+# ================================================================
+
+# 1 when `c` stands between the parts of a date.
+fn _sandhi_cookie_date_delim(c): bool {
+    return c == 9 || (c >= 32 && c <= 47) || (c >= 59 && c <= 64) || (c >= 91 && c <= 96)
+    || (c >= 123 && c <= 126);
+}
+
+# 1 when s[b, e) begins with a time of day, h:m:s in one or two digits each; its three numbers in
+# the 24 bytes at `cell`. What stands behind it is no digit, and is passed over.
+fn _sandhi_cookie_date_time(s, b, e, cell): bool {
+    var p = b;
+    var i = 0;
+    while (i < 3) {
+        var k = _sandhi_cookie_num(s, p, e, 2, cell + i * 8);
+        if (k < 1 || k > 2) { return false; }
+        p = p + k;
+        if (i < 2) {
+            if (p >= e || load8(s + p) != 58) { return false; }
+            p = p + 1;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+# 1 to 12 when s[b, e) begins with the first three letters of a month, else 0.
+fn _sandhi_cookie_date_month(s, b, e): i64 {
+    if (e - b < 3) { return 0; }
+    var names = "janfebmaraprmayjunjulaugsepoctnovdec";
+    var m = 0;
+    while (m < 12) {
+        var k = 0;
+        while (k < 3 && _sandhi_hdr_to_lower(load8(s + b + k)) == load8(names + m * 3 + k)) { k = k + 1; }
+        if (k == 3) { return m + 1; }
+        m = m + 1;
+    }
+    return 0;
+}
+
+# `v` in `n` digits at t + off.
+fn _sandhi_cookie_date_put(t, off, v, n): i64 {
+    while (n > 0) {
+        n = n - 1;
+        store8(t + off + n, 48 + v % 10);
+        v = v / 10;
+    }
+    return 0;
+}
+
+# 1 when s[b, e) is a date, its epoch seconds in the word at `out`. Each part is the first token
+# that can be it, in any order, as §5.1.1 reads them. The months' lengths are lib/chrono's affair: the
+# parts go through its strict reader, which takes a second 60 that §5.1.1 refuses.
+fn _sandhi_cookie_date(s, b, e, out): bool {
+    var tm[24];
+    var v[8];
+    var timed = 0;
+    var day = 0 - 1;
+    var mon = 0;
+    var year = 0 - 1;
+    var i = b;
+    while (i < e) {
+        while (i < e && _sandhi_cookie_date_delim(load8(s + i)) == 1) { i = i + 1; }
+        var j = i;
+        while (j < e && _sandhi_cookie_date_delim(load8(s + j)) == 0) { j = j + 1; }
+        if (j == i) { break; }
+        var used = 0;
+        if (timed == 0 && _sandhi_cookie_date_time(s, i, j, &tm) == 1) {
+            timed = 1;
+            used = 1;
+        }
+        if (used == 0 && day < 0) {
+            var k = _sandhi_cookie_num(s, i, j, 2, &v);
+            if (k >= 1 && k <= 2) {
+                day = load64(&v);
+                used = 1;
+            }
+        }
+        if (used == 0 && mon == 0) {
+            mon = _sandhi_cookie_date_month(s, i, j);
+            if (mon != 0) { used = 1; }
+        }
+        if (used == 0 && year < 0) {
+            var y = _sandhi_cookie_num(s, i, j, 4, &v);
+            if (y >= 2 && y <= 4) { year = load64(&v); }
+        }
+        i = j;
+    }
+    if (timed == 0 || day < 0 || mon == 0 || year < 0) { return false; }
+    if (year <= 69) { year = year + 2000; }
+    elif (year <= 99) { year = year + 1900; }
+    if (year < 1601 || load64(&tm + 16) > 59) { return false; }
+    var t[24];
+    memcpy(&t, "0000-00-00T00:00:00Z", 20);
+    _sandhi_cookie_date_put(&t, 0, year, 4);
+    _sandhi_cookie_date_put(&t, 5, mon, 2);
+    _sandhi_cookie_date_put(&t, 8, day, 2);
+    _sandhi_cookie_date_put(&t, 11, load64(&tm), 2);
+    _sandhi_cookie_date_put(&t, 14, load64(&tm + 8), 2);
+    _sandhi_cookie_date_put(&t, 17, load64(&tm + 16), 2);
+    return rfc3339_parse(&t, 20, out, &v) == 1;
+}
+
+# ================================================================
+# Set-Cookie (§5.6)
+# ================================================================
+
+# What `_sandhi_cookie_parse` found, in a cell of _SANDHI_COOKIE_P_SIZE bytes, the caller's: the
+# begin and the end of each text as offsets into the field, equal when it is empty or not there.
+enum _SandhiCookieParsed {
+    _SANDHI_COOKIE_P_NAME   = 0;
+    _SANDHI_COOKIE_P_VALUE  = 16;
+    _SANDHI_COOKIE_P_DOMAIN = 32;
+    _SANDHI_COOKIE_P_PATH   = 48;
+    _SANDHI_COOKIE_P_FLAGS  = 64;
+    _SANDHI_COOKIE_P_AGED   = 72;       # 1: Max-Age was there, its seconds in the next word
+    _SANDHI_COOKIE_P_AGE    = 80;
+    _SANDHI_COOKIE_P_DATED  = 88;       # 1: Expires was there, its epoch seconds in the next word
+    _SANDHI_COOKIE_P_DATE   = 96;
+}
+const _SANDHI_COOKIE_P_SIZE = 104;
+
+# s[b, e) without the SP and HTAB around it: its begin and its end, the two words at `cell`.
+fn _sandhi_cookie_trim(s, b, e, cell): i64 {
+    while (b < e && (load8(s + b) == 32 || load8(s + b) == 9)) { b = b + 1; }
+    while (e > b && (load8(s + e - 1) == 32 || load8(s + e - 1) == 9)) { e = e - 1; }
+    store64(cell, b);
+    store64(cell + 8, e);
+    return 0;
+}
+
+# A Max-Age of s[b, e): digits, or '-' and digits; anything else is as if it were not there. What is
+# below 1 reads 0. However many digits: the number stops growing at 10^12, far over any limit.
+fn _sandhi_cookie_age(s, b, e, p): i64 {
+    var i = b;
+    var neg = 0;
+    if (i < e && load8(s + i) == 45) {
+        neg = 1;
+        i = i + 1;
+    }
+    if (i >= e) { return 0; }
+    var v = 0;
+    while (i < e) {
+        var c = load8(s + i);
+        if (_sandhi_cookie_digit(c) == 0) { return 0; }
+        if (v < 1000000000000) { v = v * 10 + c - 48; }
+        i = i + 1;
+    }
+    if (neg == 1) { v = 0; }
+    store64(p + _SANDHI_COOKIE_P_AGED, 1);
+    store64(p + _SANDHI_COOKIE_P_AGE, v);
+    return 0;
+}
+
+# One attribute: its name `nm` and value `va`, each a begin and an end. The last one of a name
+# counts; an unknown one, or one whose value is over 1,024 bytes, is as if it were not there.
+fn _sandhi_cookie_attr(s, nm, va, p): i64 {
+    var nb = load64(nm);
+    var ne = load64(nm + 8);
+    var b = load64(va);
+    var e = load64(va + 8);
+    if (e - b > _SANDHI_COOKIE_ATTR_MAX) { return 0; }
+    var fl = load64(p + _SANDHI_COOKIE_P_FLAGS);
+    if (_sandhi_cookie_word(s, nb, ne, "secure") == 1) { fl = fl | SANDHI_COOKIE_F_SECURE; }
+    elif (_sandhi_cookie_word(s, nb, ne, "httponly") == 1) { fl = fl | SANDHI_COOKIE_F_HTTP_ONLY; }
+    elif (_sandhi_cookie_word(s, nb, ne, "domain") == 1) {
+        if (b < e && load8(s + b) == 46) { b = b + 1; }
+        store64(p + _SANDHI_COOKIE_P_DOMAIN, b);
+        store64(p + _SANDHI_COOKIE_P_DOMAIN + 8, e);
+    } elif (_sandhi_cookie_word(s, nb, ne, "path") == 1) {
+        if (b < e && load8(s + b) != 47) { e = b; }
+        store64(p + _SANDHI_COOKIE_P_PATH, b);
+        store64(p + _SANDHI_COOKIE_P_PATH + 8, e);
+    } elif (_sandhi_cookie_word(s, nb, ne, "max-age") == 1) {
+        _sandhi_cookie_age(s, b, e, p);
+    } elif (_sandhi_cookie_word(s, nb, ne, "expires") == 1) {
+        var d[8];
+        if (_sandhi_cookie_date(s, b, e, &d) == 1) {
+            store64(p + _SANDHI_COOKIE_P_DATED, 1);
+            store64(p + _SANDHI_COOKIE_P_DATE, load64(&d));
+        }
+    } elif (_sandhi_cookie_word(s, nb, ne, "samesite") == 1) {
+        fl = fl & (~(SANDHI_COOKIE_F_LAX | SANDHI_COOKIE_F_STRICT | SANDHI_COOKIE_F_CROSS));
+        if (_sandhi_cookie_word(s, b, e, "none") == 1) { fl = fl | SANDHI_COOKIE_F_CROSS; }
+        elif (_sandhi_cookie_word(s, b, e, "strict") == 1) { fl = fl | SANDHI_COOKIE_F_STRICT; }
+        elif (_sandhi_cookie_word(s, b, e, "lax") == 1) { fl = fl | SANDHI_COOKIE_F_LAX; }
+    }
+    store64(p + _SANDHI_COOKIE_P_FLAGS, fl);
+    return 0;
+}
+
+# The offset of byte `c` in s[b, e), or e.
+fn _sandhi_cookie_find(s, b, e, c): i64 {
+    while (b < e && load8(s + b) != c) { b = b + 1; }
+    return b;
+}
+
+# Read the field s[0, n) into the cell `p`: 0, or why it is refused. Nothing is allocated, copied or
+# decoded, and no clock is read. `max`: the most bytes that name and value may have together.
+#
+# Stricter than §5.6: a cookie without a name is sent as its value alone, so one whose value
+# holds a '=' would arrive as a cookie of another name, past the checks of a name: refused.
+fn _sandhi_cookie_parse(s, n, max, p): i64 {
+    memset(p, 0, _SANDHI_COOKIE_P_SIZE);
+    var i = 0;
+    while (i < n) {
+        var c = load8(s + i);
+        if ((c < 32 && c != 9) || c == 127) { return SANDHI_COOKIE_WHY_BAD; }
+        i = i + 1;
+    }
+    var semi = _sandhi_cookie_find(s, 0, n, 59);
+    var eq = _sandhi_cookie_find(s, 0, semi, 61);
+    if (eq < semi) {
+        _sandhi_cookie_trim(s, 0, eq, p + _SANDHI_COOKIE_P_NAME);
+        eq = eq + 1;
+    } else { eq = 0; }
+    _sandhi_cookie_trim(s, eq, semi, p + _SANDHI_COOKIE_P_VALUE);
+    var vb = load64(p + _SANDHI_COOKIE_P_VALUE);
+    var ve = load64(p + _SANDHI_COOKIE_P_VALUE + 8);
+    var nl = load64(p + _SANDHI_COOKIE_P_NAME + 8) - load64(p + _SANDHI_COOKIE_P_NAME);
+    if (nl + ve - vb > max) { return SANDHI_COOKIE_WHY_TOO_LONG; }
+    if (nl == 0 && (vb == ve || _sandhi_cookie_find(s, vb, ve, 61) < ve)) { return SANDHI_COOKIE_WHY_BAD; }
+    while (semi < n) {
+        var b = semi + 1;
+        semi = _sandhi_cookie_find(s, b, n, 59);
+        eq = _sandhi_cookie_find(s, b, semi, 61);
+        var nm[16];
+        var va[16];
+        _sandhi_cookie_trim(s, b, eq, &nm);
+        if (eq < semi) { eq = eq + 1; }
+        _sandhi_cookie_trim(s, eq, semi, &va);
+        _sandhi_cookie_attr(s, &nm, &va, p);
+    }
+    return 0;
+}
+
+# ================================================================
+# Hosts and sites
+# ================================================================
+
+const _SANDHI_COOKIE_HOST_MAX = 253;
+const _SANDHI_COOKIE_HOST_CELL = 264;    # '=', a host of 253 bytes, its NUL
+
+# The one spelling of the host s[0, n), in a cell of _SANDHI_COOKIE_HOST_CELL bytes: '=' and then
+# the host as a cstr. Its length, or 0 when it is no host that can have cookies. Lower case, without
+# the dot that may end a name, an IPv6 address as its eight groups: a second spelling would get
+# round a rule. Labels are 1 to 63 of a-z, 0-9, '-' and '_'.
+fn _sandhi_cookie_canon(s, n, cell): i64 {
+    store8(cell, 61);
+    store8(cell + 1, 0);
+    if (n > 0 && load8(s + n - 1) == 46) { n = n - 1; }
+    if (n <= 0 || n > _SANDHI_COOKIE_HOST_MAX) { return 0; }
+    var h = cell + 1;
+    var label = 0;
+    var v6 = 0;
+    var i = 0;
+    while (i < n) {
+        var c = _sandhi_hdr_to_lower(load8(s + i));
+        if (c == 58) { v6 = 1; }
+        elif (c == 46) {
+            if (label == 0 && v6 == 0) { return 0; }
+            label = 0;
+        } else {
+            if ((c < 97 || c > 122) && _sandhi_cookie_digit(c) == 0 && c != 45 && c != 95) { return 0; }
+            label = label + 1;
+            if (label > 63) { return 0; }
+        }
+        store8(h + i, c);
+        i = i + 1;
+    }
+    store8(h + n, 0);
+    if (v6 == 1) { return _sandhi_cookie_canon_v6(h); }
+    if (label == 0) { return 0; }
+    return n;
+}
+
+# The IPv6 address at `h` written over itself as eight groups without leading zeros (39 bytes at
+# most); its length, or 0 when it is none.
+fn _sandhi_cookie_canon_v6(h): i64 {
+    var b[16];
+    if (_sandhi_net_parse_ipv6(h, &b) != 0) { return 0; }
+    var hex = "0123456789abcdef";
+    var w = 0;
+    var i = 0;
+    while (i < 8) {
+        var g = load8(&b + i * 2) * 256 + load8(&b + i * 2 + 1);
+        var sh = 12;
+        while (sh > 0 && (g >> sh) == 0) { sh = sh - 4; }
+        while (sh >= 0) {
+            store8(h + w, load8(hex + ((g >> sh) & 15)));
+            w = w + 1;
+            sh = sh - 4;
+        }
+        if (i < 7) {
+            store8(h + w, 58);
+            w = w + 1;
+        }
+        i = i + 1;
+    }
+    store8(h + w, 0);
+    return w;
+}
+
+# 1 when the host `h`, spelled as above, is an address, or could be read as one: it holds a ':' or its
+# last label begins with a digit. An address is its own site, and nothing is below it.
+fn _sandhi_cookie_is_addr(h): bool {
+    var last = 0;
+    var i = 0;
+    while (load8(h + i) != 0) {
+        if (load8(h + i) == 58) { return true; }
+        if (load8(h + i) == 46) { last = i + 1; }
+        i = i + 1;
+    }
+    return _sandhi_cookie_digit(load8(h + last));
+}
+
+# 1 when `h` is `d` or a name below it, both spelled as above.
+fn _sandhi_cookie_below(h, d): bool {
+    var off = strlen(h) - strlen(d);
+    if (off < 0 || streq(h + off, d) != 1) { return false; }
+    if (off == 0) { return true; }
+    return load8(h + off - 1) == 46 && _sandhi_cookie_is_addr(d) == 0;
+}
+
+# Where in the host `h` the name of its site begins: the shortest name above or equal to `h` that
+# is no public suffix, by the program's `check(ctx, name)`. -1 without a check. The word at
+# `self_cell` becomes 1 when `h` is a public suffix itself. A name without a dot counts as one and
+# is not asked; an address is its own site.
+#
+# §5.7 asks of the one name in `Domain` alone. Below a suffix such as *.compute.amazonaws.com
+# a host could then set a cookie for amazonaws.com, which is no suffix; so the walk begins at the
+# host, and the first suffix on the way up ends it. Browsers compare sites in the same way.
+fn _sandhi_cookie_site(h, check, ctx, self_cell): i64 {
+    store64(self_cell, 0);
+    if (check == 0) { return 0 - 1; }
+    if (_sandhi_cookie_is_addr(h) == 1) { return 0; }
+    var site = 0;
+    var p = 0;
+    loop {
+        var dot = p;
+        while (load8(h + dot) != 0 && load8(h + dot) != 46) { dot = dot + 1; }
+        if (load8(h + dot) == 0 || fncall2(check, ctx, h + p) != 0) {
+            if (p == 0) { store64(self_cell, 1); }
+            return site;
+        }
+        site = p;
+        p = dot + 1;
+    }
+    return site;
+}
+
+# 1 when a request for the path req[0, rn) is in the cookie's path path[0, pn) (§5.1.4).
+fn _sandhi_cookie_path_in(path, pn, req, rn): bool {
+    if (pn > rn || memeq(path, req, pn) != 1) { return false; }
+    return pn == rn || load8(path + pn - 1) == 47 || load8(req + pn) == 47;
+}

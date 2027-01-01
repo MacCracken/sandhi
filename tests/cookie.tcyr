@@ -1,0 +1,523 @@
+# sandhi cookie test suite: the cookie jar (src/http/cookie.cyr), added with it at 1.15.0. Its two
+# parsers, the hosts and sites, what is refused and why, the limits, the rules, the request paths,
+# saving and loading.
+#
+# The live rows run a loopback server on a thread and skip by name when loopback, threads or TLS are
+# unavailable. Their ports are 24800-24899. The row with a clock that cannot be read is in
+# tests/clock.tcyr, the rows over HTTP/2 are in tests/h2_live.tcyr.
+
+include "src/version_str.cyr"
+include "src/error.cyr"
+include "src/obs/trace.cyr"
+include "src/obs/prof.cyr"
+include "src/http/headers.cyr"
+include "src/http/url.cyr"
+include "src/tls_policy/session_cache.cyr"
+include "src/http/conn.cyr"
+include "src/tls_policy/policy.cyr"
+include "src/tls_policy/fingerprint.cyr"
+include "src/tls_policy/apply.cyr"
+include "src/http/response.cyr"
+include "src/net/resolve.cyr"
+include "src/http/client.cyr"
+include "src/http/pool.cyr"
+include "src/http/h2/huffman.cyr"
+include "src/http/h2/hpack.cyr"
+include "src/http/h2/frame.cyr"
+include "src/http/h2/conn.cyr"
+include "src/http/h2/request.cyr"
+include "src/http/h2/response.cyr"
+include "src/http/h2/pool_glue.cyr"
+include "src/http/h2/dispatch.cyr"
+include "src/http/retry.cyr"
+include "src/http/sse.cyr"
+include "src/http/stream.cyr"
+include "src/http/download.cyr"
+include "src/http/cookie.cyr"
+include "src/tls_policy/alpn.cyr"
+include "src/tls_policy/mod.cyr"
+include "src/rpc/json.cyr"
+include "src/rpc/dispatch.cyr"
+include "src/rpc/webdriver.cyr"
+include "src/rpc/appium.cyr"
+include "src/rpc/mcp.cyr"
+include "src/rpc/mod.cyr"
+include "src/discovery/service.cyr"
+include "src/discovery/chain.cyr"
+include "src/discovery/daimon.cyr"
+include "src/discovery/local.cyr"
+include "src/discovery/register.cyr"
+include "src/discovery/mod.cyr"
+include "src/server/mod.cyr"
+include "src/main.cyr"
+
+# ================================================================
+# Helpers
+# ================================================================
+
+# Append cstr `s` at `off` in `dst` (NUL included); the new end.
+fn _tc_cat(dst, off, s) {
+    var n = strlen(s);
+    memcpy(dst + off, s, n + 1);
+    return off + n;
+}
+
+# Append the decimal `n` at `off` in `dst` (NUL included); the new end.
+fn _tc_int(dst, off, n) {
+    var d[24];
+    var k = fmt_int_buf(n, &d);
+    memcpy(dst + off, &d, k);
+    store8(dst + off + k, 0);
+    return off + k;
+}
+
+# `x`, `y` and `z` as one string on the heap.
+fn _tc_join(x, y, z) {
+    var m = alloc(strlen(x) + strlen(y) + strlen(z) + 1);
+    var o = _tc_cat(m, 0, x);
+    o = _tc_cat(m, o, y);
+    _tc_cat(m, o, z);
+    return m;
+}
+
+# `n` times the byte `c`, on the heap.
+fn _tc_rep(c, n) {
+    var m = alloc(n + 1);
+    memset(m, c, n);
+    store8(m + n, 0);
+    return m;
+}
+
+# assert_streq for a string that may be 0.
+fn _tc_streq(got, want, msg) {
+    if (got == 0) { got = "(none)"; }
+    assert_streq(got, want, msg);
+    return 0;
+}
+
+# ================================================================
+# The date of an Expires
+# ================================================================
+
+const _TC_NO_DATE = 0x7fffffffffffffff;
+
+fn _tc_date(s, want) {
+    var out[8];
+    store64(&out, _TC_NO_DATE);
+    _sandhi_cookie_date(s, 0, strlen(s), &out);
+    assert_eq(load64(&out), want, s);
+    return 0;
+}
+
+fn test_dates() {
+    # the three forms of HTTP, and what servers write beside them
+    _tc_date("Sun, 06 Nov 1994 08:49:37 GMT", 784111777);
+    _tc_date("Sunday, 06-Nov-94 08:49:37 GMT", 784111777);
+    _tc_date("Sun Nov  6 08:49:37 1994", 784111777);
+    _tc_date("Wed, 21 Oct 2037 07:28:00 GMT", 2139722880);
+    _tc_date("08:49:37 1994 6 nOvember", 784111777);
+    _tc_date("06/Nov/1994 08:49:37 +0100", 784111777);
+    _tc_date("1 jan 2030 1:2:3", 1893459723);
+    _tc_date("1 jan 2030 01:02:03PM", 1893459723);
+    _tc_date("1st janvier 2030x 1:2:3:4", 1893459723);
+    # two digits of a year
+    _tc_date("31 Dec 99 23:59:59", 946684799);
+    _tc_date("1 Jan 00 00:00:00", 946684800);
+    _tc_date("1 Jan 69 00:00:00", 3124224000);
+    _tc_date("1 Jan 70 00:00:00", 0);
+    _tc_date("1 Jan 070 00:00:00", 0);
+    return 0;
+}
+
+fn test_dates_at_their_ends() {
+    _tc_date("1 Jan 1601 00:00:00", 0 - 11644473600);
+    _tc_date("1 Jan 1600 00:00:00", _TC_NO_DATE);
+    _tc_date("31 Dec 9999 23:59:59", 253402300799);
+    _tc_date("31 Dec 10000 23:59:59", _TC_NO_DATE);
+    _tc_date("29 Feb 2000 12:00:00", 951825600);
+    _tc_date("29 Feb 2100 12:00:00", _TC_NO_DATE);
+    _tc_date("30 Feb 2000 12:00:00", _TC_NO_DATE);
+    _tc_date("31 Apr 2030 12:00:00", _TC_NO_DATE);
+    _tc_date("32 Jan 2030 12:00:00", _TC_NO_DATE);
+    _tc_date("0 Jan 2030 12:00:00", _TC_NO_DATE);
+    _tc_date("1 Jan 2030 23:59:60", _TC_NO_DATE);
+    _tc_date("1 Jan 2030 23:60:00", _TC_NO_DATE);
+    _tc_date("1 Jan 2030 24:00:00", _TC_NO_DATE);
+    _tc_date("1 Jan 2030 99:99:99", _TC_NO_DATE);
+    return 0;
+}
+
+fn test_dates_that_are_none() {
+    _tc_date("", _TC_NO_DATE);
+    _tc_date("  , ", _TC_NO_DATE);
+    _tc_date("Jan 2030 1:2:3", _TC_NO_DATE);
+    _tc_date("1 2030 1:2:3", _TC_NO_DATE);
+    _tc_date("1 Jan 1:2:3", _TC_NO_DATE);
+    _tc_date("1 Jan 2030", _TC_NO_DATE);
+    _tc_date("1 Ja 2030 1:2:3", _TC_NO_DATE);
+    _tc_date("1 Jan 2030 1:2", _TC_NO_DATE);
+    _tc_date("1 Jan 2030 1:2:", _TC_NO_DATE);
+    _tc_date("1 Jan 2030 1:2:345", _TC_NO_DATE);
+    _tc_date("1 Jan 2030 123:2:3", _TC_NO_DATE);
+    _tc_date("1 Jan 2 1:2:3", _TC_NO_DATE);
+    _tc_date("1893459723", _TC_NO_DATE);
+    return 0;
+}
+
+# The reader keeps to its span: the same bytes behind it change nothing.
+fn test_date_in_a_span() {
+    var out[8];
+    store64(&out, 7);
+    var s = "x1 Jan 2030 1:2:39";
+    assert_eq(_sandhi_cookie_date(s, 1, 17, &out), 1, "a date inside a longer text");
+    assert_eq(load64(&out), 1893459723, "the digit behind the span is not read");
+    store64(&out, 7);
+    assert_eq(_sandhi_cookie_date(s, 1, 16, &out), 0, "a span that ends before the seconds");
+    assert_eq(load64(&out), 7, "leaves the word as it was");
+    return 0;
+}
+
+# ================================================================
+# A Set-Cookie field
+# ================================================================
+
+var _tc_p: i64[13];
+var _tc_f = 0;
+
+# The text of the parsed part at `off`, on the heap.
+fn _tc_part(off) {
+    var b = load64(&_tc_p + off);
+    var n = load64(&_tc_p + off + 8) - b;
+    var m = alloc(n + 1);
+    memcpy(m, _tc_f + b, n);
+    store8(m + n, 0);
+    return m;
+}
+
+# Parse `f` and compare: "name|value|domain|path|flags|max-age|expires", '-' for one that is not
+# there, or the number of the reason.
+fn _tc_parsed(f, want) {
+    _tc_f = f;
+    var why = _sandhi_cookie_parse(f, strlen(f), 4096, &_tc_p);
+    var got = alloc(strlen(f) + 200);
+    if (why != 0) { _tc_int(got, 0, why); }
+    else {
+        var o = _tc_cat(got, 0, _tc_part(_SANDHI_COOKIE_P_NAME));
+        o = _tc_cat(got, o, "|");
+        o = _tc_cat(got, o, _tc_part(_SANDHI_COOKIE_P_VALUE));
+        o = _tc_cat(got, o, "|");
+        o = _tc_cat(got, o, _tc_part(_SANDHI_COOKIE_P_DOMAIN));
+        o = _tc_cat(got, o, "|");
+        o = _tc_cat(got, o, _tc_part(_SANDHI_COOKIE_P_PATH));
+        o = _tc_cat(got, o, "|");
+        o = _tc_int(got, o, load64(&_tc_p + _SANDHI_COOKIE_P_FLAGS));
+        o = _tc_cat(got, o, "|");
+        if (load64(&_tc_p + _SANDHI_COOKIE_P_AGED) == 1) { o = _tc_int(got, o, load64(&_tc_p + _SANDHI_COOKIE_P_AGE)); }
+        else { o = _tc_cat(got, o, "-"); }
+        o = _tc_cat(got, o, "|");
+        if (load64(&_tc_p + _SANDHI_COOKIE_P_DATED) == 1) { o = _tc_int(got, o, load64(&_tc_p + _SANDHI_COOKIE_P_DATE)); }
+        else { o = _tc_cat(got, o, "-"); }
+    }
+    assert_streq(got, want, _tc_join("parse: ", f, ""));
+    return 0;
+}
+
+fn test_parse() {
+    # the examples of section 3.1
+    _tc_parsed("SID=31d4d96e407aad42", "SID|31d4d96e407aad42|||0|-|-");
+    _tc_parsed("SID=31d4d96e407aad42; Path=/; Secure; HttpOnly", "SID|31d4d96e407aad42||/|3|-|-");
+    _tc_parsed("lang=en-US; Path=/; Domain=example.com", "lang|en-US|example.com|/|0|-|-");
+    _tc_parsed("lang=en-US; Expires=Wed, 21 Oct 2037 07:28:00 GMT", "lang|en-US|||0|-|2139722880");
+    _tc_parsed("lang=; Expires=Sun, 06 Nov 1994 08:49:37 GMT", "lang||||0|-|784111777");
+    # the name and the value
+    _tc_parsed("a=b=c", "a|b=c|||0|-|-");
+    _tc_parsed(" \ta \t=\t b c \t ; x", "a|b c|||0|-|-");
+    _tc_parsed("a=\"b c\"", "a|\"b c\"|||0|-|-");
+    _tc_parsed("a=b\tc", "a|b\tc|||0|-|-");
+    _tc_parsed("a=%41%3B", "a|%41%3B|||0|-|-");
+    _tc_parsed("\xc3\xa9=\xe2\x82\xac", "\xc3\xa9|\xe2\x82\xac|||0|-|-");
+    _tc_parsed("novalue", "|novalue|||0|-|-");
+    _tc_parsed("=novalue", "|novalue|||0|-|-");
+    _tc_parsed(" = ", "3");
+    _tc_parsed("", "3");
+    _tc_parsed(";", "3");
+    _tc_parsed("; Path=/", "3");
+    _tc_parsed("=sid=evil", "3");
+    _tc_parsed("==", "3");
+    # control bytes, wherever they stand
+    _tc_parsed("a=b\x01", "3");
+    _tc_parsed("a=b\x7f; Path=/", "3");
+    _tc_parsed("a=b; Path=/\x1f", "3");
+    _tc_parsed("a=b; junk\x0c", "3");
+    return 0;
+}
+
+fn test_parse_attributes() {
+    _tc_parsed("a=b; SECURE; httpONLY", "a|b|||3|-|-");
+    _tc_parsed("a=b; Secure=no; HttpOnly=0", "a|b|||3|-|-");
+    _tc_parsed("a=b;Secure;;;HttpOnly;", "a|b|||3|-|-");
+    _tc_parsed("a=b; Secured; XHttpOnly; =x; Foo=bar", "a|b|||0|-|-");
+    _tc_parsed("a=b; Secur", "a|b|||0|-|-");
+    # the last one of a name counts
+    _tc_parsed("a=b; Path=/x; Path=/y", "a|b||/y|0|-|-");
+    _tc_parsed("a=b; Path=/x; Path=y", "a|b|||0|-|-");
+    _tc_parsed("a=b; Path=/x; Path", "a|b|||0|-|-");
+    _tc_parsed("a=b; Path=x", "a|b|||0|-|-");
+    _tc_parsed("a=b; Path= /x y ", "a|b||/x y|0|-|-");
+    _tc_parsed("a=b; Path=/x=y", "a|b||/x=y|0|-|-");
+    _tc_parsed("a=b; Domain=.Example.com", "a|b|Example.com||0|-|-");
+    _tc_parsed("a=b; Domain=..example.com", "a|b|.example.com||0|-|-");
+    _tc_parsed("a=b; Domain=example.com; Domain=", "a|b|||0|-|-");
+    _tc_parsed("a=b; Domain=.", "a|b|||0|-|-");
+    _tc_parsed("a=b; SameSite=None", "a|b|||64|-|-");
+    _tc_parsed("a=b; samesite=LAX", "a|b|||16|-|-");
+    _tc_parsed("a=b; SameSite=Strict; SameSite=Lax", "a|b|||16|-|-");
+    _tc_parsed("a=b; SameSite=Strict; SameSite=odd", "a|b|||0|-|-");
+    _tc_parsed("a=b; SameSite", "a|b|||0|-|-");
+    return 0;
+}
+
+fn test_parse_ages() {
+    _tc_parsed("a=b; Max-Age=3600", "a|b|||0|3600|-");
+    _tc_parsed("a=b; Max-Age=0", "a|b|||0|0|-");
+    _tc_parsed("a=b; Max-Age=-1", "a|b|||0|0|-");
+    _tc_parsed("a=b; Max-Age=007", "a|b|||0|7|-");
+    _tc_parsed("a=b; Max-Age=", "a|b|||0|-|-");
+    _tc_parsed("a=b; Max-Age=-", "a|b|||0|-|-");
+    _tc_parsed("a=b; Max-Age=+5", "a|b|||0|-|-");
+    _tc_parsed("a=b; Max-Age=5.0", "a|b|||0|-|-");
+    _tc_parsed("a=b; Max-Age=--5", "a|b|||0|-|-");
+    _tc_parsed("a=b; Max-Age=\"5\"", "a|b|||0|-|-");
+    _tc_parsed("a=b; Max-Age=7; Max-Age=x", "a|b|||0|7|-");
+    _tc_parsed("a=b; Max-Age=999999999999999999999999999999", "a|b|||0|9999999999999|-");
+    _tc_parsed("a=b; Max-Age=9999999999999999999999999999x9", "a|b|||0|-|-");
+    _tc_parsed("a=b; Max-Age=5; Expires=Sun, 06 Nov 1994 08:49:37 GMT", "a|b|||0|5|784111777");
+    _tc_parsed("a=b; Expires=Sun, 06 Nov 1994 08:49:37 GMT; Expires=never", "a|b|||0|-|784111777");
+    return 0;
+}
+
+# The limits of a field: at, under and over.
+fn test_parse_limits() {
+    var p[104];
+    var f = _tc_join("ab=", _tc_rep(120, 4094), "; Secure");
+    assert_eq(_sandhi_cookie_parse(f, strlen(f), 4097, &p), 0, "4,096 bytes of 4,097");
+    assert_eq(_sandhi_cookie_parse(f, strlen(f), 4096, &p), 0, "4,096 bytes of 4,096");
+    assert_eq(_sandhi_cookie_parse(f, strlen(f), 4095, &p), SANDHI_COOKIE_WHY_TOO_LONG, "4,096 bytes of 4,095");
+    f = _tc_join("  ab  =  ", _tc_rep(120, 4094), "   ");
+    assert_eq(_sandhi_cookie_parse(f, strlen(f), 4096, &p), 0, "the blanks around them do not count");
+    var n = 1023;
+    while (n <= 1025) {
+        f = _tc_join("a=b; Path=/first; Path=/", _tc_rep(112, n - 1), "; Secure");
+        assert_eq(_sandhi_cookie_parse(f, strlen(f), 4096, &p), 0, "a path of 1,023 to 1,025 bytes");
+        var want = n;
+        if (n > 1024) { want = 6; }
+        assert_eq(load64(&p + _SANDHI_COOKIE_P_PATH + 8) - load64(&p + _SANDHI_COOKIE_P_PATH), want,
+          "an attribute of over 1,024 bytes is as if it were not there");
+        assert_eq(load64(&p + _SANDHI_COOKIE_P_FLAGS), SANDHI_COOKIE_F_SECURE, "and what follows it is read");
+        n = n + 1;
+    }
+    return 0;
+}
+
+# The parser reads n bytes and no more: no NUL is looked for.
+fn test_parse_in_a_span() {
+    var p[104];
+    var f = "a=b; Secure; HttpOnly";
+    assert_eq(_sandhi_cookie_parse(f, 11, 4096, &p), 0, "the first 11 bytes of a field");
+    assert_eq(load64(&p + _SANDHI_COOKIE_P_FLAGS), SANDHI_COOKIE_F_SECURE, "what stands behind them is not read");
+    assert_eq(_sandhi_cookie_parse(f, 0, 4096, &p), SANDHI_COOKIE_WHY_BAD, "no bytes");
+    return 0;
+}
+
+# ================================================================
+# Hosts and sites
+# ================================================================
+
+fn _tc_canon(s, want) {
+    var c[264];
+    var n = _sandhi_cookie_canon(s, strlen(s), &c);
+    assert_streq(&c + 1, want, _tc_join("host: ", s, ""));
+    assert_eq(n, strlen(want), "and its length");
+    assert_eq(load8(&c), 61, "behind a '='");
+    return 0;
+}
+
+# A text that is no host: 0, whatever is in the cell.
+fn _tc_no_host(s) {
+    var c[264];
+    assert_eq(_sandhi_cookie_canon(s, strlen(s), &c), 0, _tc_join("no host: ", s, ""));
+    return 0;
+}
+
+fn test_hosts() {
+    _tc_canon("example.com", "example.com");
+    _tc_canon("WWW.Example.COM", "www.example.com");
+    _tc_canon("example.com.", "example.com");
+    _tc_canon("localhost", "localhost");
+    _tc_canon("my_host-1.test", "my_host-1.test");
+    _tc_canon("xn--bcher-kva.example", "xn--bcher-kva.example");
+    _tc_canon("10.1.2.3", "10.1.2.3");
+    _tc_canon("127.1", "127.1");
+    _tc_canon("::1", "0:0:0:0:0:0:0:1");
+    _tc_canon("0::1", "0:0:0:0:0:0:0:1");
+    _tc_canon("0:0:0:0:0:0:0:1", "0:0:0:0:0:0:0:1");
+    _tc_canon("::", "0:0:0:0:0:0:0:0");
+    _tc_canon("2001:DB8::00a0:10F", "2001:db8:0:0:0:0:a0:10f");
+    _tc_canon("::ffff:1.2.3.4", "0:0:0:0:0:ffff:102:304");
+    _tc_canon("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff");
+    _tc_no_host("");
+    _tc_no_host(".");
+    _tc_no_host("..");
+    _tc_no_host("a..b");
+    _tc_no_host(".a");
+    _tc_no_host("a.b..");
+    _tc_no_host("example%2Ecom");
+    _tc_no_host("a b");
+    _tc_no_host("a=b");
+    _tc_no_host("[::1]");
+    _tc_no_host("1:2:3");
+    _tc_no_host(":");
+    _tc_no_host("a:80");
+    _tc_no_host("::1::");
+    _tc_no_host("fe80::1%eth0");
+    _tc_no_host("\xc3\xa9.example");
+    return 0;
+}
+
+# 63 and 64 bytes of a label; 253 and 254 of a host.
+fn test_host_limits() {
+    var l63 = _tc_rep(97, 63);
+    _tc_canon(l63, l63);
+    _tc_no_host(_tc_rep(97, 64));
+    _tc_canon(_tc_join(l63, ".", "b"), _tc_join(l63, ".", "b"));
+    _tc_no_host(_tc_join("b.", _tc_rep(97, 64), ""));
+    var h = _tc_join(_tc_join(l63, ".", l63), ".", _tc_join(l63, ".", _tc_rep(98, 61)));
+    assert_eq(strlen(h), 253, "a host of 253 bytes");
+    _tc_canon(h, h);
+    _tc_canon(_tc_join(h, ".", ""), h);
+    _tc_no_host(_tc_join(_tc_join(l63, ".", l63), ".", _tc_join(l63, ".", _tc_rep(98, 62))));
+    var deep = alloc(400);
+    var i = 0;
+    while (i < 126) {
+        store8(deep + i * 2, 97);
+        store8(deep + i * 2 + 1, 46);
+        i = i + 1;
+    }
+    store8(deep + 252, 97);
+    store8(deep + 253, 0);
+    _tc_canon(deep, deep);
+    var self[8];
+    assert_eq(_sandhi_cookie_site(deep, &_tc_suffix, 0, &self), 250, "the site below 127 labels");
+    return 0;
+}
+
+fn test_addresses() {
+    assert_eq(_sandhi_cookie_is_addr("10.1.2.3"), 1, "an IPv4 address");
+    assert_eq(_sandhi_cookie_is_addr("127.1"), 1, "what a resolver may read as one");
+    assert_eq(_sandhi_cookie_is_addr("0x7f"), 1, "and so here");
+    assert_eq(_sandhi_cookie_is_addr("a.b.1x"), 1, "a last label that begins with a digit");
+    assert_eq(_sandhi_cookie_is_addr("0:0:0:0:0:0:0:1"), 1, "an IPv6 address");
+    assert_eq(_sandhi_cookie_is_addr("10.1.2.3.example"), 0, "a name that begins like one");
+    assert_eq(_sandhi_cookie_is_addr("localhost"), 0, "a name of one label");
+    assert_eq(_sandhi_cookie_below("www.example.com", "example.com"), 1, "a name below another");
+    assert_eq(_sandhi_cookie_below("example.com", "example.com"), 1, "a name and itself");
+    assert_eq(_sandhi_cookie_below("example.com", "www.example.com"), 0, "not its parent");
+    assert_eq(_sandhi_cookie_below("badexample.com", "example.com"), 0, "the same end is not below");
+    assert_eq(_sandhi_cookie_below("9.1.2.3", "9.1.2.3"), 1, "an address and itself");
+    assert_eq(_sandhi_cookie_below("9.1.2.3", "1.2.3"), 0, "no address is below another");
+    return 0;
+}
+
+# The program's check for public suffixes in these tests: com, uk, co.uk, io, github.io, and what
+# is right below cw.example.com, as a list with a wildcard has it.
+var _tc_asked = 0;
+
+fn _tc_suffix(ctx, name) {
+    _tc_asked = _tc_asked + 1;
+    if (strchr(name, 46) < 0) { _tc_asked = _tc_asked + 1000; }
+    if (streq(name, "co.uk") == 1 || streq(name, "github.io") == 1) { return 1; }
+    var e = strstr(name, ".cw.example.com");
+    return e > 0 && strchr(name, 46) == e && load8(name + e + 15) == 0;
+}
+
+fn _tc_site(h, want, self) {
+    var c[8];
+    assert_eq(_sandhi_cookie_site(h, &_tc_suffix, 0, &c), want, _tc_join("site of ", h, ""));
+    assert_eq(load64(&c), self, "is it a public suffix itself");
+    return 0;
+}
+
+fn test_sites() {
+    _tc_site("example.com", 0, 0);
+    _tc_site("www.example.com", 4, 0);
+    _tc_site("a.b.example.com", 4, 0);
+    _tc_site("x.other.co.uk", 2, 0);
+    _tc_site("other.co.uk", 0, 0);
+    _tc_site("co.uk", 0, 1);
+    _tc_site("me.github.io", 0, 0);
+    _tc_site("github.io", 0, 1);
+    _tc_site("com", 0, 1);
+    _tc_site("localhost", 0, 1);
+    _tc_site("foo.localhost", 0, 0);
+    _tc_site("10.1.2.3", 0, 0);
+    _tc_site("0:0:0:0:0:0:0:1", 0, 0);
+    # a suffix deep below another name: the site is the customer's, not the owner's
+    _tc_site("v.t.b.cw.example.com", 2, 0);
+    _tc_site("t.b.cw.example.com", 0, 0);
+    _tc_site("b.cw.example.com", 0, 1);
+    _tc_site("cw.example.com", 3, 0);
+    assert_lt(_tc_asked, 1000, "the check is never asked of a name without a dot");
+    var c[8];
+    store64(&c, 5);
+    assert_eq(_sandhi_cookie_site("www.example.com", 0, 0, &c), 0 - 1, "no check, no site");
+    assert_eq(load64(&c), 0, "and the word is 0");
+    return 0;
+}
+
+fn _tc_in(path, req) {
+    return _sandhi_cookie_path_in(path, strlen(path), req, strlen(req));
+}
+
+fn test_paths() {
+    assert_eq(_tc_in("/", "/"), 1, "/ in /");
+    assert_eq(_tc_in("/", "/a/b"), 1, "/ holds every path");
+    assert_eq(_tc_in("/a", "/a"), 1, "/a in /a");
+    assert_eq(_tc_in("/a", "/a/"), 1, "/a/ in /a");
+    assert_eq(_tc_in("/a", "/a/b"), 1, "/a/b in /a");
+    assert_eq(_tc_in("/a", "/ab"), 0, "/ab is not in /a");
+    assert_eq(_tc_in("/a/", "/a"), 0, "/a is not in /a/");
+    assert_eq(_tc_in("/a/", "/a/b"), 1, "/a/b in /a/");
+    assert_eq(_tc_in("/a", "/A"), 0, "upper and lower case differ");
+    assert_eq(_tc_in("/a/b", "/a"), 0, "a longer path");
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    fl_init();
+
+    test_group("cookie/date");
+    test_dates();
+    test_dates_at_their_ends();
+    test_dates_that_are_none();
+    test_date_in_a_span();
+
+    test_group("cookie/parse");
+    test_parse();
+    test_parse_attributes();
+    test_parse_ages();
+    test_parse_limits();
+    test_parse_in_a_span();
+
+    test_group("cookie/host");
+    test_hosts();
+    test_host_limits();
+    test_addresses();
+    test_sites();
+    test_paths();
+
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

@@ -1,0 +1,179 @@
+# Fuzz: the cookie jar (src/http/cookie.cyr) against a hostile server. Fields are built of real
+# names, prefixes, attributes and dates, and half of them are then changed byte by byte.
+# A promise that is broken ends the case with a number of its own; a case that does that, or
+# faults, is named by fuzz/fz_driver.cyr.
+#
+#   fields   the parser of Set-Cookie: every offset is inside the field, and what it takes can
+#            stand in a Cookie line as it is.
+# Stdlib auto-included via cyrius.cyml; sandhi modules below (single-pass order).
+
+include "src/version_str.cyr"
+include "src/error.cyr"
+include "src/obs/trace.cyr"
+include "src/obs/prof.cyr"
+include "src/http/headers.cyr"
+include "src/http/url.cyr"
+include "src/tls_policy/session_cache.cyr"
+include "src/http/conn.cyr"
+include "src/tls_policy/policy.cyr"
+include "src/tls_policy/fingerprint.cyr"
+include "src/tls_policy/apply.cyr"
+include "src/http/response.cyr"
+include "src/net/resolve.cyr"
+include "src/http/client.cyr"
+include "src/http/pool.cyr"
+include "src/main.cyr"
+include "src/rpc/json.cyr"
+include "src/http/cookie.cyr"
+include "fuzz/fz_driver.cyr"
+
+const _CK_CAP = 8192;
+var _ck_f = 0;
+
+# The parts of a list, each ended by a LF, as an array of cstrs behind its count.
+fn _ck_list(t) {
+    var n = strlen(t);
+    var c = alloc(n + 1);
+    memcpy(c, t, n + 1);
+    var v = alloc(8 + 8 * 64);
+    var k = 0;
+    var p = c;
+    while (load8(p) != 0) {
+        store64(v + 8 + k * 8, p);
+        while (load8(p) != 10) { p = p + 1; }
+        store8(p, 0);
+        p = p + 1;
+        k = k + 1;
+    }
+    store64(v, k);
+    return v;
+}
+
+fn _ck_any(list) { return load64(list + 8 + fz_below(load64(list)) * 8); }
+
+fn _ck_add(n, s) {
+    var l = strlen(s);
+    if (n + l < _CK_CAP - 64) {
+        memcpy(_ck_f + n, s, l);
+        n = n + l;
+    }
+    return n;
+}
+
+var _ck_names = 0;
+var _ck_values = 0;
+var _ck_attrs = 0;
+var _ck_dates = 0;
+
+# A field in `_ck_f`, its length.
+fn _ck_field() {
+    var n = _ck_add(0, _ck_any(_ck_names));
+    if (fz_one_in(12) == 0) { n = _ck_add(n, "="); }
+    n = _ck_add(n, _ck_any(_ck_values));
+    if (fz_one_in(40) == 1) {
+        var long = 4080 + fz_below(24);
+        while (long > 0) {
+            store8(_ck_f + n, 120);
+            n = n + 1;
+            long = long - 1;
+        }
+    }
+    var parts = fz_below(7);
+    while (parts > 0) {
+        n = _ck_add(n, "; ");
+        if (fz_one_in(4) == 1) {
+            n = _ck_add(n, "Expires=");
+            n = _ck_add(n, _ck_any(_ck_dates));
+        } else { n = _ck_add(n, _ck_any(_ck_attrs)); }
+        parts = parts - 1;
+    }
+    return n;
+}
+
+# 1 when f[b, e) holds neither a control byte nor a ';', nor, with `trim` 1, a blank at an end.
+fn _ck_clean(f, b, e, trim) {
+    var i = b;
+    while (i < e) {
+        var c = load8(f + i);
+        if ((c < 32 && c != 9) || c == 127 || c == 59) { return 0; }
+        i = i + 1;
+    }
+    if (b == e || trim == 0) { return 1; }
+    if (load8(f + b) == 32 || load8(f + b) == 9 || load8(f + e - 1) == 32 || load8(f + e - 1) == 9) { return 0; }
+    return 1;
+}
+
+fn _ck_fields_case(k) {
+    var a = fz_arena();
+    var n = 0;
+    if (fz_one_in(10) == 1) {
+        n = fz_below(80);
+        var i = 0;
+        while (i < n) {
+            store8(_ck_f + i, fz_below(256));
+            i = i + 1;
+        }
+    } else {
+        n = _ck_field();
+        if (fz_below(2) == 1) { n = fz_mutate(_ck_f, n, _CK_CAP); }
+    }
+    var f = fz_exact(a, _ck_f, n);
+    var max = 4096;
+    if (fz_one_in(3) == 1) { max = 1 + fz_below(40); }
+    var p[104];
+    var why = _sandhi_cookie_parse(f, n, max, &p);
+    fz_mix(why);
+    var i1 = 0;
+    var ctl = 0;
+    while (i1 < n) {
+        if ((load8(f + i1) < 32 && load8(f + i1) != 9) || load8(f + i1) == 127) { ctl = 1; }
+        i1 = i1 + 1;
+    }
+    if (ctl == 1 && why != SANDHI_COOKIE_WHY_BAD) { syscall(60, 20); }
+    if (why != 0) {
+        if (why != SANDHI_COOKIE_WHY_BAD && why != SANDHI_COOKIE_WHY_TOO_LONG) { syscall(60, 21); }
+        return 0;
+    }
+    var at = 0;
+    while (at < 64) {
+        var b = load64(&p + at);
+        var e = load64(&p + at + 8);
+        if (b < 0 || e < b || e > n) { syscall(60, 22); }
+        if (_ck_clean(f, b, e, at < 32) == 0) { syscall(60, 23); }   # a Domain may begin with a blank behind its dot
+        if (at >= 32 && e - b > 1024) { syscall(60, 24); }
+        fz_mix_bytes(f + b, e - b);
+        at = at + 16;
+    }
+    var nl = load64(&p + 8) - load64(&p);
+    var vl = load64(&p + 24) - load64(&p + 16);
+    if (nl + vl > max || nl + vl == 0) { syscall(60, 25); }
+    if (_sandhi_cookie_find(f, load64(&p), load64(&p + 8), 61) != load64(&p + 8)) { syscall(60, 26); }
+    if (nl == 0 && _sandhi_cookie_find(f, load64(&p + 16), load64(&p + 24), 61) != load64(&p + 24)) { syscall(60, 27); }
+    if (load64(&p + 56) > load64(&p + 48) && load8(f + load64(&p + 48)) != 47) { syscall(60, 28); }
+    var fl = load64(&p + 64);
+    if ((fl & (~(1 | 2 | 16 | 32 | 64))) != 0) { syscall(60, 29); }
+    var ss = fl & (16 | 32 | 64);
+    if (ss != 0 && ss != 16 && ss != 32 && ss != 64) { syscall(60, 30); }
+    if (load64(&p + 80) < 0) { syscall(60, 31); }
+    if (load64(&p + 96) < 0 - 11644473600 || load64(&p + 96) > 253402300799) { syscall(60, 32); }
+    fz_mix(fl);
+    fz_mix(load64(&p + 72));
+    fz_mix(load64(&p + 80));
+    fz_mix(load64(&p + 88));
+    fz_mix(load64(&p + 96));
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    fl_init();
+    _ck_f = alloc(_CK_CAP + 64);
+    _ck_names = _ck_list("a\nb\nsid\n\n__Host-a\n__host-b\n__Secure-c\n__SECURE-d\nA\n a \nn\t\n\xc3\xa9\n");
+    _ck_values = _ck_list("1\n2\nx y\n\n\"q\"\n__Host-x\nv=w\n\xe9\nt\tt\n  z  \n%00\n");
+    _ck_attrs = _ck_list("Secure\nsecure \nHttpOnly\nPath=/\nPath=/a\npath=/a/b\nPath=\nPath=x\nPath=/a b\nDomain=example.com\nDomain=.example.com\nDomain=www.example.com\nDomain=other.co.uk\nDomain=co.uk\nDomain=\nDomain=com\ndomain=..example.com\nDomain=10.1.2.3\nMax-Age=1000000\nMax-Age=0\nmax-age=-5\nMax-Age=+5\nMax-Age=\nMax-Age=99999999999999999999999\nMax-Age=5x\nSameSite=Lax\nSameSite=strict\nSameSite=None\nSameSite=None; Secure\nSameSite=\nSameSite=foo\nFoo=bar\n\n=\n");
+    _ck_dates = _ck_list("Wed, 21 Oct 2037 07:28:00 GMT\nThu, 01 Jan 1970 00:00:00 GMT\nSunday, 06-Nov-94 08:49:37 GMT\nSun Nov  6 08:49:37 2094\n31 Dec 9999 23:59:59\n29 Feb 2100 12:00:00\n1 Jan 1601 0:0:0\njunk\n08:49:37 2040 6 nov\n\n");
+    return fz_run("cookie fields fuzz", 50000, &_ck_fields_case);
+}
+
+var _ec = main();
+syscall(60, _ec);

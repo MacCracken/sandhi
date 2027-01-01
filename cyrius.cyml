@@ -40,6 +40,7 @@ modules = [
     "src/http/sse.cyr",
     "src/http/stream.cyr",
     "src/http/download.cyr",
+    "src/http/cookie.cyr",
     "src/tls_policy/alpn.cyr",
     "src/tls_policy/mod.cyr",
     "src/rpc/json.cyr",
