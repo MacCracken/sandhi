@@ -19,6 +19,27 @@ On exceeding `max_hops`, sandhi returns the last redirect response unchanged —
 the caller sees a 3xx with a `Location` header. On a hop with no `Location`
 header, sandhi also stops and returns that response.
 
+## Where the answer came from
+
+`sandhi_http_url(r)` is the address of the request that the response answers (since
+1.15.0). After a followed redirect that is the last target, and a document's relative
+links, pictures and style sheets resolve against it.
+
+```
+var r = sandhi_http_get_opts("http://example.com/old", 0, opts);   # 301 to /new/page.html
+var base = sandhi_http_url(r);                  # "http://example.com/new/page.html"
+```
+
+- It is there without a redirect too, and then it is the URL that you gave. It is a copy,
+  in the response's allocator: it lives as long as the response does.
+- It holds no `#fragment`. One is never sent, so keep your own.
+- Where a chain ends early it is the address of the 3xx that you get: at a refused
+  downgrade, at a `Location` that cannot be followed or does not fit in memory, and when the
+  hops run out. Where a request fails it is the address that was tried last.
+- The same call answers for a download's result (`sandhi_http_download*`), for the `_auto`
+  and `_retry` verbs, and for an answer over HTTP/2. It is 0 for a stream, which follows
+  nothing.
+
 ## 303 method rewrite
 
 `303 See Other` rewrites the method to `GET` and drops the body on the next hop; a

@@ -2538,9 +2538,11 @@ fn test_h2l_manual_runs_on_own_timeouts() {
     reset_via(a);
     var r2 = sandhi_http_get_auto_a(a, "http://127.0.0.1:29928/one", 0, o);
     assert_eq(sandhi_http_status(r2), 200, "h2 own timeouts: an `_auto` request with read_ms 400 is answered");
+    assert_streq(sandhi_http_url(r2), "http://127.0.0.1:29928/one", "h2: an `_auto` answer on h2 tells its address");
     r2 = sandhi_h2_request_a(a, h2b, "GET", "http://127.0.0.1:29928/two", 0, 0, 0);
     assert(_l_is(sandhi_http_body(r2), "late"),
       "h2 own timeouts: on a conn a caller built the manual verb then waits with none");
+    assert_streq(sandhi_http_url(r2), "http://127.0.0.1:29928/two", "h2: the manual verb's answer too");
     thread_join(peer);
     sandhi_http_pool_close(_l_pool);
     sock_close(_l_sfd);

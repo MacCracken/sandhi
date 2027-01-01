@@ -27,11 +27,13 @@
 #     return <0  to abort with an I/O error (err_kind = INTERNAL)
 #   `buf` is lent to the sink: valid until it returns.
 #
-# Result struct (32 bytes):
+# Result struct (64 bytes; 32 through 1.14.16):
 #   +0   http_status     (int — final-hop status; 0 if no status seen)
 #   +8   bytes_written    (int — body bytes delivered to the sink)
 #   +16  err_kind         (int — SandhiErrorKind on failure, 0 on clean)
 #   +24  stopped_by_cb    (int — 1 if sink returned 0, else 0)
+#   +32  0, +40  0, +48  0  (unused)
+#   +56  url              (cstr — `sandhi_http_url`, at a response's offset)
 #
 # Only a 2xx final response streams to the sink. A non-2xx final (a 4xx,
 # or an unfollowable 3xx) returns its status with err_kind=REMOTE and
@@ -62,7 +64,7 @@ enum SandhiDownloadOff {
     SANDHI_DL_OFF_STOPPED = 24;
 }
 
-var SANDHI_DOWNLOAD_RESULT_SIZE = 32;
+var SANDHI_DOWNLOAD_RESULT_SIZE = 64;
 const _SANDHI_DL_READ_CHUNK = 16384;
 const _SANDHI_DL_WORK_CAP   = 262144;
 
@@ -101,6 +103,10 @@ fn _sandhi_dl_result_a(a, status, bytes, err, stopped): i64 {
     store64(r + SANDHI_DL_OFF_BYTES, bytes);
     store64(r + SANDHI_DL_OFF_ERR, err);
     store64(r + SANDHI_DL_OFF_STOPPED, stopped);
+    store64(r + 32, 0);
+    store64(r + 40, 0);
+    store64(r + SANDHI_RESP_OFF_ERR_REUSED, 0);
+    store64(r + SANDHI_RESP_OFF_URL, 0);
     return r;
 }
 
@@ -443,7 +449,8 @@ fn _sandhi_dl_stream_body_a(a, hop, cb, ctx, opts): i64 {
 # refused; Authorization/Cookie stripped across authorities), honoring
 # the same timeout + TLS-policy fields as the buffered client. The body
 # is never fully buffered — resident memory is bounded regardless of
-# size. Returns a download-result struct.
+# size. Returns a download-result struct; `sandhi_http_url` of it is the
+# address that the bytes came from (1.15.0).
 #
 # `headers` (added 1.9.3) is a sandhi_headers handle sent on the first hop,
 # or 0 for none. Before this the streaming path hardcoded no headers, which
@@ -459,14 +466,23 @@ fn _sandhi_dl_stream_body_a(a, hop, cb, ctx, opts): i64 {
 # (`_sandhi_hop_next_a`). Each hop's working memory is given back when the hop is
 # done (1.14.1). `max_hops` <= 0 follows none (1.14.1; it meant 10, S6-19).
 fn sandhi_http_download_sink_headers_a(a, url, cb, ctx, headers, opts): i64 {
+    # The result of a chain that ends with no body to stream, taken before anything is sent,
+    # so that one which memory ends still says where (1.15.0).
+    var res = _sandhi_dl_result_a(a, 0, 0, SANDHI_ERR_INTERNAL, 0);
+    if (res == 0) { return 0; }
     var nx[56];
-    _sandhi_hop_init(&nx, "GET", url, headers, 0, 0, _sandhi_http_options_hops_left(opts), 0);
+    if (_sandhi_hop_init_a(a, &nx, "GET", url, headers, 0, 0, _sandhi_http_options_hops_left(opts), 0) == 0) {
+        return res;
+    }
     loop {
-        var hop = _sandhi_dl_open_drain_a(a, load64(&nx + _SANDHI_HOP_URL), load64(&nx + _SANDHI_HOP_HEADERS), opts);
-        if (hop == 0) { return _sandhi_dl_result_a(a, 0, 0, SANDHI_ERR_INTERNAL, 0); }
+        var u = load64(&nx + _SANDHI_HOP_URL);
+        _sandhi_resp_set_url(res, u);
+        var hop = _sandhi_dl_open_drain_a(a, u, load64(&nx + _SANDHI_HOP_HEADERS), opts);
+        if (hop == 0) { return res; }
         var conn = load64(hop + SANDHI_DL_HOP_CONN);
         if (conn == 0) {
-            return _sandhi_dl_result_a(a, 0, 0, load64(hop + SANDHI_DL_HOP_ERR), 0);
+            store64(res + SANDHI_DL_OFF_ERR, load64(hop + SANDHI_DL_HOP_ERR));
+            return res;
         }
         var status = load64(hop + SANDHI_DL_HOP_STATUS);
         var v = _sandhi_hop_next_a(a, &nx, status, load64(hop + SANDHI_DL_HOP_HEADERS));
@@ -474,9 +490,13 @@ fn sandhi_http_download_sink_headers_a(a, url, cb, ctx, headers, opts): i64 {
         if (v == 0) { out = _sandhi_dl_stream_body_a(a, hop, cb, ctx, opts); }
         sandhi_conn_close(conn);
         _sandhi_dl_hop_release(hop);
-        if (v == 0) { return out; }
+        if (v == 0) { return _sandhi_resp_set_url(out, u); }
         # A refused redirect writes nothing either: its status with the reason.
-        if (v < 0) { return _sandhi_dl_result_a(a, status, 0, 0 - v, 0); }
+        if (v < 0) {
+            store64(res + SANDHI_DL_OFF_STATUS, status);
+            store64(res + SANDHI_DL_OFF_ERR, 0 - v);
+            return res;
+        }
     }
     return 0;
 }

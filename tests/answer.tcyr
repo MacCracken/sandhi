@@ -1,0 +1,447 @@
+# sandhi answer test suite: what an answer tells beside its status and body, and what its
+# caller may decide about it. Where it came from after redirects, its content coding, what a
+# POST becomes after 301 and 302, and why a TLS connection failed. Added at 1.15.0 with what
+# voyager filed.
+#
+# The live rows run a loopback server on a thread and skip by name when loopback, threads or
+# TLS are unavailable. Their ports are 24700-24799.
+
+include "src/version_str.cyr"
+include "src/error.cyr"
+include "src/obs/trace.cyr"
+include "src/obs/prof.cyr"
+include "src/http/headers.cyr"
+include "src/http/url.cyr"
+include "src/tls_policy/session_cache.cyr"
+include "src/http/conn.cyr"
+include "src/tls_policy/policy.cyr"
+include "src/tls_policy/fingerprint.cyr"
+include "src/tls_policy/apply.cyr"
+include "src/http/response.cyr"
+include "src/net/resolve.cyr"
+include "src/http/client.cyr"
+include "src/http/pool.cyr"
+include "src/http/h2/huffman.cyr"
+include "src/http/h2/hpack.cyr"
+include "src/http/h2/frame.cyr"
+include "src/http/h2/conn.cyr"
+include "src/http/h2/request.cyr"
+include "src/http/h2/response.cyr"
+include "src/http/h2/pool_glue.cyr"
+include "src/http/h2/dispatch.cyr"
+include "src/http/retry.cyr"
+include "src/http/sse.cyr"
+include "src/http/stream.cyr"
+include "src/http/download.cyr"
+include "src/tls_policy/alpn.cyr"
+include "src/tls_policy/mod.cyr"
+include "src/rpc/json.cyr"
+include "src/rpc/dispatch.cyr"
+include "src/rpc/webdriver.cyr"
+include "src/rpc/appium.cyr"
+include "src/rpc/mcp.cyr"
+include "src/rpc/mod.cyr"
+include "src/discovery/service.cyr"
+include "src/discovery/chain.cyr"
+include "src/discovery/daimon.cyr"
+include "src/discovery/local.cyr"
+include "src/discovery/register.cyr"
+include "src/discovery/mod.cyr"
+include "src/server/mod.cyr"
+include "src/main.cyr"
+
+# ================================================================
+# Helpers
+# ================================================================
+
+# Append cstr `s` at `off` in `dst` (NUL included); the new end.
+fn _ta_cat(dst, off, s) {
+    var n = strlen(s);
+    memcpy(dst + off, s, n + 1);
+    return off + n;
+}
+
+# Append the decimal `n` (>= 0) at `off` in `dst`; the new end.
+fn _ta_int(dst, off, n) {
+    var d[24];
+    var k = fmt_int_buf(n, &d);
+    memcpy(dst + off, &d, k);
+    store8(dst + off + k, 0);
+    return off + k;
+}
+
+# `pfx` + the decimal `port` + `path` on the heap ("http://127.0.0.1:", 24700, "/x").
+fn _ta_url(pfx, port, path) {
+    var u = alloc(strlen(pfx) + 24 + strlen(path));
+    var o = _ta_cat(u, 0, pfx);
+    o = _ta_int(u, o, port);
+    _ta_cat(u, o, path);
+    return u;
+}
+
+# A loopback listener on `port`, or -1.
+fn _ta_listen(port) {
+    var lr_tag, lfd = tcp_socket();
+    if (is_err_result(lr_tag) == 1) { return 0 - 1; }
+    sock_reuse(lfd);
+    if (is_err_result(sock_bind(lfd, INADDR_LOOPBACK(), port)) == 1) { sock_close(lfd); return 0 - 1; }
+    if (is_err_result(sock_listen(lfd, 16)) == 1) { sock_close(lfd); return 0 - 1; }
+    return lfd;
+}
+
+# 1 when `s` starts with `p`.
+fn _ta_pfx(s, p) {
+    var n = strlen(p);
+    return memeq(s, p, n);
+}
+
+# ================================================================
+# A scripted HTTP/1.1 server on a thread
+# ================================================================
+#
+# One connection at a time. Each request (head, then its Content-Length body) is counted,
+# kept whole in `_ta_last`, and answered by its path; the conn is then closed when the
+# request said `Connection: close`.
+
+var _ta_lfd = 0 - 1;
+var _ta_port = 0;
+var _ta_stop = 0;
+var _ta_count = 0;
+var _ta_last = 0;
+var _ta_out = 0;
+
+const _TA_BUF = 65536;
+
+# Send a 3xx of `status` to `loc`.
+fn _ta_redirect(cfd, status, loc) {
+    var o = _ta_cat(_ta_out, 0, "HTTP/1.1 ");
+    o = _ta_int(_ta_out, o, status);
+    o = _ta_cat(_ta_out, o, " Moved\r\nContent-Length: 5\r\nLocation: ");
+    o = _ta_cat(_ta_out, o, loc);
+    o = _ta_cat(_ta_out, o, "\r\n\r\nmoved");
+    sock_send_all(cfd, _ta_out, o);
+    return 0;
+}
+
+# Send 200 with `n` body bytes at `body`, and the header lines `extra` ("" for none).
+fn _ta_ok(cfd, extra, body, n) {
+    var o = _ta_cat(_ta_out, 0, "HTTP/1.1 200 OK\r\nContent-Length: ");
+    o = _ta_int(_ta_out, o, n);
+    o = _ta_cat(_ta_out, o, "\r\n");
+    o = _ta_cat(_ta_out, o, extra);
+    o = _ta_cat(_ta_out, o, "\r\n");
+    sock_send_all(cfd, _ta_out, o);
+    if (n > 0) { sock_send_all(cfd, body, n); }
+    return 0;
+}
+
+# The answer to the request `req`, whose path starts at `p`.
+fn _ta_answer(cfd, req, p) {
+    if (_ta_pfx(p, "/old ") == 1) { return _ta_redirect(cfd, 301, "/new/page.html"); }
+    if (_ta_pfx(p, "/frag ") == 1) { return _ta_redirect(cfd, 302, "/new/page.html?a=1#part"); }
+    if (_ta_pfx(p, "/rel/a ") == 1) { return _ta_redirect(cfd, 307, "../new/./page.html"); }
+    if (_ta_pfx(p, "/ftp ") == 1) { return _ta_redirect(cfd, 302, "ftp://127.0.0.1/x"); }
+    if (_ta_pfx(p, "/noloc ") == 1) {
+        var nl = "HTTP/1.1 302 Found\r\nContent-Length: 0\r\n\r\n";
+        sock_send_all(cfd, nl, strlen(nl));
+        return 0;
+    }
+    if (_ta_pfx(p, "/dead ") == 1) { return _ta_redirect(cfd, 302, "http://127.0.0.1:24799/gone"); }
+    if (_ta_pfx(p, "/to404 ") == 1) { return _ta_redirect(cfd, 302, "/404"); }
+    if (_ta_pfx(p, "/404 ") == 1) {
+        var nf = "HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n\r\nnone";
+        sock_send_all(cfd, nf, strlen(nf));
+        return 0;
+    }
+    # /hop/<d> goes to /hop/<d + 1>, for ever.
+    if (_ta_pfx(p, "/hop/") == 1) {
+        var hl[16];
+        _ta_cat(&hl, 0, "/hop/x");
+        store8(&hl + 5, load8(p + 5) + 1);
+        return _ta_redirect(cfd, 302, &hl);
+    }
+    return _ta_ok(cfd, "", "page", 4);
+}
+
+# Read one request into `buf`: its length with the body, or 0 when the client has gone.
+fn _ta_take(cfd, buf) {
+    var have = 0;
+    var want = 0 - 1;
+    while (want < 0 || have < want) {
+        if (have >= _TA_BUF - 1) { return 0; }
+        var rt, n = sock_recv(cfd, buf + have, _TA_BUF - 1 - have);
+        if (is_err_result(rt) == 1 || n <= 0) { return 0; }
+        have = have + n;
+        store8(buf + have, 0);
+        if (want < 0) {
+            var e = strstr(buf, "\r\n\r\n");
+            if (e >= 0) {
+                want = e + 4;
+                var ci = strstr(buf, "Content-Length: ");
+                if (ci >= 0 && ci < e) {
+                    var k = ci + 16;
+                    var cl = 0;
+                    while (load8(buf + k) >= 48 && load8(buf + k) <= 57) {
+                        cl = cl * 10 + load8(buf + k) - 48;
+                        k = k + 1;
+                    }
+                    want = want + cl;
+                }
+            }
+        }
+    }
+    return have;
+}
+
+fn _ta_server(arg) {
+    var buf = alloc(_TA_BUF);
+    while (atomic_load(&_ta_stop) == 0) {
+        if (fd_wait_ready(_ta_lfd, 0, 50) == 1) {
+            var at, cfd = sock_accept(_ta_lfd);
+            if (is_err_result(at) == 0) {
+                _sandhi_conn_set_timeout_ms(cfd, 300, _SANDHI_SO_RCVTIMEO);
+                var more = 1;
+                while (more == 1) {
+                    var n = _ta_take(cfd, buf);
+                    if (n == 0) { break; }
+                    memcpy(_ta_last, buf, n + 1);
+                    atomic_fetch_add(&_ta_count, 1);
+                    var sp = 0;
+                    while (load8(buf + sp) != 32) { sp = sp + 1; }
+                    _ta_answer(cfd, buf, buf + sp + 1);
+                    if (strstr(buf, "Connection: close") >= 0) { more = 0; }
+                }
+                sock_close(cfd);
+            }
+        }
+    }
+    return 0;
+}
+
+# Start the server on `port`: its thread, or 0 when loopback or threads are unavailable.
+fn _ta_start(port) {
+    if (THREADS_CONCURRENT != 1) { return 0; }
+    if (_ta_last == 0) {
+        _ta_last = alloc(_TA_BUF);
+        _ta_out = alloc(_TA_BUF);
+    }
+    store8(_ta_last, 0);
+    _ta_lfd = _ta_listen(port);
+    if (_ta_lfd < 0) { return 0; }
+    _ta_port = port;
+    atomic_store(&_ta_stop, 0);
+    atomic_store(&_ta_count, 0);
+    return thread_create(&_ta_server, 0);
+}
+
+fn _ta_end(th) {
+    atomic_store(&_ta_stop, 1);
+    thread_join(th);
+    sock_close(_ta_lfd);
+    _ta_lfd = 0 - 1;
+    return 0;
+}
+
+# "<what>: <tail>" on the heap.
+fn _ta_msg(what, tail) {
+    var m = alloc(strlen(what) + strlen(tail) + 3);
+    var o = _ta_cat(m, 0, what);
+    o = _ta_cat(m, o, ": ");
+    _ta_cat(m, o, tail);
+    return m;
+}
+
+# ================================================================
+# The address of the answer
+# ================================================================
+
+var _ta_sunk = 0;
+
+fn _ta_sink(ctx, p, n) {
+    _ta_sunk = _ta_sunk + n;
+    return 1;
+}
+
+# What a caller learns of one GET, whatever verb made it.
+const _TA_ERR    = 0;
+const _TA_STATUS = 8;
+const _TA_URL    = 16;
+
+# One GET of `url` in `a` by `kind`: 0 the buffered verb, 1 `_auto`, 2 `_auto` with a pool,
+# 3 `_retry`, 4 a download. `follow` < 0 leaves following off, else it is max_hops.
+fn _ta_get(a, kind, url, follow, out) {
+    var o = sandhi_http_options_new();
+    if (follow >= 0) {
+        sandhi_http_options_follow_redirects(o, 1);
+        sandhi_http_options_max_hops(o, follow);
+    }
+    var r = 0;
+    var pool = 0;
+    if (kind == 4) {
+        r = sandhi_http_download_sink_a(a, url, &_ta_sink, 0, o);
+        store64(out + _TA_ERR, sandhi_download_err(r));
+        store64(out + _TA_STATUS, sandhi_download_status(r));
+        store64(out + _TA_URL, sandhi_http_url(r));
+        return 0;
+    }
+    if (kind == 0) { r = sandhi_http_get_opts_a(a, url, 0, o); }
+    if (kind == 1) { r = sandhi_http_get_auto_a(a, url, 0, o); }
+    if (kind == 2) {
+        pool = sandhi_http_pool_new(4, 60000);
+        sandhi_http_options_pool(o, pool);
+        r = sandhi_http_get_auto_a(a, url, 0, o);
+    }
+    if (kind == 3) { r = sandhi_http_get_retry_a(a, url, 0, o, 0); }
+    store64(out + _TA_ERR, sandhi_http_err_kind(r));
+    store64(out + _TA_STATUS, sandhi_http_status(r));
+    store64(out + _TA_URL, sandhi_http_url(r));
+    if (pool != 0) { sandhi_http_pool_close(pool); }
+    return 0;
+}
+
+fn _ta_kind_name(kind) {
+    if (kind == 0) { return "address, buffered"; }
+    if (kind == 1) { return "address, auto"; }
+    if (kind == 2) { return "address, auto with a pool"; }
+    if (kind == 3) { return "address, retry"; }
+    return "address, download";
+}
+
+# One GET of `path` by `kind`: the error kind, the status and the address that are wanted.
+fn _ta_addr(kind, path, follow, err, status, want, tail) {
+    var out[24];
+    _ta_get(default_alloc(), kind, _ta_url("http://127.0.0.1:", _ta_port, path), follow, &out);
+    var what = _ta_msg(_ta_kind_name(kind), tail);
+    assert_eq(load64(&out + _TA_ERR), err, what);
+    assert_eq(load64(&out + _TA_STATUS), status, what);
+    var got = load64(&out + _TA_URL);
+    if (got == 0) { got = "(none)"; }
+    assert_streq(got, want, what);
+    return 0;
+}
+
+fn test_address_of_the_answer() {
+    var th = _ta_start(24700);
+    if (th == 0) { assert_eq(1, 1, "address: loopback or threads unavailable, skipped"); return 0; }
+    var page = "http://127.0.0.1:24700/new/page.html";
+    var kind = 0;
+    while (kind <= 4) {
+        # An answer that is no 2xx is the download's REMOTE.
+        var no = SANDHI_OK;
+        if (kind == 4) { no = SANDHI_ERR_REMOTE; }
+        _ta_addr(kind, "/old", 5, SANDHI_OK, 200, page, "a followed redirect ends at the target");
+        _ta_addr(kind, "/new/page.html", 5, SANDHI_OK, 200, page, "no redirect, the URL asked");
+        _ta_addr(kind, "/new/page.html", 0 - 1, SANDHI_OK, 200, page, "not following, the URL asked");
+        _ta_addr(kind, "/new/page.html#top", 5, SANDHI_OK, 200, page, "no fragment of the caller's");
+        _ta_addr(kind, "/frag", 5, SANDHI_OK, 200, "http://127.0.0.1:24700/new/page.html?a=1",
+          "the Location's query, not its fragment");
+        _ta_addr(kind, "/rel/a", 5, SANDHI_OK, 200, page, "a relative Location, resolved");
+        _ta_addr(kind, "/old", 0 - 1, no, 301, "http://127.0.0.1:24700/old", "not followed, the 301's own");
+        _ta_addr(kind, "/old", 0, no, 301, "http://127.0.0.1:24700/old", "max_hops 0, the 301's own");
+        _ta_addr(kind, "/hop/1", 2, no, 302, "http://127.0.0.1:24700/hop/3", "out of hops, the last that answered");
+        _ta_addr(kind, "/ftp", 5, no, 302, "http://127.0.0.1:24700/ftp", "a Location that is not followed");
+        _ta_addr(kind, "/noloc", 5, no, 302, "http://127.0.0.1:24700/noloc", "no Location");
+        _ta_addr(kind, "/to404", 5, no, 404, "http://127.0.0.1:24700/404", "a 404 behind a redirect");
+        if (kind != 3) {
+            _ta_addr(kind, "/dead", 5, SANDHI_ERR_CONNECT, 0, "http://127.0.0.1:24799/gone",
+              "nobody at the target, the address that was tried");
+        }
+        kind = kind + 1;
+    }
+    _ta_end(th);
+    return 0;
+}
+
+# The address lives as long as the answer, not as the caller's string.
+fn test_address_is_a_copy() {
+    var th = _ta_start(24701);
+    if (th == 0) { assert_eq(1, 1, "address copy: loopback or threads unavailable, skipped"); return 0; }
+    var kind = 0;
+    while (kind <= 4) {
+        var u = _ta_url("http://127.0.0.1:", 24701, "/new/page.html");
+        var out[24];
+        _ta_get(default_alloc(), kind, u, 5, &out);
+        memset(u, 120, strlen(u));
+        assert_streq(load64(&out + _TA_URL), "http://127.0.0.1:24701/new/page.html",
+          _ta_msg(_ta_kind_name(kind), "the caller's string is overwritten after the call"));
+        kind = kind + 1;
+    }
+    _ta_end(th);
+    return 0;
+}
+
+# In every size of arena a 301 tells the 301's address and a 200 the target's. 0 is the
+# answer alone where the response itself does not fit, or the address did not and nothing was
+# sent.
+fn test_address_oom() {
+    var th = _ta_start(24702);
+    if (th == 0) { assert_eq(1, 1, "address OOM: loopback or threads unavailable, skipped"); return 0; }
+    var u = _ta_url("http://127.0.0.1:", 24702, "/old");
+    var kind = 0;
+    while (kind <= 4) {
+        if (kind != 2 && kind != 3) {
+            var out[24];
+            var wrong = 0;
+            var moved = 0;
+            var found = 0;
+            var n = 64;
+            while (n < 90000) {
+                _ta_get(arena_allocator(n), kind, u, 5, &out);
+                var got = load64(&out + _TA_URL);
+                var st = load64(&out + _TA_STATUS);
+                if (st == 301) {
+                    if (got != 0 && streq(got, u) == 1 && load64(&out + _TA_ERR) == SANDHI_ERR_INTERNAL) {
+                        moved = moved + 1;
+                    } else { wrong = wrong + 1; }
+                }
+                if (st == 200) {
+                    if (got != 0 && streq(got, "http://127.0.0.1:24702/new/page.html") == 1) { found = found + 1; }
+                    else { wrong = wrong + 1; }
+                }
+                if (st == 0 && load64(&out + _TA_ERR) != SANDHI_ERR_INTERNAL) { wrong = wrong + 1; }
+                if (found > 3) { break; }
+                n = n + 8;
+                # Nothing of a response fits between the head and the 16 KiB it is read into.
+                if (n > 2400 && n < 15000) { n = 15000; }
+            }
+            var what = _ta_kind_name(kind);
+            assert_eq(wrong, 0, _ta_msg(what, "no arena gives a wrong address"));
+            assert(moved > 0, _ta_msg(what, "some arena holds the 301 and not its Location"));
+            assert(found > 0, _ta_msg(what, "a larger one the whole chain"));
+        }
+        kind = kind + 1;
+    }
+    _ta_end(th);
+    return 0;
+}
+
+fn test_address_without_a_request() {
+    assert_eq(sandhi_http_url(0), 0, "address: of a 0 response");
+    var b = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    assert_eq(sandhi_http_url(sandhi_http_response_parse(b, strlen(b))), 0, "address: of a parsed buffer");
+    assert_eq(sandhi_http_url(_sandhi_stream_result(200, 1, 0, 0)), 0, "address: of a stream result");
+    assert_eq(sandhi_http_url(_sandhi_dl_result_a(default_alloc(), 200, 1, 0, 0)), 0, "address: of a bare download result");
+    assert_streq(sandhi_http_url(sandhi_http_get("no url#x", 0)), "no url", "address: of a URL that is none");
+    assert_eq(sandhi_http_url(sandhi_http_get(0, 0)), 0, "address: of no URL at all");
+    assert_eq(sandhi_http_err_kind(sandhi_http_get(0, 0)), SANDHI_ERR_PARSE, "address: which is PARSE, as before");
+    var bad = sandhi_http_request_auto("G T", "http://127.0.0.1:24799/x", 0, 0, 0, 0);
+    assert_eq(sandhi_http_err_kind(bad), SANDHI_ERR_PARSE, "address: a method that is no token is PARSE");
+    assert_streq(sandhi_http_url(bad), "http://127.0.0.1:24799/x", "address: and tells its URL too");
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    fl_init();
+
+    test_group("answer/address");
+    test_address_of_the_answer();
+    test_address_is_a_copy();
+    test_address_oom();
+    test_address_without_a_request();
+
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

@@ -4,6 +4,23 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **http: `sandhi_http_url(r)`, the address that an answer came from** (filed by voyager). After a followed redirect nothing said
+  where it had ended, so a page's relative links resolved against the wrong base. It is there without a redirect too, at a
+  refused redirect from https to http, at a `Location` that cannot be followed or does not fit, when the hops run out, and for a
+  request that failed. It holds no `#fragment`, and lives as long as the response. A download's result answers too: that
+  follower had dropped the address as well. 0 for a stream, which follows nothing.
+
+### Changed
+
+- **Struct sizes:** `SANDHI_RESP_STRUCT_SIZE` 56 → 64, `SANDHI_STREAM_RESULT_SIZE` 56 → 64, `SANDHI_DOWNLOAD_RESULT_SIZE` 32 → 64.
+- A response, and a download's result, keep a copy of the URL in the request's allocator. When it does not fit, the request is
+  `SANDHI_ERR_INTERNAL` and nothing is sent.
+- The buffered verbs, the `_auto` verbs and the download follow redirects by one rule in the source. They had a copy each.
+- CI and the tests: a suite that failed can no longer exit 0. Where a server's thread outlived the main one, the process took
+  the thread's 0.
+
 ## [1.14.16] — 2026-12-29
 
 **The pin moves to cyrius 6.8.6.** Nothing changes for a program that uses sandhi: no source line but the version's did, and

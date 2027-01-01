@@ -1308,6 +1308,16 @@ fn _sandhi_loc_dup_n_a(a, s, n): i64 {
     return out;
 }
 
+# `url` up to its '#', as a copy in `a`, at `out_cell`: 1 (0 there for a 0 `url`), or 0 when
+# it does not fit. What `sandhi_http_url` tells. 1.15.0
+fn _sandhi_url_own_a(a, url, out_cell): bool {
+    store64(out_cell, 0);
+    if (url == 0) { return true; }
+    var u = _sandhi_loc_dup_n_a(a, url, _sandhi_loc_ref_len(url));
+    store64(out_cell, u);
+    return u != 0;
+}
+
 # remove_dot_segments (RFC 3986 §5.2.4) over the absolute path inp[0, n),
 # written to `out` (room for n bytes); returns its length. The output is
 # the kept segments, each with its leading '/': a segment pushes "/seg",
@@ -1628,16 +1638,20 @@ const _SANDHI_HOP_CTX      = 48;   # the request context whose credential digest
 const _SANDHI_HOP_SIZE     = 56;
 
 # The first request of a chain that follows at most `max_hops` redirects (<= 0:
-# none), into the cell `hop`.
-fn _sandhi_hop_init(hop, method, url, headers, body, body_len, max_hops, ctx): i64 {
+# none), into the cell `hop`: 1, or 0 when `a` has no room for its address. Nothing
+# is sent then. The address is a copy, for an answer tells it (`sandhi_http_url`)
+# and may outlive the caller's own string.
+fn _sandhi_hop_init_a(a, hop, method, url, headers, body, body_len, max_hops, ctx): bool {
+    var own[8];
+    if (_sandhi_url_own_a(a, url, &own) == 0) { return false; }
     store64(hop + _SANDHI_HOP_METHOD, method);
-    store64(hop + _SANDHI_HOP_URL, url);
+    store64(hop + _SANDHI_HOP_URL, load64(&own));
     store64(hop + _SANDHI_HOP_HEADERS, headers);
     store64(hop + _SANDHI_HOP_BODY, body);
     store64(hop + _SANDHI_HOP_BODY_LEN, body_len);
     store64(hop + _SANDHI_HOP_LEFT, max_hops);
     store64(hop + _SANDHI_HOP_CTX, ctx);
-    return 0;
+    return true;
 }
 
 # What comes after an answer of `status` with the headers `rh` (a block, or 0) to
@@ -1697,15 +1711,15 @@ fn _sandhi_hop_next_a(a, hop, status, rh): i64 {
 }
 
 # `_sandhi_hop_next_a` after the response `r` (0 when memory ran out): 1 when the
-# follower sends the request in `hop`, 0 when it returns `r`, whose error kind then
-# says why the chain ended early.
+# follower sends the request in `hop`, 0 when it returns `r`, which then has its
+# address, and the kind that says why when the chain ended early.
 fn _sandhi_hop_after_a(a, hop, r): i64 {
+    var u = load64(hop + _SANDHI_HOP_URL);
     var v = _sandhi_hop_next_a(a, hop, sandhi_http_status(r), sandhi_http_headers(r));
-    if (v < 0) {
-        store64(r + SANDHI_RESP_OFF_ERR_KIND, 0 - v);
-        return 0;
-    }
-    return v;
+    if (v == 1) { return 1; }
+    if (v < 0) { store64(r + SANDHI_RESP_OFF_ERR_KIND, 0 - v); }
+    _sandhi_resp_set_url(r, u);
+    return 0;
 }
 
 # Send the request, and with `max_hops` > 0 follow up to so many redirects
@@ -1713,7 +1727,9 @@ fn _sandhi_hop_after_a(a, hop, r): i64 {
 fn _sandhi_http_follow_a(a, method, url, headers, body, body_len, max_hops,
   max_bytes, connect_ms, read_ms, write_ms, total_ms, pool, ctx): i64 {
     var hop[56];
-    _sandhi_hop_init(&hop, method, url, headers, body, body_len, max_hops, ctx);
+    if (_sandhi_hop_init_a(a, &hop, method, url, headers, body, body_len, max_hops, ctx) == 0) {
+        return _sandhi_resp_err_a(a, SANDHI_ERR_INTERNAL);
+    }
     loop {
         var r = _sandhi_http_do_a(a, load64(&hop + _SANDHI_HOP_METHOD), load64(&hop + _SANDHI_HOP_URL),
           load64(&hop + _SANDHI_HOP_HEADERS), load64(&hop + _SANDHI_HOP_BODY),

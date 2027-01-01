@@ -20,13 +20,14 @@
 # stream with that status and SANDHI_ERR_REMOTE, the body unread (1.14.1,
 # as download has always done). Interim 1xx heads are skipped.
 #
-# Result struct (56 bytes; 32 through 1.14.11):
+# Result struct (64 bytes; 56 through 1.14.16, 32 through 1.14.11):
 #   +0   http_status        (int — 0 if no status line ever seen)
 #   +8   events_dispatched  (int — how many events the callback got)
 #   +16  err_kind           (int — SandhiErrorKind on failure, 0 on clean)
 #   +24  stopped_by_cb      (int — 1 if cb returned 0, 0 if hit EOF/err)
 #   +32  0, +40  0          (unused)
 #   +48  err_reused         (int — `sandhi_http_err_reused`, at a response's offset)
+#   +56  0                  (a response's url, `sandhi_http_url`: a stream follows nothing)
 #
 # Kept under the Cyrius local-count threshold by delegating the
 # per-chunk work to helper fns.
@@ -38,7 +39,7 @@ enum SandhiStreamOff {
     SANDHI_STREAM_OFF_STOPPED = 24;
 }
 
-var SANDHI_STREAM_RESULT_SIZE = 56;
+var SANDHI_STREAM_RESULT_SIZE = 64;
 const _SANDHI_STREAM_READ_CHUNK = 16384;
 const _SANDHI_STREAM_BUF_CAP    = 262144;
 # The largest cap a stream takes (2^62); a larger one is held to it.
@@ -61,6 +62,7 @@ fn _sandhi_stream_result_a(a, status, events, err, stopped): i64 {
     store64(r + 32, 0);
     store64(r + 40, 0);
     store64(r + SANDHI_RESP_OFF_ERR_REUSED, 0);
+    store64(r + SANDHI_RESP_OFF_URL, 0);
     return r;
 }
 

@@ -6134,7 +6134,7 @@ fn _t_hop(hop, url, left, status, loc) {
     var h = sandhi_headers_new();
     sandhi_headers_add(h, "Authorization", "Bearer s");
     sandhi_headers_add(h, "X-Keep", "1");
-    _sandhi_hop_init(hop, "POST", url, h, "k=1", 3, left, 0);
+    _sandhi_hop_init_a(default_alloc(), hop, "POST", url, h, "k=1", 3, left, 0);
     var rh = sandhi_headers_new();
     if (loc != 0) { sandhi_headers_add(rh, "Location", loc); }
     return _sandhi_hop_next_a(default_alloc(), hop, status, rh);

@@ -275,6 +275,11 @@ jobs:
         # 1.14.1: RPC-registry, mDNS and daimon resolver rows.
         run: cyrius test tests/discovery.tcyr
 
+      - name: Test (answer)
+        # 1.15.0: what an answer tells beside its status and body, and what its
+        # caller decides about it (voyager's filings).
+        run: cyrius test tests/answer.tcyr
+
       - name: Test (clock)
         # 1.14.13: every wait on a host whose clock cannot be read. Each row's
         # child refuses itself clock_gettime with a seccomp filter, which needs
@@ -502,6 +507,9 @@ jobs:
       - name: Test (discovery)
         run: cyrius test tests/discovery.tcyr
 
+      - name: Test (answer)
+        run: cyrius test tests/answer.tcyr
+
       - name: Test (raw include of dist/sandhi.cyr)
         run: |
           mkdir -p build
@@ -548,7 +556,7 @@ jobs:
           [ -x "$HOME/.cyrius/bin/cycc_win" ] || {
             echo "ERROR: cycc_win is not in this cyrius toolchain; cannot build for Windows"; exit 1; }
           mkdir -p build/win
-          for t in sandhi h2 alloc rpc server client h2_live stream discovery; do
+          for t in sandhi h2 alloc rpc server client h2_live stream discovery answer; do
             cyrius build --win "tests/$t.tcyr" "build/win/$t-tests.exe"
           done
           ls -l build/win
@@ -606,6 +614,9 @@ jobs:
 
       - name: Test (discovery)
         run: ./build/win/discovery-tests.exe
+
+      - name: Test (answer)
+        run: ./build/win/answer-tests.exe
 
   security:
     name: Security Scan

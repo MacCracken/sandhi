@@ -33,8 +33,12 @@
 # authority builder, full-path combine, request-encode scratch, and
 # entire response struct/body all flow through `a` — so a per-request
 # arena reset reclaims the whole exchange.
+# The response tells the URL (`sandhi_http_url`, 1.15.0).
 fn sandhi_h2_request_a(a, h2c, method, url, user_headers, body, body_len): i64 {
-    return _sandhi_h2_exchange_a(a, h2c, method, url, user_headers, body, body_len, 0);
+    var own[8];
+    if (_sandhi_url_own_a(a, url, &own) == 0) { return _sandhi_resp_err_a(a, SANDHI_ERR_INTERNAL); }
+    return _sandhi_resp_set_url(_sandhi_h2_exchange_a(a, h2c, method, url, user_headers, body, body_len, 0),
+      load64(&own));
 }
 
 # The exchange. `tm` is 0 to keep the socket's timeouts and the 1 MiB body
@@ -610,7 +614,11 @@ fn _h2_conn_failed_unanswered(r, info): bool {
 #     stream ids), or, idempotent, whose pooled conn the peer had closed
 #     (S5-09) is sent once more: on the route's next h2 conn, a promotion,
 #     or the 1.1 path. Through 1.14.0 it failed, as PROTOCOL or REMOTE.
+#   - A method that is not a token is PARSE before anything is opened: the h2
+#     promotion connected first, and only the 1.1 request line refused it
+#     (S4-16, S7-18).
 fn _sandhi_http_auto_once_a(a, method, url, user_headers, body, body_len, opts, seed): i64 {
+    if (_sandhi_hdr_is_token(method) == 0) { return _sandhi_resp_err_a(a, SANDHI_ERR_PARSE); }
     # 1.9.12 P1 — the auto path must honour a TLS policy attached to `opts`.
     #
     # This function read every other option off `opts` and passed `ctx = 0` to
@@ -736,7 +744,9 @@ fn _sandhi_http_auto_once(method, url, user_headers, body, body_len, opts): i64 
 # each request by `_sandhi_http_auto_once_a`.
 fn _sandhi_http_auto_follow_a(a, method, url, user_headers, body, body_len, opts, max_hops, seed): i64 {
     var hop[56];
-    _sandhi_hop_init(&hop, method, url, user_headers, body, body_len, max_hops, seed);
+    if (_sandhi_hop_init_a(a, &hop, method, url, user_headers, body, body_len, max_hops, seed) == 0) {
+        return _sandhi_resp_err_a(a, SANDHI_ERR_INTERNAL);
+    }
     loop {
         var r = _sandhi_http_auto_once_a(a, load64(&hop + _SANDHI_HOP_METHOD), load64(&hop + _SANDHI_HOP_URL),
           load64(&hop + _SANDHI_HOP_HEADERS), load64(&hop + _SANDHI_HOP_BODY),
@@ -767,11 +777,6 @@ fn sandhi_http_request_auto_a(a, method, url, user_headers, body, body_len, opts
     # one request could be made eligible for 0-RTT by another's opt-in, or
     # key its TLS session under another's credentials. An OOM here is a
     # per-request failure -> INTERNAL.
-    #
-    # 1.14.1 — a method that is not a token is PARSE before anything is
-    # opened: the h2 promotion connected first, and only the 1.1 request line
-    # refused it (S4-16, S7-18).
-    if (_sandhi_hdr_is_token(method) == 0) { return _sandhi_resp_err_a(a, SANDHI_ERR_PARSE); }
     var seed = _sandhi_reqctx_new_a(a);
     if (seed == 0) { return _sandhi_resp_err_a(a, SANDHI_ERR_INTERNAL); }
     store64(seed + SANDHI_REQCTX_OFF_ALLOW_0RTT, sandhi_http_options_get_allow_0rtt(opts));
