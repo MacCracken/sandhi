@@ -173,7 +173,7 @@ fn _ck_fields_case(k) {
 # The jar
 # ================================================================
 
-const _CK_HOSTS = 12;
+const _CK_HOSTS = 13;
 var _ck_hosts = 0;
 var _ck_paths = 0;
 var _ck_pages = 0;
@@ -413,7 +413,7 @@ fn main() {
     _ck_values = _ck_list("1\n2\nx y\n\n\"q\"\n__Host-x\nv=w\n\xe9\nt\tt\n  z  \n%00\n");
     _ck_attrs = _ck_list("Secure\nsecure \nHttpOnly\nPath=/\nPath=/a\npath=/a/b\nPath=\nPath=x\nPath=/a b\nDomain=example.com\nDomain=.example.com\nDomain=www.example.com\nDomain=other.co.uk\nDomain=co.uk\nDomain=\nDomain=com\ndomain=..example.com\nDomain=10.1.2.3\nMax-Age=1000000\nMax-Age=0\nmax-age=-5\nMax-Age=+5\nMax-Age=\nMax-Age=99999999999999999999999\nMax-Age=5x\nSameSite=Lax\nSameSite=strict\nSameSite=None\nSameSite=None; Secure\nSameSite=\nSameSite=foo\nFoo=bar\n\n=\n");
     _ck_dates = _ck_list("Wed, 21 Oct 2037 07:28:00 GMT\nThu, 01 Jan 1970 00:00:00 GMT\nSunday, 06-Nov-94 08:49:37 GMT\nSun Nov  6 08:49:37 2094\n31 Dec 9999 23:59:59\n29 Feb 2100 12:00:00\n1 Jan 1601 0:0:0\njunk\n08:49:37 2040 6 nov\n\n");
-    _ck_hosts = _ck_list("example.com\nwww.example.com\na.b.example.com\nother.co.uk\nx.other.co.uk\nu.github.io\ngithub.io\n10.1.2.3\nlocalhost\nt.b.cw.example.com\nv.t.b.cw.example.com\ncom\n");
+    _ck_hosts = _ck_list("example.com\nwww.example.com\na.b.example.com\nother.co.uk\nx.other.co.uk\nu.github.io\ngithub.io\n10.1.2.3\nlocalhost\nt.b.cw.example.com\nv.t.b.cw.example.com\ncom\n10.1.2.3.\n");
     _ck_paths = _ck_list("\n/\n/a\n/a/\n/a/b\n/a/b/c?x=/y\n/ab\n");
     _ck_pages = _ck_list("example.com\nhttps://www.example.com/x\nhttp://example.com/\nhttps://other.co.uk/\n\nno host\ngithub.io\n10.1.2.3\n");
     _ck_rules = _ck_list("example.com\n=example.com\nwww.example.com\ncom\nco.uk\n=x.other.co.uk\ngithub.io\n10.1.2.3\nlocalhost\nEXAMPLE.com.\nno host\n");
