@@ -679,8 +679,9 @@ fn sandhi_cookie_jar_set(jar, which, n): i64 {
 # Wildcards and exceptions of a list are the function's own affair.
 #
 # Without a check a cookie goes to the very host that set it and to no other, whatever its `Domain`
-# says, and only that host counts as the page's own site. With one, `Domain` holds up to the
-# host's site: one label more than its longest public suffix. 0, or -1 for no jar. 1.15.0
+# says, and only the page's own host and the names below it count as its site. With one, `Domain`
+# holds up to the host's site: one label more than its longest public suffix. 0, or -1 for no
+# jar. 1.15.0
 fn sandhi_cookie_jar_suffix_check(jar, check, ctx): i64 {
     if (_sandhi_jar_ok(jar) == 0) { return 0 - 1; }
     _sandhi_jar_lock(jar);

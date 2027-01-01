@@ -14,8 +14,8 @@ vec
 str
 freelist
 hashmap
+fnptr
 syscalls
 result
 sigil
-fnptr
 fmt

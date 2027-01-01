@@ -13,9 +13,9 @@ string
 freelist
 hashmap
 chrono
+fnptr
 syscalls
 result
 fmt
 thread_local
 str
-fnptr

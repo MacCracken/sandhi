@@ -1,6 +1,7 @@
-# On AGNOS no host is found by its name: the lookup needs AGNOS's own UDP calls, and its nameserver from the kernel
+# On AGNOS no host is found by its name: the lookup needs AGNOS's own UDP calls, and its nameserver from the kernel — fixed (1.15.0)
 
-**Status:** 🟡 **OPEN**
+**Resolved:** ✅ sandhi 1.15.0 (2027-01-01): on AGNOS the lookup is the stdlib's, over AGNOS's own UDP calls. See *Resolution* at the end.
+**Status when filed:** 🟡 **OPEN**
 **Filed:** 2026-12-31
 **Reporter:** voyager (a web browser in Cyrius, begun today)
 **Severity:** High on AGNOS: every request to a host by name fails there, http and https alike. No other system is affected.
@@ -71,3 +72,14 @@ sys_exit_group(r);
 ```
 
 Or with voyager's harness, which boots the image: `python3 scripts/agnos-test.py text`, after taking `vf_lookup` out.
+
+## Resolution (1.15.0)
+
+`net_resolve_ipv4_ms` of cyrius 6.8.8 asks there, and sandhi calls it on AGNOS as it does on Windows. The nameserver is the one
+that the kernel has from its DHCP lease, or the one in `/etc/resolv.conf` when it has none, and `total_ms` bounds the lookup. No
+IPv6 address is looked up there, for AGNOS has no IPv6.
+
+Checked against cyrius's scripted fake kernel: a lookup was -1 with no call made, and now finds the address and dials it. With a
+nameserver that says nothing the request ends as `SANDHI_ERR_TIMEOUT`. It was not run on a booted AGNOS.
+
+It reaches voyager once a cyrius release re-vendors `lib/sandhi.cyr` from the 1.15.0 `dist/sandhi.cyr`; cyrius 6.8.9 is to do that.

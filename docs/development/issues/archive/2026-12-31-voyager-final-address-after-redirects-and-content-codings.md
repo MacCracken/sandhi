@@ -1,6 +1,7 @@
-# A followed redirect does not say where it ended, and no call undoes a `Content-Encoding`
+# A followed redirect does not say where it ended, and no call undoes a `Content-Encoding` — fixed (1.15.0)
 
-**Status:** 🟡 **OPEN**
+**Resolved:** ✅ sandhi 1.15.0 (2027-01-01): `sandhi_http_url`, `sandhi_http_options_content_decoder` and `sandhi_http_options_post_redirect_get`. See *Resolution* at the end.
+**Status when filed:** 🟡 **OPEN**
 **Filed:** 2026-12-31
 **Reporter:** voyager (a web browser in Cyrius, begun today)
 **Severity:** Low. voyager does both itself, and nobody is blocked. Any caller that reads a document rather than an API
@@ -107,3 +108,17 @@ fn main() {
 var r = main();
 sys_exit_group(r);
 ```
+
+## Resolution (1.15.0)
+
+- **The address.** `sandhi_http_url(r)`, for a response and for a download's result, after a redirect and without one.
+- **A packed body.** The program gives a function, `sandhi_http_options_content_decoder(opts, fn, ctx, max_bytes)`, and sandhi
+  calls it for each coding with a limit for the result. Without one a packed body comes as it came. sandhi has no coding of
+  its own, so a program without that function does not grow.
+- **A POST after 301 and 302** stays a POST, which is what an API that has moved needs. With
+  `sandhi_http_options_post_redirect_get(opts, 1)` it goes on as a GET, as in browsers and curl.
+
+The program of this filing, run verbatim against its server, prints the same lines as above, so no default changed. With the
+three calls it has the final address, the 480 bytes that sankoch unpacked, and `GET /thanks`.
+
+It reaches voyager once a cyrius release re-vendors `lib/sandhi.cyr` from the 1.15.0 `dist/sandhi.cyr`; cyrius 6.8.9 is to do that.

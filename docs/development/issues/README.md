@@ -41,12 +41,15 @@ put on its roadmap.
 
 ## Sandhi-side defects
 
-**Open:** three, all by voyager on 2026-12-31 and all for **1.15.0**. Each moves to [`archive/`](archive/) when it ships:
-[a followed redirect does not say where it ended, and no call undoes a `Content-Encoding`](2026-12-31-voyager-final-address-after-redirects-and-content-codings.md),
-[no host is found by its name on AGNOS](2026-12-31-voyager-no-host-is-found-by-name-on-agnos.md), and
-[TLS 1.2 cannot be asked for, and a TLS failure gives no reason](2026-12-31-voyager-tls-1-2-cannot-be-asked-for-and-a-tls-failure-gives-no-reason.md).
+**Open:** none.
 
-The last three closed at **1.14.14**, filed together by yeo-cy-test (secureyeoman's Cyrius probe) on 2026-12-25:
+The last three closed at **1.15.0**, all filed by voyager (a web browser in Cyrius) on 2026-12-31:
+[a followed redirect does not say where it ended, and no call undoes a `Content-Encoding`](archive/2026-12-31-voyager-final-address-after-redirects-and-content-codings.md),
+[no host is found by its name on AGNOS](archive/2026-12-31-voyager-no-host-is-found-by-name-on-agnos.md), and
+[TLS 1.2 cannot be asked for, and a TLS failure gives no reason](archive/2026-12-31-voyager-tls-1-2-cannot-be-asked-for-and-a-tls-failure-gives-no-reason.md).
+They reach it only once a cyrius release re-vendors `lib/sandhi.cyr` from the 1.15.0 `dist/sandhi.cyr`.
+
+Before them, three closed at **1.14.14**, filed together by yeo-cy-test (secureyeoman's Cyrius probe) on 2026-12-25:
 [a TLS server that starts with credentials it cannot use](archive/2026-12-25-yeo-cy-test-tls-server-starts-with-unusable-credentials.md),
 [a 405 without `Allow`, and HEAD](archive/2026-12-25-yeo-cy-test-router-405-without-allow-and-no-answer-to-head.md), and
 [no limit on the time an answer takes](archive/2026-12-25-yeo-cy-test-no-time-limit-on-an-answer.md). They reach it only once a
@@ -134,6 +137,9 @@ stdlib primitive are tracked in [`../roadmap.md`](../roadmap.md)
 
 | Doc | Closed at | Summary |
 |-----|-----------|---------|
+| [`archive/2026-12-31-voyager-final-address-after-redirects-and-content-codings.md`](archive/2026-12-31-voyager-final-address-after-redirects-and-content-codings.md) | sandhi 1.15.0 | voyager: after a followed redirect nothing said where the answer came from, a packed body stayed packed, and a POST stayed a POST after a 302. **Fixed**: `sandhi_http_url`, a function of the program's that unpacks (`sandhi_http_options_content_decoder`), and `sandhi_http_options_post_redirect_get`. |
+| [`archive/2026-12-31-voyager-no-host-is-found-by-name-on-agnos.md`](archive/2026-12-31-voyager-no-host-is-found-by-name-on-agnos.md) | sandhi 1.15.0 | voyager: every request to a host by name failed on AGNOS. **Fixed**: the lookup is the stdlib's there, over AGNOS's own UDP calls. |
+| [`archive/2026-12-31-voyager-tls-1-2-cannot-be-asked-for-and-a-tls-failure-gives-no-reason.md`](archive/2026-12-31-voyager-tls-1-2-cannot-be-asked-for-and-a-tls-failure-gives-no-reason.md) | sandhi 1.15.0 | voyager: a server with TLS 1.2 alone could not be reached, and a failed TLS connection gave no reason. **Fixed**: `sandhi_tls_policy_new_min_version`, and `sandhi_http_tls_error` / `_alert` / `_version`. |
 | [`archive/2026-12-25-yeo-cy-test-no-time-limit-on-an-answer.md`](archive/2026-12-25-yeo-cy-test-no-time-limit-on-an-answer.md) | sandhi 1.14.14 | yeo-cy-test: a client that read a large answer slowly held `run_async`, `run_opts` and `run_tls` alone, and 128 of them a default pool, past `idle_ms`, `request_ms` and a stop. **Fixed, as an option**: `sandhi_server_options_answer_ms` bounds each write of an answer, off by default. The guide names it and `max_conns_per_peer`, and says what a stop waits for. |
 | [`archive/2026-12-25-yeo-cy-test-router-405-without-allow-and-no-answer-to-head.md`](archive/2026-12-25-yeo-cy-test-router-405-without-allow-and-no-answer-to-head.md) | sandhi 1.14.14 | yeo-cy-test: the routers' 405 had no `Allow`, and no sender built GET's head without its body. **Fixed**: `Allow` names the path's methods, each once, in both routers; `sandhi_server_send_head` and `sandhi_server_send_head_c` answer a HEAD route. |
 | [`archive/2026-12-25-yeo-cy-test-tls-server-starts-with-unusable-credentials.md`](archive/2026-12-25-yeo-cy-test-tls-server-starts-with-unusable-credentials.md) | sandhi 1.14.14 | yeo-cy-test: a TLS server given a certificate or key it could not use (a PEM certificate, another certificate's key) listened, dropped every client and said nothing. **Fixed**: `run_tls` and `run_pooled_tls` try the pair before the port is opened and return 1 with `SANDHI_SERVER_FAIL_CONFIG`. |

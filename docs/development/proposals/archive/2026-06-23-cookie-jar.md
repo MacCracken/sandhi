@@ -2,7 +2,7 @@
 
 **Filed**: 2026-06-23 (consolidated out of the roadmap's wait-for-second-consumer list; moved from `docs/development/requests/` at 1.10.11)
 **Touches**: `src/http/` (new module) + redirect-follow in `src/http/client.cyr`
-**Status**: scheduled for **1.15.0** ([roadmap](../roadmap.md#115x--proposals-client-egress); the maintainer, 2026-12-31). Its original gate was "an AGNOS consumer using cookie-bearing APIs": voyager, a web browser in Cyrius, is the first. Host-only cookies or `Domain` cookies too is settled before it is built (the risks below).
+**Status**: ✅ shipped at **1.15.0** (2027-01-01): `src/http/cookie.cyr`. [ADR 0006](../../../adr/0006-the-cookie-jar.md) has the decisions, the [guide](../../../guides/cookies.md) what a program does with it. It follows RFC 10025, which took the place of RFC 6265 in December 2026. `Domain` cookies: with the program's own check for public suffixes, else a cookie stays with the host that set it. What the program is told of a refused cookie is the reason and the name; the rule that did it is `sandhi_cookie_jar_judge_a`'s answer. Beside the list below: 180 cookies a site, 400 days at most.
 
 ## Ask
 

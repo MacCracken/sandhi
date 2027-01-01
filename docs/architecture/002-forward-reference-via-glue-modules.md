@@ -79,6 +79,10 @@ in one place rather than scattered across imports.
   public `sandhi_h2_request` orchestrates primitives from
   `h2/request.cyr` + `h2/response.cyr` + `h2/conn.cyr`, registered
   after all three.
+- **`src/http/cookie.cyr`** (1.15.0) — the same, by function words. The request paths in `client.cyr` need
+  the cookie jar, which is registered far behind them and is not in the `rpc` and `discovery`
+  bundles. So `client.cyr` has three words that hold 0, and `sandhi_cookie_jar_new` puts its functions
+  there. A program that makes no jar has none of the module, and the bundles without it link.
 - **`src/tls_policy/apply.cyr`** — registered after
   `src/http/conn.cyr` so `sandhi_conn_open_with_policy` can call
   `sandhi_conn_open` + touch `_sandhi_conn_last_err`. See

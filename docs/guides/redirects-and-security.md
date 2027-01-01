@@ -104,6 +104,14 @@ caller that needs them on such a hop follows that redirect itself (see below).
 The streaming download (`sandhi_http_download*`) follows redirects under the
 same two rules.
 
+### With a cookie jar
+
+A jar in the options (`sandhi_http_options_cookies`, since 1.15.0) is no header of yours, and nothing
+of it is stripped or carried on. Each hop asks it for the cookies of its own address, and gives it
+what the answer sets before the next hop is made. So a login that answers 302 works, and a cookie
+of one host never goes to another. A `Cookie` of your own in the headers keeps the jar's out until
+it is stripped; from there on the jar's go. See [Cookies](cookies.md).
+
 ## When NOT to use redirect following
 
 Auth flows where the `302` is expected to honor the `Authorization` header won't

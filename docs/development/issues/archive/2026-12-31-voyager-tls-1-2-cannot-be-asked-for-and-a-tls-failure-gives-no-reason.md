@@ -1,6 +1,7 @@
-# A program cannot ask for TLS 1.2, and a TLS failure gives no reason
+# A program cannot ask for TLS 1.2, and a TLS failure gives no reason — fixed (1.15.0)
 
-**Status:** 🟡 **OPEN**
+**Resolved:** ✅ sandhi 1.15.0 (2027-01-01): `sandhi_tls_policy_new_min_version`, and the reason, the alert and the version of a TLS connection. See *Resolution* at the end.
+**Status when filed:** 🟡 **OPEN**
 **Filed:** 2026-12-31
 **Reporter:** voyager (a web browser in Cyrius, begun today)
 **Severity:** Medium for a browser, low for the rest: servers that speak only TLS 1.2 cannot be reached, and there is no way
@@ -54,3 +55,16 @@ for another name" and "this site is too old" are not the same advice.
 ## Until then
 
 voyager says one sentence for all of them, and does not reach servers with 1.2 only.
+
+## Resolution (1.15.0)
+
+- **TLS 1.2 by the caller's word.** `sandhi_tls_policy_new_min_version(TLS_VERSION_1_2)` is a policy like the others. TLS 1.3 comes
+  first for every server. Only after the alert protocol_version or handshake_failure does sandhi connect once more, with 1.2, and
+  it says so (`TLS_FALLBACK_SCSV`, RFC 7507), so that nobody on the way can force 1.2 on a server that has 1.3.
+- **Why it failed.** `sandhi_http_tls_error(r)` is the stdlib's `TLS_ERR_*`, `sandhi_http_tls_alert(r)` the alert's number,
+  `sandhi_http_tls_version(r)` the version that was spoken.
+
+Run against OpenSSL's server and a Python one that speak 1.2 alone, on both backends. A server that sends the warning
+unrecognized_name (112) before its first answer still ends the second try: that is the TLS layer's, in cyrius.
+
+It reaches voyager once a cyrius release re-vendors `lib/sandhi.cyr` from the 1.15.0 `dist/sandhi.cyr`; cyrius 6.8.9 is to do that.

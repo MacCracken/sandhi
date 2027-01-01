@@ -2,7 +2,7 @@
 
 **Filed**: 2026-06-23 (consolidated out of the roadmap's wait-for-second-consumer list; moved from `docs/development/requests/` at 1.10.11)
 **Touches**: `src/http/conn.cyr` (open path) + `src/http/client.cyr`
-**Status**: scheduled for **1.15.x**, after the cookie jar's 1.15.0 ([roadmap](../roadmap.md#115x--proposals-client-egress), 2026-10-15). Its original gate was "a documented AGNOS egress-proxy need"; the risks below are what the build must settle.
+**Status**: scheduled for **1.15.x**, the line's next item, behind the cookie jar that opened it ([roadmap](../roadmap.md#115x--proposals-client-egress), 2026-10-15). Its original gate was "a documented AGNOS egress-proxy need"; the risks below are what the build must settle.
 
 ## Ask
 

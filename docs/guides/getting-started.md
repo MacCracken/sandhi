@@ -162,6 +162,7 @@ var r = sandhi_http_get_opts(url, headers, opts);
 - `timeouts.md` — bounding every phase with `connect_ms`/`read_ms`/`write_ms`/`total_ms`
 - `connection-pool.md` — keep-alive reuse when you hit the same host repeatedly, and how a pool ends (`sandhi_http_pool_free`)
 - `redirects-and-security.md` — opt-in redirect following with 0.9.0 security model
+- `cookies.md` — a cookie jar: what it takes and sends, rules by domain, saving and loading
 - `tls-policy.md` — pinning, mTLS, custom trust stores
 - `server.md` — running an HTTP server with `sandhi_server_run`
 - `http2-manual.md` — manual h2 path and `sandhi_http_request_auto` behavior

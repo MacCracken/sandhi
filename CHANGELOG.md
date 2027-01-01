@@ -4,8 +4,37 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.15.0] — 2027-01-01
+
+**A cookie jar, the three filings of voyager, and the pin to cyrius 6.8.8.** voyager is a web browser in Cyrius. A program that
+sets none of the new options sends the same requests, byte for byte, and gets the same answers.
+
+Post-fold, none of this reaches a consumer until a cyrius release re-vendors `lib/sandhi.cyr` from this `dist/sandhi.cyr`;
+cyrius 6.8.9 is to do that.
+
 ### Added
 
+- **http: a cookie jar** (`src/http/cookie.cyr`, new; asked for by voyager). `sandhi_cookie_jar_new()` makes one and
+  `sandhi_http_options_cookies(opts, jar)` gives it to a request. It works by RFC 10025, which took the place of RFC 6265 in
+  December 2026.
+  - **On every path:** the buffered verbs, `_auto` and `_retry`, HTTP/2, downloads, streams, and RPC through registered options.
+    Each hop of a redirect gets the cookies of its own address, and what the redirect set is taken first. A `Cookie` header of the
+    caller's own goes out alone. For a request that sandhi does not make: `sandhi_cookie_jar_line_a` and `sandhi_cookie_jar_take`.
+  - **What a new jar does** is what browsers do, and `sandhi_cookie_jar_set` changes each line of it: cookies of the page's own site
+    (`sandhi_http_options_cookie_site`, `_cookie_page_load`), a cookie without `SameSite` is `Lax`, `Secure` over https alone,
+    4,096 bytes a cookie, 50 a domain, 180 a site, 3,000 in the jar, 400 days.
+  - **`Domain`:** sandhi has no list of public suffixes. With the program's own function (`sandhi_cookie_jar_suffix_check`) a cookie
+    may be for the host's site and what is below it, and never for what is above, which is stricter than the RFC's text. Without
+    one it stays with the host that set it.
+  - **Rules by domain:** allow, for the session only, or block, for a name and what is below it or for one host
+    (`sandhi_cookie_jar_rule`, `_rule_remove`, `_rules_a`). `sandhi_cookie_jar_on_refused` tells the program what was refused and
+    why, `sandhi_cookie_jar_judge_a` which rule holds for a request.
+  - **Kept and shown:** `sandhi_cookie_jar_save_a` and `_load` make text and read it; sandhi opens no file. `_list_a`, `_remove`, and six
+    readers of a cookie. The jar overwrites a cookie before it gives its memory back. Threads may share a jar.
+  - **Cost:** a client without a jar is 4,104 bytes larger than before the jar, and runs 170 instructions more for a request. With
+    one it is 24,800 bytes larger than without (16,608 in an optimized build). The line of 50 cookies out of 3,000 takes 5 to
+    10 µs.
+  - New guide *Cookies*, and ADR 0006.
 - **http: `sandhi_http_url(r)`, the address that an answer came from** (filed by voyager). After a followed redirect nothing said
   where it had ended, so a page's relative links resolved against the wrong base. It is there without a redirect too, at a
   refused redirect from https to http, at a `Location` that cannot be followed or does not fit, when the hops run out, and for a
@@ -43,13 +72,42 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Changed
 
 - **Struct sizes:** `SANDHI_RESP_STRUCT_SIZE` 56 → 88, `SANDHI_STREAM_RESULT_SIZE` 56 → 88, `SANDHI_DOWNLOAD_RESULT_SIZE` 32 → 88,
-  `SANDHI_HTTP_OPT_STRUCT_SIZE` 96 → 128, `SANDHI_CONN_STRUCT_SIZE` 64 → 72, `SANDHI_REQCTX_SIZE` 80 → 128.
+  `SANDHI_HTTP_OPT_STRUCT_SIZE` 96 → 152, `SANDHI_CONN_STRUCT_SIZE` 64 → 72, `SANDHI_REQCTX_SIZE` 80 → 128.
 - **The bundles need cyrius 6.8.8** (6.7.22 before): they call `tls_get_last_error`, `tls_get_peer_alert` and `tls_set_fallback`.
 - A response, and a download's result, keep a copy of the URL in the request's allocator. When it does not fit, the request is
   `SANDHI_ERR_INTERNAL` and nothing is sent.
 - The buffered verbs, the `_auto` verbs and the download follow redirects by one rule in the source. They had a copy each.
+- The cyrius pin is 6.8.8 (from 6.8.6), with sigil 3.16.4, sakshi 2.7.4 and bayan 1.11.11. The lock has 83 files.
+- **Faster without a change of sandhi's own.** The benches of this repository take 3.08 billion instructions at 1.14.16 on cyrius
+  6.8.6, 2.29 billion now, and 1.22 billion in an optimized build (`cyrius build --release`, x86_64). A GET over loopback on a pooled
+  connection, client and server together: 58,000, 43,100 and 23,900. The times were taken beside other work on the machine, so the
+  instructions are the steadier figure.
+
+  | ns, the best of five runs | 1.14.16 | 1.15.0 | optimized |
+  |---|--:|--:|--:|
+  | `headers_parse/6` | 1,297 | 976 | 738 |
+  | `response_parse/small` | 795 | 635 | 496 |
+  | `response_parse/12hdr` | 3,021 | 2,460 | 2,006 |
+  | `url_parse` | 215 | 152 | 116 |
+  | `hpack_huffman_decode` | 259 | 244 | 166 |
+  | `h2_encode_headers` | 1,258 | 951 | 842 |
+  | `chunked_decode/2` | 612 | 510 | 512 |
+  | `route_match/2params` | 54 | 46 | 42 |
+  | `json_extract/depth4` | 192 | 163 | 115 |
 - CI and the tests: a suite that failed can no longer exit 0. Where a server's thread outlived the main one, the process took
-  the thread's 0.
+  the thread's 0. CI runs every suite and every fuzz harness in the optimized build too. New: the suites `answer` and `cookie`, the
+  harnesses `content_coding`, `redirect` and `cookie`, and two benches of a full jar.
+
+### Verified
+
+- **9,199 assertions** on Linux x86_64 in thirteen suites (6,298 at 1.14.16), the same plain and optimized: sandhi 1,154, h2 1,798,
+  alloc 677, rpc 500, server 437, client 720, h2_live 302, stream 626, discovery 77, clock 34, answer 1,796, cookie 1,077,
+  raw include 1. All 18 fuzz harnesses plain, optimized and under poison.
+- The jar against a second implementation, written in Python from the RFC's text: the same answers over 1,159,000 random rows of
+  dates, `Set-Cookie` fields, `Cookie` lines, rules, limits, and saving and loading.
+- Against OpenSSL's server on the deprecated libssl backend: a TLS 1.2 session is taken up again within a jar though its cookies
+  change, and never by another jar. cyrius's own TLS keeps no sessions.
+- Not run: a booted AGNOS, and macOS, Windows and ARM hardware before CI.
 
 ## [1.14.16] — 2026-12-29
 

@@ -13,6 +13,7 @@ cookie, as before.
 var jar = sandhi_cookie_jar_new();
 var opts = sandhi_http_options_new();
 sandhi_http_options_follow_redirects(opts, 1);
+sandhi_http_options_post_redirect_get(opts, 1);      # a form's 302 means "now look here"
 sandhi_http_options_cookies(opts, jar);
 
 sandhi_http_post_opts("https://example.com/login", 0, form, form_len, opts);

@@ -48,6 +48,13 @@ When the pool is attached, sandhi:
 4. Puts the conn back on 2xx/3xx **and** no server `Connection: close` header;
    otherwise closes it.
 
+## A pool and a cookie jar
+
+A pool knows nothing of jars ([Cookies](cookies.md)): a connection goes to whoever asks for its host. Two
+jars that share a pool share its connections, by which a server can tell that they are one person. So
+a private window gets a pool of its own beside its jar. TLS sessions are kept apart by themselves: two jars
+never take up one session.
+
 ## Streams
 
 Since 1.14.12 a stream (`sandhi_http_stream_opts`, and `sandhi_rpc_mcp_stream` through its

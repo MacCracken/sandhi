@@ -6,7 +6,8 @@
 > [`proposals/`](proposals/README.md); bugs + consumer-coordination in
 > [`issues/`](issues/README.md). When an item ships it moves out of this file
 > (into the CHANGELOG), so everything here is still to-do. Last swept clean of
-> completed work on **2026-12-29** at 1.14.16: the pin to cyrius 6.8.6. 1.14.15 brought the poison mode of cyrius 6.8.5. 1.14.14 took yeo-cy-test's
+> completed work on **2027-01-01** at 1.15.0: the cookie jar, voyager's three filings and the pin to cyrius 6.8.8. 1.14.16
+> moved the pin to cyrius 6.8.6. 1.14.15 brought the poison mode of cyrius 6.8.5. 1.14.14 took yeo-cy-test's
 > three filings on the server (a TLS start with credentials it cannot use, the 405's `Allow` and HEAD,
 > `sandhi_server_options_answer_ms`) and the pin to cyrius 6.8.4. 1.14.13 brought `sandhi_http_pool_free`, filed by agnosai, the waits
 > on a host whose clock cannot be read, and `run_async` without a descriptor. 1.14.12 put streams on the pool, with `TCP_NODELAY` and `sandhi_http_err_reused`, filed by
@@ -29,15 +30,15 @@ sandhi folded into Cyrius stdlib at **v5.7.0 / sandhi 1.0.0**
 **post-fold maintenance**: patches land here first, `dist/sandhi.cyr` is
 regenerated, and a small cyrius-side slot refreshes `lib/sandhi.cyr`. The public
 surface is no longer frozen (ADR 0005's freeze applied only 0.9.2 → 1.0.0). Pin
-is currently **cyrius 6.8.6** (since 1.14.16; the full trail is in `state.md`).
+is currently **cyrius 6.8.8** (since 1.15.0; the full trail is in `state.md`).
 
 **How the lines work.**
 - Each line is a minor release (1.11.0, 1.12.0, …) followed by its patches; items
   within a line ship in the order listed, one item per patch (single focus per
   patch). The lines run in order; a line opens when the previous one has shipped.
 - **Maintenance lands on the open line.** Pin bumps and consumer-filed fixes ship
-  as patches on whichever line is open (1.14.x, opened at 1.14.0; 1.13.x closed at
-  1.13.6) and do not wait for a line of their own.
+  as patches on whichever line is open (1.15.x, opened at 1.15.0; 1.14.x closed at
+  1.14.16) and do not wait for a line of their own.
 - A consumer-filed defect or real-workload friction (sit, bote, …) takes the next
   patch on whatever line is open; it does not wait for its "own" line.
 - Every new public verb still ships permanently into stdlib's `lib/sandhi.cyr`, so
@@ -48,7 +49,7 @@ is currently **cyrius 6.8.6** (since 1.14.16; the full trail is in `state.md`).
 
 ## 1.14.x — Proposals: RPC and TLS surface
 
-No numbered item is open on this line. What is left is optional, waits on another repo, or
+The line closed at 1.14.16, and no numbered item is open on it. What is left is optional, waits on another repo, or
 is held for a consumer ask. The finding ids are the CHANGELOG [1.14.1] ones.
 
 - **`write_ms` over TLS when `total_ms` is set** (`src/http/client.cyr`, `_sandhi_conn_send_dl`; the
@@ -66,7 +67,7 @@ is held for a consumer ask. The finding ids are the CHANGELOG [1.14.1] ones.
     itself has the query (`SIO_TCP_INFO`), as macOS has (`SO_NWRITE`); sandhi's change has run on neither.
   - **To adopt it:** see the client suite pass with it on Windows and macOS hardware, then decide what a
     system without an answer gets: the deadline alone, as today, needs a way to ask the TLS layer whether
-    it knows. It raises the bundles' floor from 6.7.22 to 6.8.1.
+    it knows. The bundles' floor is past 6.8.1 since 1.15.0, so that is no cost any more.
 - **What the 1.14.1 audit left open** (no patch yet).
   - **`programs/_policy_runtime_probe.cyr` has no libssl trust-store row** (S6-03; optional,
     moot at 2.0). The fail-closed refusal is covered offline by `tests/stream.tcyr`.
@@ -95,35 +96,23 @@ is held for a consumer ask. The finding ids are the CHANGELOG [1.14.1] ones.
 
 ## 1.15.x — Proposals: client egress
 
-**The line opens with the cookie jar** (the maintainer, 2026-12-31: "we can actually flip to 1.15 line and take care of
-the cookie jar task"). 1.15.0 is to pin cyrius 6.8.8, once that is out, and cyrius 6.8.9 is to vendor it. CONNECT, which was
-1.15.0, follows it. What 1.14.x still lists above stays open and holds nothing up.
+**The line opened with the cookie jar at 1.15.0** (the maintainer, 2026-12-31: "we can actually flip to 1.15 line and take care of
+the cookie jar task"), which cyrius 6.8.9 is to vendor. CONNECT is next. What 1.14.x still lists above stays open and holds
+nothing up.
 
-- **1.15.0 — the cookie jar, and voyager's filing.** voyager, a web browser in Cyrius, is the jar's first consumer.
-  - **Cookie jar** (new `src/http/` module + redirect-follow in `src/http/client.cyr`, and `src/http/download.cyr`, which
-    follows by itself): capture `Set-Cookie`, attach matching `Cookie` per origin and path, honour `Domain` / `Path` /
-    `Secure` / `HttpOnly` / `Max-Age` / `Expires`, and thread the jar through redirects. Rules say which cookies are taken, as
-    in a browser: a setting for the whole jar, and allow and block lists by domain (the maintainer, 2026-12-31).
-    [Proposal](proposals/2026-06-23-cookie-jar.md). To settle first: `Domain` cookies. Without a public-suffix list a site
-    can set one for all of `co.uk`; host-only cookies alone leave out what many sites set.
-  - **The address of the answer** after redirects, for the buffered client and for a download; and two questions, a body with
-    a `Content-Encoding`, and a POST after 301 / 302.
-    [Issue](issues/2026-12-31-voyager-final-address-after-redirects-and-content-codings.md).
-  - **A host is found by its name on AGNOS.** cyrius's `net_resolve_ipv4_ms` learns to ask there (its issue
-    `2026-12-31-net-resolve-ipv4-asks-no-nameserver-on-agnos.md`), and sandhi's lookup calls it on AGNOS as it does on
-    Windows. [Issue](issues/2026-12-31-voyager-no-host-is-found-by-name-on-agnos.md).
-  - **TLS 1.2 when the caller allows it, and why a TLS connection failed.** Off by default: 1.3 first, and only on the
-    server's refusal of the version a second connection with 1.2; the caller is told which version it got. ⚠ The filing says
-    that RFC 8446's downgrade marker does not help on the second try. It does: a server that speaks 1.3 has to set it
-    whenever it answers with 1.2 (§4.1.3), so a client that has just been refused 1.3 ends the connection when it sees the
-    marker, and sends `TLS_FALLBACK_SCSV` (RFC 7507). cyrius's 1.2 client skips the check today, rightly for a client that asked
-    for 1.2 alone, and needs a way to be told that this is a second try. [Issue](issues/2026-12-31-voyager-tls-1-2-cannot-be-asked-for-and-a-tls-failure-gives-no-reason.md).
 - **CONNECT / proxy tunneling** (`src/http/conn.cyr` open path +
   `src/http/client.cyr`): `CONNECT host:port` → 200 → opaque tunnel, then TLS to the
   origin over it, with SNI for the origin. Start with an explicit proxy option and
   basic `Proxy-Authorization`; environment variables and no-proxy lists only if a
   deployment needs them.
   [Proposal](proposals/2026-06-23-connect-proxy-tunneling.md).
+- **What 1.15.0 left open** (no patch yet; none of it was asked for).
+  - **Why a TLS connection failed, for an RPC call** (`src/rpc/dispatch.cyr`). An HTTP response, a stream and a download tell
+    it since 1.15.0; an RPC response has the error kind alone.
+  - **A GET after a 303 still carries the caller's `Content-Type`** and its kin. RFC 9110 §15.4 says to remove them;
+    `sandhi_http_options_post_redirect_get` does, for a 303 too. To do it always changes what every caller sends.
+  - **The jar**: `Partitioned` cookies, what a script of the page may read, and taking away one single cookie. Each waits for
+    a consumer's ask.
 
 ## 1.16.x — Performance (measure first)
 
