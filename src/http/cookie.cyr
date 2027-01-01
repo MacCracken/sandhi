@@ -2,7 +2,7 @@
 #
 # A jar reads the `Set-Cookie` fields of the answers, keeps what its rules allow, and writes the
 # `Cookie` line of the requests that follow. Section numbers below are those of RFC 10025.
-# How to use one: docs/guides/cookies.md. Why it is as it is: docs/adr/0008-the-cookie-jar.md.
+# How to use one: docs/guides/cookies.md. Why it is as it is: docs/adr/0006-the-cookie-jar.md.
 
 # ================================================================
 # Limits

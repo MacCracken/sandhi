@@ -726,6 +726,18 @@ fn test_secure_is_left_alone() {
     _tc_sent(jar, "https://example.com/", "b=1; c=1", "an answer over https may put out the older one");
     _tc_why_of(jar, "http://example.com/", "d=1", 0);
     _tc_sent(jar, "https://example.com/", "b=1; d=1", "one without Secure goes first");
+    _tc_take(jar, "https://example.com/", "a=1; Secure");
+    _tc_take(jar, "https://example.com/", "b=2; Secure");
+    _tc_take(jar, "https://example.com/", "d=2");
+    _tc_sent(jar, "https://example.com/", "b=2; d=2", "of one domain");
+    _tc_why_of(jar, "https://example.com/", "e=1", 0);
+    _tc_sent(jar, "https://example.com/", "b=2; e=1", "one without Secure goes before an older one that has it, over https too");
+    # what has ended goes before all of them, a Secure one too, and for an answer over http
+    _tc_take(jar, "https://example.com/", "e=2; Secure; Max-Age=900");
+    store64(_sandhi_jar_at(jar, 1) + _SANDHI_COOKIE_OFF_EXPIRES, 1);
+    _tc_why_of(jar, "http://example.com/", "f=1", 0);
+    _tc_sent(jar, "https://example.com/", "b=2; f=1", "the one that has ended made room");
+    _tc_take(jar, "https://example.com/", "f=1; Secure");
     sandhi_cookie_jar_set(jar, SANDHI_COOKIE_OPT_PER_DOMAIN, 50);
     sandhi_cookie_jar_set(jar, SANDHI_COOKIE_OPT_TOTAL, 2);
     _tc_take(jar, "https://example.com/", "d=1; Secure");
@@ -779,6 +791,19 @@ fn test_domain() {
     return 0;
 }
 
+# One for the host alone and one for its domain are two cookies, with one name and one path (§5.7).
+fn test_domain_and_host() {
+    var jar = _tc_jar(1);
+    _tc_take(jar, "https://example.com/", "a=host");
+    _tc_take(jar, "https://example.com/", "a=domain; Domain=example.com");
+    _tc_sent(jar, "https://example.com/", "a=host; a=domain", "both go to the host");
+    _tc_sent(jar, "https://www.example.com/", "a=domain", "one goes below it");
+    _tc_take(jar, "https://example.com/", "a=; Max-Age=0");
+    _tc_sent(jar, "https://example.com/", "a=domain", "and each is ended by itself");
+    sandhi_cookie_jar_free(jar);
+    return 0;
+}
+
 fn test_domain_and_suffixes() {
     var jar = _tc_jar(1);
     var nd = SANDHI_COOKIE_WHY_NOT_ITS_DOMAIN;
@@ -793,6 +818,8 @@ fn test_domain_and_suffixes() {
     # a suffix itself
     _tc_why_of(jar, "https://github.io/", "a=3; Domain=github.io", 0);
     _tc_sent(jar, "https://github.io/", "a=3", "a public suffix has its own cookies");
+    assert_eq(load64(_sandhi_jar_at(jar, _tc_count(jar) - 1) + _SANDHI_COOKIE_OFF_FLAGS), SANDHI_COOKIE_F_HOST_ONLY,
+      "for the host alone");
     _tc_sent(jar, "https://me.github.io/", "", "but not for those below it");
     _tc_why_of(jar, "https://me.github.io/", "a=3; Domain=github.io", sf);
     _tc_why_of(jar, "https://localhost/", "a=4; Domain=localhost", 0);
@@ -1383,7 +1410,14 @@ fn _tc_fill_and_free() {
     var jar = _tc_jar(1);
     var i = 0;
     while (i < 60) {
+        # a rule whose table could not grow, and a cookie that found no room
+        fl_fail_after(1);
         sandhi_cookie_jar_rule(jar, SANDHI_COOKIE_ALLOW, _tc_name(i));
+        fl_fail_after(0 - 1);
+        sandhi_cookie_jar_rule(jar, SANDHI_COOKIE_ALLOW, _tc_name(i));
+        _tc_take(jar, "https://full.com/", "a=1; Secure");
+        sandhi_cookie_jar_set(jar, SANDHI_COOKIE_OPT_PER_DOMAIN, 1);
+        _tc_take(jar, "http://full.com/", "b=1");
         sandhi_cookie_jar_rule_remove(jar, SANDHI_COOKIE_ALLOW, _tc_name(i / 2));
         _tc_take(jar, _tc_join("https://", _tc_name(i), ".com/"), "a=1; Max-Age=100");
         _tc_take(jar, _tc_join("https://", _tc_name(i), ".com/"), "a=2; Max-Age=100");
@@ -2275,8 +2309,21 @@ fn test_live_bytes() {
     sandhi_http_options_cookies(post, jar);
     sandhi_http_post_opts(_tc_url("/x"), 0, "body", 4, post);
     assert_eq(strstr(_tc_last, "\r\nCookie: a=1\r\n") > 0 && strstr(_tc_last, "\r\n\r\nbody") > 0, 1, "and a POST");
+    assert_eq(sandhi_headers_count(h), 1, "nothing is written into the caller's headers");
     sandhi_cookie_jar_free(jar);
     _tc_end_server(th);
+    return 0;
+}
+
+# New options have no jar and no page, whatever was in their memory before.
+fn test_new_options() {
+    var a = arena_allocator(4096);
+    memset(alloc_via(a, 2048), 0x55, 2048);
+    reset_via(a);
+    var o = sandhi_http_options_new_a(a);
+    assert_eq(_sandhi_http_opt_jar(o), 0, "no jar");
+    assert_eq(_sandhi_http_opt_cookie_site(o), 0, "no page");
+    assert_eq(_sandhi_http_opt_cookie_load(o), 0, "and it loads none");
     return 0;
 }
 
@@ -2563,6 +2610,7 @@ fn main() {
 
     test_group("cookie/domain");
     test_domain();
+    test_domain_and_host();
     test_domain_and_suffixes();
     test_check_taken_away();
     test_functions_use_the_jar();
@@ -2615,6 +2663,7 @@ fn main() {
     test_threads();
 
     test_group("cookie/requests");
+    test_new_options();
     test_live_login();
     test_live_own_cookie();
     test_live_answers();
