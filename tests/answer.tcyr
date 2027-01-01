@@ -163,6 +163,14 @@ fn _ta_answer(cfd, req, p) {
         sock_send_all(cfd, nf, strlen(nf));
         return 0;
     }
+    # /form<status> goes to /thanks, /far to /thanks at another host's name, /twice to /form302
+    # by a 307, /back to /twice by a 302.
+    if (_ta_pfx(p, "/form") == 1) {
+        return _ta_redirect(cfd, (load8(p + 5) - 48) * 100 + (load8(p + 6) - 48) * 10 + load8(p + 7) - 48, "/thanks");
+    }
+    if (_ta_pfx(p, "/far ") == 1) { return _ta_redirect(cfd, 302, _ta_url("http://localhost:", _ta_port, "/thanks")); }
+    if (_ta_pfx(p, "/twice ") == 1) { return _ta_redirect(cfd, 307, "/form302"); }
+    if (_ta_pfx(p, "/back ") == 1) { return _ta_redirect(cfd, 302, "/twice"); }
     # /coded: 200 with the Content-Encoding lines `_ta_ce` and the body `_ta_cb`.
     if (_ta_pfx(p, "/coded ") == 1) { return _ta_ok(cfd, _ta_ce, _ta_cb, strlen(_ta_cb)); }
     if (_ta_pfx(p, "/coded206 ") == 1 || _ta_pfx(p, "/coded404 ") == 1 || _ta_pfx(p, "/coded-moved ") == 1
@@ -754,6 +762,138 @@ fn test_coding_oom() {
     return 0;
 }
 
+# ================================================================
+# A POST after 301 and 302
+# ================================================================
+
+# Send `method` with the body "a=1" to `path` by `kind` (0 buffered, 1 auto, 2 auto with a
+# pool), with the option when `on` is 1, and compare the last request that the server got: its
+# request line, whether the body came (1) or not, and whether the headers about it did.
+fn _ta_form(kind, on, method, path, line, body, about, tail) {
+    var o = sandhi_http_options_new();
+    sandhi_http_options_follow_redirects(o, 1);
+    if (on == 1) { sandhi_http_options_post_redirect_get(o, 1); }
+    var h = sandhi_headers_new();
+    sandhi_headers_add(h, "Content-Type", "application/x-www-form-urlencoded");
+    sandhi_headers_add(h, "X-Keep", "1");
+    sandhi_headers_add(h, "authorization", "Bearer s");
+    sandhi_headers_add(h, "CONTENT-language", "en");
+    sandhi_headers_add(h, "Expect", "nothing");
+    sandhi_headers_add(h, "Digest", "x");
+    sandhi_headers_add(h, "Last-Modified", "x");
+    sandhi_headers_add(h, "Contents", "1");
+    var n0 = sandhi_headers_count(h);
+    var u = _ta_url("http://127.0.0.1:", _ta_port, path);
+    var bl = 3;
+    var b = "a=1";
+    if (streq(method, "GET") == 1 || streq(method, "HEAD") == 1) { b = 0; bl = 0; }
+    var r = 0;
+    var pool = 0;
+    if (kind == 2) {
+        pool = sandhi_http_pool_new(4, 60000);
+        sandhi_http_options_pool(o, pool);
+    }
+    if (kind == 0) { r = _sandhi_http_dispatch_a(default_alloc(), method, u, h, b, bl, o); }
+    else { r = sandhi_http_request_auto(method, u, h, b, bl, o); }
+    if (pool != 0) { sandhi_http_pool_close(pool); }
+    var what = _ta_msg(_ta_msg(tail, method), path);
+    if (kind == 1) { what = _ta_msg("auto", what); }
+    if (kind == 2) { what = _ta_msg("auto with a pool", what); }
+    assert_eq(sandhi_http_status(r), 200, what);
+    assert_eq(_ta_pfx(_ta_last, line), 1, _ta_msg(what, line));
+    var e = strstr(_ta_last, "\r\n\r\n") + 4;
+    var got = 0;
+    if (streq(_ta_last + e, "a=1") == 1) { got = 1; }
+    assert_eq(got, body, _ta_msg(what, "the body"));
+    if (got == 0) { assert_eq(load8(_ta_last + e), 0, _ta_msg(what, "nothing behind the head")); }
+    var has = 0;
+    if (strstr(_ta_last, "Content-Type: ") >= 0) { has = has + 1; }
+    if (strstr(_ta_last, "CONTENT-language: ") >= 0) { has = has + 1; }
+    if (strstr(_ta_last, "Expect: ") >= 0) { has = has + 1; }
+    if (strstr(_ta_last, "Digest: ") >= 0) { has = has + 1; }
+    if (strstr(_ta_last, "Last-Modified: ") >= 0) { has = has + 1; }
+    assert_eq(has, about * 5, _ta_msg(what, "the headers about the body"));
+    if (body == 0 && _ta_pfx(line, "GET") == 1) {
+        assert_eq(strstr(_ta_last, "Content-Length"), 0 - 1, _ta_msg(what, "no Content-Length"));
+    }
+    assert(strstr(_ta_last, "X-Keep: 1\r\n") > 0 && strstr(_ta_last, "Contents: 1\r\n") > 0, _ta_msg(what, "the other headers"));
+    assert_eq(sandhi_headers_count(h), n0, _ta_msg(what, "the caller's block is as it was"));
+    return 0;
+}
+
+fn test_post_after_a_redirect() {
+    var th = _ta_start(24720);
+    if (th == 0) { assert_eq(1, 1, "post: loopback or threads unavailable, skipped"); return 0; }
+    var kind = 0;
+    while (kind <= 2) {
+        # As it always was.
+        _ta_form(kind, 0, "POST", "/form302", "POST /thanks HTTP/1.1\r\n", 1, 1, "post, off");
+        _ta_form(kind, 0, "POST", "/form301", "POST /thanks HTTP/1.1\r\n", 1, 1, "post, off");
+        _ta_form(kind, 0, "POST", "/form307", "POST /thanks HTTP/1.1\r\n", 1, 1, "post, off");
+        _ta_form(kind, 0, "POST", "/form303", "GET /thanks HTTP/1.1\r\n", 0, 1, "post, off");
+        _ta_form(kind, 0, "PUT", "/form302", "PUT /thanks HTTP/1.1\r\n", 1, 1, "post, off");
+        # With the option.
+        _ta_form(kind, 1, "POST", "/form302", "GET /thanks HTTP/1.1\r\n", 0, 0, "post, on");
+        _ta_form(kind, 1, "POST", "/form301", "GET /thanks HTTP/1.1\r\n", 0, 0, "post, on");
+        _ta_form(kind, 1, "POST", "/form303", "GET /thanks HTTP/1.1\r\n", 0, 0, "post, on");
+        _ta_form(kind, 1, "POST", "/form307", "POST /thanks HTTP/1.1\r\n", 1, 1, "post, on");
+        _ta_form(kind, 1, "POST", "/form308", "POST /thanks HTTP/1.1\r\n", 1, 1, "post, on");
+        _ta_form(kind, 1, "PUT", "/form302", "PUT /thanks HTTP/1.1\r\n", 1, 1, "post, on");
+        _ta_form(kind, 1, "PATCH", "/form301", "PATCH /thanks HTTP/1.1\r\n", 1, 1, "post, on");
+        _ta_form(kind, 1, "DELETE", "/form303", "GET /thanks HTTP/1.1\r\n", 0, 0, "post, on");
+        _ta_form(kind, 1, "GET", "/form302", "GET /thanks HTTP/1.1\r\n", 0, 1, "post, on");
+        _ta_form(kind, 1, "GET", "/form303", "GET /thanks HTTP/1.1\r\n", 0, 1, "post, on");
+        _ta_form(kind, 1, "POST", "/twice", "GET /thanks HTTP/1.1\r\n", 0, 0, "post, on, 307 and then 302");
+        _ta_form(kind, 1, "POST", "/back", "GET /thanks HTTP/1.1\r\n", 0, 0, "post, on, 302, 307, 302");
+        # At another host the credentials go too.
+        _ta_form(kind, 1, "POST", "/far", "GET /thanks HTTP/1.1\r\n", 0, 0, "post, on, another host");
+        assert_eq(strstr(_ta_last, "authorization"), 0 - 1, "post, on, another host: without the credentials");
+        _ta_form(kind, 1, "POST", "/form302", "GET /thanks HTTP/1.1\r\n", 0, 0, "post, on, the same host");
+        assert(strstr(_ta_last, "authorization: Bearer s") > 0, "post, on, the same host: with them");
+        kind = kind + 1;
+    }
+    _ta_end(th);
+    return 0;
+}
+
+# The next request is whole or there is none: with an allocator that fails at every place in turn.
+fn test_post_after_a_redirect_oom() {
+    var h = sandhi_headers_new();
+    sandhi_headers_add(h, "Content-Type", "text/plain");
+    # More than a new block has room for, so that the copy has to grow.
+    var x = 0;
+    while (x < 40) {
+        sandhi_headers_add(h, "X-Keep", "1");
+        x = x + 1;
+    }
+    var rh = sandhi_headers_new();
+    sandhi_headers_add(rh, "Location", "http://b.test/y");
+    var o = sandhi_http_options_new();
+    sandhi_http_options_post_redirect_get(o, 1);
+    var bad = 0;
+    var ended = 0;
+    var k = 0;
+    var v = 0;
+    while (k < 200 && v != 1) {
+        var hop[64];
+        _sandhi_hop_init_a(default_alloc(), &hop, "POST", "http://a.test/x", h, "abc", 3, 5, 0, o);
+        v = _sandhi_hop_next_a(fail_after_n_allocs(k), &hop, 302, rh);
+        if (v == 1) {
+            var nh = load64(&hop + _SANDHI_HOP_HEADERS);
+            if (sandhi_headers_count(nh) != 40 || streq(load64(&hop + _SANDHI_HOP_METHOD), "GET") != 1) { bad = bad + 1; }
+        } else {
+            ended = ended + 1;
+            if (v != 0 - SANDHI_ERR_INTERNAL || load64(&hop + _SANDHI_HOP_HEADERS) != h) { bad = bad + 1; }
+            if (streq(load64(&hop + _SANDHI_HOP_METHOD), "POST") != 1 || load64(&hop + _SANDHI_HOP_BODY_LEN) != 3) { bad = bad + 1; }
+        }
+        k = k + 1;
+    }
+    assert_eq(v, 1, "post OOM: with enough memory the chain goes on");
+    assert(ended > 3, "post OOM: with less it ends, INTERNAL");
+    assert_eq(bad, 0, "post OOM: and the request stays what it was");
+    return 0;
+}
+
 fn main() {
     alloc_init();
     fl_init();
@@ -771,6 +911,10 @@ fn main() {
     test_coding_limit();
     test_coding_refused();
     test_coding_oom();
+
+    test_group("answer/post_redirect");
+    test_post_after_a_redirect();
+    test_post_after_a_redirect_oom();
 
     return assert_summary();
 }

@@ -40,12 +40,25 @@ var base = sandhi_http_url(r);                  # "http://example.com/new/page.h
   and `_retry` verbs, and for an answer over HTTP/2. It is 0 for a stream, which follows
   nothing.
 
-## 303 method rewrite
+## The method of the next request
 
 `303 See Other` rewrites the method to `GET` and drops the body on the next hop; a
 `HEAD` stays a `HEAD` (since 1.14.11: through 1.14.10 it became a `GET`, whose body the
 caller had not asked for). This matches RFC 9110 §15.4.4. `301 / 302 / 307 / 308`
 preserve method and body.
+
+**A POST after 301 and 302.** RFC 9110 allows two readings, and sandhi has both (since
+1.15.0):
+
+| | After 301 or 302 a POST is | For |
+|---|---|---|
+| the default | a POST again, with its body | an API that has moved: the call arrives |
+| `sandhi_http_options_post_redirect_get(opts, 1)` | a GET without the body | a web form, whose 302 means "done, now look here": browsers and curl do it so |
+
+The GET also goes without the headers that were about the body: every `Content-*`, `Digest`,
+`Repr-Digest`, `Last-Modified`, `Expect` and `Trailer`. With the option on they stay behind
+after a 303 too; without it a 303's GET still has them, as it always had. Other methods, and
+307 and 308, are the same with and without the option.
 
 ## 0.9.0 security model
 

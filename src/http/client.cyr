@@ -1017,7 +1017,9 @@ fn _sandhi_http_exchange_keepalive(conn, req, body, body_len, max_bytes,
 #
 # RFC 7231 §6.4 method rewrite semantics:
 #   303 See Other            — rewrite to GET (a HEAD stays one), drop body
-#   301/302/307/308         — preserve method + body
+#   301/302/307/308         — preserve method + body; a POST after 301/302
+#                             becomes a GET when the caller says so
+#                             (`sandhi_http_options_post_redirect_get`)
 #
 # Location may be absolute ("https://other.example.com/x") or relative
 # ("/x" — resolve against the current URL's scheme+authority).
@@ -1062,9 +1064,10 @@ enum SandhiHttpOptOff {
     SANDHI_HTTP_OPT_OFF_DECODER      = 96;   # 1.15.0 — content decoder fn pointer
     SANDHI_HTTP_OPT_OFF_DECODER_CTX  = 104;  # 1.15.0 — its first argument
     SANDHI_HTTP_OPT_OFF_DECODED_MAX  = 112;  # 1.15.0 — the most a body may unpack to
+    SANDHI_HTTP_OPT_OFF_POST_GET     = 120;  # 1.15.0 — 1: a POST after 301 / 302 goes on as a GET
 }
 
-var SANDHI_HTTP_OPT_STRUCT_SIZE = 120;
+var SANDHI_HTTP_OPT_STRUCT_SIZE = 128;
 var SANDHI_HTTP_DEFAULT_MAX_HOPS = 5;
 var SANDHI_HTTP_DEFAULT_MAX_BYTES = 262144;
 
@@ -1086,6 +1089,7 @@ fn sandhi_http_options_new_a(a): i64 {
     store64(o + SANDHI_HTTP_OPT_OFF_DECODER, 0);
     store64(o + SANDHI_HTTP_OPT_OFF_DECODER_CTX, 0);
     store64(o + SANDHI_HTTP_OPT_OFF_DECODED_MAX, 0);
+    store64(o + SANDHI_HTTP_OPT_OFF_POST_GET, 0);
     return o;
 }
 
@@ -1095,6 +1099,21 @@ fn sandhi_http_options_new(): i64 {
 
 fn sandhi_http_options_follow_redirects(opts, on): i64 {
     store64(opts + SANDHI_HTTP_OPT_OFF_FOLLOW, on);
+    return 0;
+}
+
+# What a POST becomes when its answer is a 301 or 302 and redirects are followed. Off, the
+# default: a POST again, with its body, which is what an API that has moved needs. On (1): a
+# GET, as browsers and curl do it, which is what a web form needs: with a 302 a site says "done,
+# now look here", and the same form sent there again is at best refused. RFC 9110 §15.4.2 and
+# §15.4.3 allow both.
+#
+# The GET goes without the body and without the headers that were about it: every `Content-*`,
+# `Digest`, `Repr-Digest`, `Last-Modified`, `Expect` and `Trailer` (RFC 9110 §15.4). With it on
+# they stay behind after a 303 too, which makes a GET either way. Every method but POST, and a
+# 307 or 308, are as without it. 1.15.0 (filed by voyager)
+fn sandhi_http_options_post_redirect_get(opts, on): i64 {
+    store64(opts + SANDHI_HTTP_OPT_OFF_POST_GET, on);
     return 0;
 }
 
@@ -1648,6 +1667,44 @@ fn _sandhi_strip_sensitive_headers_ok_a(a, src, out_cell): bool {
     return true;
 }
 
+# 1 for a request header that is about the body (`sandhi_http_options_post_redirect_get`).
+fn _sandhi_is_body_header(name): bool {
+    var pfx = "content-";
+    var k = 0;
+    while (k < 8) {
+        var c = load8(name + k);
+        if (c >= 65 && c <= 90) { c = c + 32; }
+        if (c != load8(pfx + k)) { break; }
+        k = k + 1;
+    }
+    if (k == 8) { return true; }
+    if (_sandhi_streq_ci(name, "digest") == 1 || _sandhi_streq_ci(name, "repr-digest") == 1) { return true; }
+    if (_sandhi_streq_ci(name, "last-modified") == 1) { return true; }
+    return _sandhi_streq_ci(name, "expect") == 1 || _sandhi_streq_ci(name, "trailer") == 1;
+}
+
+# The block `src` without the headers that are about a body, at `out_cell`: 1, or 0 when `a`
+# could not hold all of it. A block that has none of them is not copied. 1.15.0
+fn _sandhi_strip_body_headers_ok_a(a, src, out_cell): bool {
+    store64(out_cell, src);
+    if (src == 0) { return true; }
+    var n = sandhi_headers_count(src);
+    var i = 0;
+    while (i < n && _sandhi_is_body_header(sandhi_headers_name_at(src, i)) == 0) { i = i + 1; }
+    if (i == n) { return true; }
+    var out = sandhi_headers_new_a(a);
+    if (out == 0) { return false; }
+    i = 0;
+    while (i < n) {
+        if (_sandhi_is_body_header(sandhi_headers_name_at(src, i)) == 0) {
+            if (vec_push_a(a, out, vec_get(src, i)) < 0) { return false; }
+        }
+        i = i + 1;
+    }
+    store64(out_cell, out);
+    return true;
+}
+
 # The headers for a redirect's next hop, from the current hop's `h`: the
 # cred-bearing ones are stripped when `next` leaves `u`'s authority. The hop's
 # credential digest is recomputed into `ctx` from what it will send, so its
@@ -1737,7 +1794,9 @@ fn _sandhi_hop_init_a(a, hop, method, url, headers, body, body_len, max_hops, ct
 # 1.14.2 so does a Location that resolves but does not fit
 # (`_sandhi_resolve_location_oom`).
 #
-# 1.15.0 — one function. The three followers each had a copy of this.
+# 1.15.0 — one function. The three followers each had a copy of this. With the
+# caller's word a POST after 301 and 302 goes on as a GET
+# (`sandhi_http_options_post_redirect_get`).
 fn _sandhi_hop_next_a(a, hop, status, rh): i64 {
     if (load64(hop + _SANDHI_HOP_LEFT) <= 0 || _sandhi_is_redirect(status) == 0) { return 0; }
     if (rh == 0) { return 0; }
@@ -1754,9 +1813,18 @@ fn _sandhi_hop_next_a(a, hop, status, rh): i64 {
     if (_sandhi_http_hop_headers_ok_a(a, load64(hop + _SANDHI_HOP_CTX), u, next, h, &h) == 0) {
         return 0 - SANDHI_ERR_INTERNAL;
     }
+    var was = load64(hop + _SANDHI_HOP_METHOD);
+    var m = _sandhi_redirect_method(status, was);
+    var opts = load64(hop + _SANDHI_HOP_OPTS);
+    if (opts != 0 && load64(opts + SANDHI_HTTP_OPT_OFF_POST_GET) == 1) {
+        if ((status == 301 || status == 302) && streq(was, "POST") == 1) { m = "GET"; }
+        if (streq(was, m) != 1 && _sandhi_strip_body_headers_ok_a(a, h, &h) == 0) {
+            return 0 - SANDHI_ERR_INTERNAL;
+        }
+    }
     store64(hop + _SANDHI_HOP_HEADERS, h);
-    store64(hop + _SANDHI_HOP_METHOD, _sandhi_redirect_method(status, load64(hop + _SANDHI_HOP_METHOD)));
-    if (status == 303) {
+    store64(hop + _SANDHI_HOP_METHOD, m);
+    if (streq(was, m) != 1 || status == 303) {
         store64(hop + _SANDHI_HOP_BODY, 0);
         store64(hop + _SANDHI_HOP_BODY_LEN, 0);
     }

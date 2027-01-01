@@ -16,11 +16,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   result, and never lets a body unpack to more than `max_bytes`. Without it nothing changes: a packed body comes as it came. It
   is for the buffered verbs, `_auto` and `_retry` among them, not for streams and downloads. The guide *Getting started* has an
   example with sankoch, and says that `max_response_bytes` counts the packed bytes.
+- **http: `sandhi_http_options_post_redirect_get(opts, 1)`: a POST that is answered with 301 or 302 goes on as a GET**, as in
+  browsers and curl (filed by voyager). It goes without the body, and without the headers that were about it; those stay behind
+  after a 303 too then. The default stays what it was, a POST again with its body: a program that talks to an API sees no change.
 
 ### Changed
 
 - **Struct sizes:** `SANDHI_RESP_STRUCT_SIZE` 56 → 64, `SANDHI_STREAM_RESULT_SIZE` 56 → 64, `SANDHI_DOWNLOAD_RESULT_SIZE` 32 → 64,
-  `SANDHI_HTTP_OPT_STRUCT_SIZE` 96 → 120, `SANDHI_REQCTX_SIZE` 80 → 88.
+  `SANDHI_HTTP_OPT_STRUCT_SIZE` 96 → 128, `SANDHI_REQCTX_SIZE` 80 → 88.
 - A response, and a download's result, keep a copy of the URL in the request's allocator. When it does not fit, the request is
   `SANDHI_ERR_INTERNAL` and nothing is sent.
 - The buffered verbs, the `_auto` verbs and the download follow redirects by one rule in the source. They had a copy each.
