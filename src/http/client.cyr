@@ -481,6 +481,14 @@ fn _sandhi_conn_set_rw_ms(conn, read_ms, write_ms): i64 {
     return 0;
 }
 
+# The response for an open on `ctx` that failed with `kind`, in `a`, with the reason that the
+# open left there when it was the TLS layer's.
+fn _sandhi_resp_open_err_a(a, kind, ctx): i64 {
+    var r = _sandhi_resp_err_a(a, kind);
+    if (kind != SANDHI_ERR_TLS) { return r; }
+    return _sandhi_resp_set_tls(r, _sandhi_reqctx_tls_why(ctx));
+}
+
 # Keep this function compact — Cyrius 5.6.22 aliases locals on crowded
 # frames. Everything meaningful lives in helpers. 1.2.0 added the `_a`
 # variant that threads `a` through every per-request alloc:
@@ -568,7 +576,7 @@ fn _sandhi_http_do_impl_a(a, method, url, user_headers, body, body_len, max_byte
             var oe[8];
             conn = _sandhi_http_open_a(a, u, method, req, connect_ms, read_ms, write_ms,
               deadline_ms, has_policy, ctx, &oe);
-            if (conn == 0) { return _sandhi_resp_err_a(a, load64(&oe)); }
+            if (conn == 0) { return _sandhi_resp_open_err_a(a, load64(&oe), ctx); }
         }
         sandhi_prof_capture(SANDHI_PROF_PHASE_CONN_OPEN_END);
         store64(&again, 0);
@@ -610,9 +618,13 @@ fn _sandhi_http_do_impl(method, url, user_headers, body, body_len, max_bytes,
 # with none `read_ms` / `write_ms`, ended it, and TLS only when the TLS layer
 # refused (`_sandhi_conn_hs_err`). Every failed handshake was TLS, which the
 # _retry verbs do not retry (R9-CLIENT-1).
+#
+# 1.15.0 — where the TLS layer refused, its reason is in the context
+# (`_sandhi_reqctx_tls_why`).
 fn _sandhi_http_open_a(a, u, method, req, connect_ms, read_ms, write_ms,
   deadline_ms, has_policy, ctx, err_cell): i64 {
     store64(err_cell, SANDHI_ERR_CONNECT);
+    if (ctx != 0) { _sandhi_tls_why_clear(_sandhi_reqctx_tls_why(ctx)); }
     var use_tls = 0;
     if (sandhi_url_scheme(u) == SANDHI_URL_HTTPS) { use_tls = 1; }
     var port = sandhi_url_port(u);
@@ -925,12 +937,16 @@ fn _sandhi_http_exchange_a(a, conn, req, body, body_len, max_bytes,
     var x[64];
     var nread = _sandhi_http_exchange_io_a(a, conn, req, body, body_len, max_bytes,
       read_ms, write_ms, deadline_ms, &x, ctx);
+    var why[24];
+    _sandhi_conn_tls_why(conn, nread == 0 - _SANDHI_RECV_TLS, &why);
     sandhi_conn_close(conn);
-    if (nread < 0) { return _sandhi_http_exchange_err_a(a, nread, &x, max_bytes); }
-    if (load64(&x + _SANDHI_XCHG_OFF_GOT) == 0) { return _sandhi_resp_err_a(a, SANDHI_ERR_CONNECT); }
+    if (nread < 0) { return _sandhi_resp_set_tls(_sandhi_http_exchange_err_a(a, nread, &x, max_bytes), &why); }
+    if (load64(&x + _SANDHI_XCHG_OFF_GOT) == 0) {
+        return _sandhi_resp_set_tls(_sandhi_resp_err_a(a, SANDHI_ERR_CONNECT), &why);
+    }
     sandhi_prof_record_recv(load64(&x + _SANDHI_XCHG_OFF_CAP), nread);
-    return _sandhi_http_response_parse_nb_a(a, load64(&x + _SANDHI_XCHG_OFF_BUF), nread,
-      _sandhi_req_is_head(str_data(req)));
+    return _sandhi_resp_set_tls(_sandhi_http_response_parse_nb_a(a, load64(&x + _SANDHI_XCHG_OFF_BUF), nread,
+        _sandhi_req_is_head(str_data(req))), &why);
 }
 
 fn _sandhi_http_exchange(conn, req, body, body_len, max_bytes, deadline_ms): i64 {
@@ -981,6 +997,8 @@ fn _sandhi_http_exchange_keepalive_rc_a(a, conn, req, body, body_len, max_bytes,
     var x[64];
     var nread = _sandhi_http_exchange_io_a(a, conn, req, body, body_len, max_bytes,
       read_ms, write_ms, deadline_ms, &x, ctx);
+    var why[24];
+    _sandhi_conn_tls_why(conn, nread == 0 - _SANDHI_RECV_TLS, &why);
     if (nread < 0 || load64(&x + _SANDHI_XCHG_OFF_GOT) == 0) {
         # The cap or a truncation leaves the socket mid-response, not at a
         # message boundary, so the conn is closed rather than returned.
@@ -994,7 +1012,7 @@ fn _sandhi_http_exchange_keepalive_rc_a(a, conn, req, body, body_len, max_bytes,
         if (nread < 0) { er = _sandhi_http_exchange_err_a(a, nread, &x, max_bytes); }
         else { er = _sandhi_resp_err_a(a, SANDHI_ERR_CONNECT); }
         if (_sandhi_pool_failed_reused(reused, nread, got) == 1) { _sandhi_resp_set_reused(er); }
-        return er;
+        return _sandhi_resp_set_tls(er, &why);
     }
     sandhi_prof_record_recv(load64(&x + _SANDHI_XCHG_OFF_CAP), nread);
     var must_close = load64(&x + _SANDHI_XCHG_OFF_CLOSE);
@@ -1002,7 +1020,7 @@ fn _sandhi_http_exchange_keepalive_rc_a(a, conn, req, body, body_len, max_bytes,
       _sandhi_req_is_head(str_data(req)));
     if (sandhi_http_err_kind(resp) != SANDHI_OK) { must_close = 1; }
     _sandhi_pool_settle(pool, host, port, use_tls, conn, sandhi_http_status(resp), must_close);
-    return resp;
+    return _sandhi_resp_set_tls(resp, &why);
 }
 
 fn _sandhi_http_exchange_keepalive(conn, req, body, body_len, max_bytes,

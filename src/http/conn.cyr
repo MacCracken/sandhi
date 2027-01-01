@@ -35,9 +35,10 @@ enum SandhiConnOff {
     SANDHI_CONN_OFF_OWNER       = 40;
     SANDHI_CONN_OFF_OWNER_CHECK = 48;
     SANDHI_CONN_OFF_LAST_USED   = 56;
+    SANDHI_CONN_OFF_TLS_VERSION = 64;   # 1.15.0, sandhi_conn_tls_version
 }
 
-var SANDHI_CONN_STRUCT_SIZE = 64;
+var SANDHI_CONN_STRUCT_SIZE = 72;
 
 # ---------------------------------------------------------------
 # Connection memory (1.14.0)
@@ -329,6 +330,7 @@ fn _sandhi_conn_init(conn, kind, fd, tls_ctx, alpn, ed_status, owner): i64 {
     store64(conn + SANDHI_CONN_OFF_OWNER, owner);
     store64(conn + SANDHI_CONN_OFF_OWNER_CHECK, owner ^ _SANDHI_CONN_OWN_MAGIC);
     store64(conn + SANDHI_CONN_OFF_LAST_USED, 0);
+    store64(conn + SANDHI_CONN_OFF_TLS_VERSION, 0);
     return conn;
 }
 
@@ -783,9 +785,10 @@ enum SandhiReqCtxOff {
     SANDHI_REQCTX_OFF_ALPN_LIST   = 64;
     SANDHI_REQCTX_OFF_SSE_STOP    = 72;
     SANDHI_REQCTX_OFF_OPTS        = 80;
+    SANDHI_REQCTX_OFF_TLS_WHY     = 88;
 }
 
-var SANDHI_REQCTX_SIZE = 88;
+var SANDHI_REQCTX_SIZE = 112;
 
 # A zeroed per-call request context from `a` (no 0-RTT, no credential
 # digest, no policy, no hook armed, open-error OK, http/1.1-only ALPN),
@@ -914,6 +917,54 @@ fn _sandhi_reqctx_opts(ctx): i64 {
     return load64(ctx + SANDHI_REQCTX_OFF_OPTS);
 }
 
+# --- Why a TLS connection failed, and the version it spoke (1.15.0) ---
+#
+# Three words, in this order in every cell that holds them: the TLS_ERR_* of lib/tls.cyr that
+# ended it, or 0; the number of the alert the peer sent, or 0; the version, as
+# `sandhi_conn_tls_version`. A response, a stream's and a download's result keep them at one
+# offset (response.cyr).
+const _SANDHI_TLS_WHY_ERR     = 0;
+const _SANDHI_TLS_WHY_ALERT   = 8;
+const _SANDHI_TLS_WHY_VERSION = 16;
+const _SANDHI_TLS_WHY_SIZE    = 24;
+
+# The versions as the wire has them. lib/tls.cyr names them only where its native client is.
+const _SANDHI_TLS_1_2 = 0x0303;
+const _SANDHI_TLS_1_3 = 0x0304;
+
+# Clear the cell `why`.
+fn _sandhi_tls_why_clear(why): i64 {
+    store64(why + _SANDHI_TLS_WHY_ERR, 0);
+    store64(why + _SANDHI_TLS_WHY_ALERT, 0);
+    store64(why + _SANDHI_TLS_WHY_VERSION, 0);
+    return 0;
+}
+
+# What the TLS layer recorded on the failed `tls_ctx`, into the cell `why`: asked before the
+# ctx is closed (cyrius 6.8.8's `tls_get_last_error` and `tls_get_peer_alert`, on both backends).
+fn _sandhi_tls_why_ctx(tls_ctx, why): i64 {
+    store64(why + _SANDHI_TLS_WHY_ERR, tls_get_last_error(tls_ctx));
+    store64(why + _SANDHI_TLS_WHY_ALERT, tls_get_peer_alert(tls_ctx));
+    return 0;
+}
+
+# The cell `why` for a request on `conn`, which is asked before it is closed or pooled: its
+# version, and with `failed` 1 (the TLS layer refused) the reason. All 0 on a plaintext conn.
+fn _sandhi_conn_tls_why(conn, failed, why): i64 {
+    _sandhi_tls_why_clear(why);
+    if (conn == 0 || sandhi_conn_kind(conn) != SANDHI_CONN_TLS) { return 0; }
+    store64(why + _SANDHI_TLS_WHY_VERSION, sandhi_conn_tls_version(conn));
+    if (failed == 1 && sandhi_conn_tls_ctx(conn) != 0) { _sandhi_tls_why_ctx(sandhi_conn_tls_ctx(conn), why); }
+    return 0;
+}
+
+# The cell of the request context, or 0 when there is none: an open that the TLS layer refused
+# leaves its reason there.
+fn _sandhi_reqctx_tls_why(ctx): i64 {
+    if (ctx == 0) { return 0; }
+    return ctx + SANDHI_REQCTX_OFF_TLS_WHY;
+}
+
 # The open's whole-request deadline (clock_now_ms scale; 0 = none), which
 # bounds its TLS handshake (1.14.1). A ctx == 0 open has none.
 fn _sandhi_reqctx_deadline(ctx): i64 {
@@ -982,6 +1033,17 @@ fn _sandhi_reqctx_new_seeded_a(a, seed): i64 {
 fn sandhi_conn_kind(c): i64 { return load64(c + SANDHI_CONN_OFF_KIND); }
 fn sandhi_conn_fd(c): i64 { return load64(c + SANDHI_CONN_OFF_FD); }
 fn sandhi_conn_tls_ctx(c): i64 { return load64(c + SANDHI_CONN_OFF_TLS_CTX); }
+
+# The TLS version of `c` as the wire has it: 0x0304 for 1.3, 0x0303 for 1.2
+# (`TLS_VERSION_1_3`, `TLS_VERSION_1_2` of lib/tls_native.cyr). 0 for a plaintext conn, for one
+# that was not opened by sandhi, and on the deprecated libssl backend, which does not tell.
+# 1.15.0
+fn sandhi_conn_tls_version(c): i64 {
+    if (c == 0 || sandhi_conn_kind(c) != SANDHI_CONN_TLS) { return 0; }
+    var v = load64(c + SANDHI_CONN_OFF_TLS_VERSION);
+    if (v != _SANDHI_TLS_1_2 && v != _SANDHI_TLS_1_3) { return 0; }
+    return v;
+}
 
 # 1.3.2 — 0-RTT acceptance status. Returns one of:
 #   TLS_EARLY_DATA_NOT_SENT (0) — no 0-RTT attempted, OR conn is
@@ -1294,6 +1356,7 @@ fn _sandhi_conn_finalize_tls_kept(fd, sni_host, read_ms, early_data, early_data_
     }
     if (tls_connect_complete(tls_ctx) != 1) {
         var he = _sandhi_conn_hs_err(tls_ctx, backend);
+        if (ctx != 0 && he == SANDHI_CONN_OPEN_TLS) { _sandhi_tls_why_ctx(tls_ctx, _sandhi_reqctx_tls_why(ctx)); }
         return _sandhi_conn_finalize_fail(fd, tls_ctx, rec, ctx, he);
     }
     if (hs_dl > 0) { tls_set_deadline(tls_ctx, 0); }
@@ -1318,7 +1381,10 @@ fn _sandhi_conn_finalize_tls_kept(fd, sni_host, read_ms, early_data, early_data_
     if (conn == 0) {
         return _sandhi_conn_finalize_fail(fd, tls_ctx, rec, ctx, SANDHI_CONN_OPEN_TLS);
     }
-    return _sandhi_conn_init(conn, SANDHI_CONN_TLS, fd, tls_ctx, alpn_data, early_data_status, rec);
+    _sandhi_conn_init(conn, SANDHI_CONN_TLS, fd, tls_ctx, alpn_data, early_data_status, rec);
+    # The version is that of the offer: a native client offers one alone. 1.15.0
+    if (backend == TLS_BACKEND_NATIVE) { store64(conn + SANDHI_CONN_OFF_TLS_VERSION, _SANDHI_TLS_1_3); }
+    return conn;
 }
 
 # A failed TLS finalize: close what was opened, give the arena back, record
@@ -1334,8 +1400,8 @@ fn _sandhi_conn_finalize_fail(fd, tls_ctx, rec, ctx, err): i64 {
 # The open error of a TLS handshake that failed on `tls_ctx`, read before the
 # ctx is closed. `backend` is the TLS backend the ctx was built on. 1.14.1
 #
-# A failed native handshake is final, and every later tls_read answers with
-# the failure it recorded, without touching the socket:
+# What the failed handshake recorded (`tls_get_last_error`; through 1.14.16 a read
+# under a deadline in the past, which answered with it):
 #   TLS_ERR_IO       its socket failed, the peer closed or reset it: CONNECT;
 #   TLS_ERR_TIMEOUT  the deadline, or an expired SO_RCVTIMEO or SO_SNDTIMEO
 #                    (apart from TLS_ERR_IO since cyrius 6.7.21): TIMEOUT;
@@ -1353,7 +1419,7 @@ fn _sandhi_conn_finalize_fail(fd, tls_ctx, rec, ctx, err): i64 {
 fn _sandhi_conn_hs_err(tls_ctx, backend): i64 {
     #ifndef CYRIUS_TLS_LIBSSL
     if (backend == TLS_BACKEND_NATIVE) {
-        var code = _sandhi_conn_tls_recorded(tls_ctx);
+        var code = tls_get_last_error(tls_ctx);
         if (code == TLS_ERR_TIMEOUT) { return SANDHI_CONN_OPEN_TIMEOUT; }
         if (code == TLS_ERR_IO) { return SANDHI_CONN_OPEN_CONNECT; }
     }
@@ -1361,18 +1427,9 @@ fn _sandhi_conn_hs_err(tls_ctx, backend): i64 {
     return SANDHI_CONN_OPEN_TLS;
 }
 
-# The failure the TLS layer recorded on the failed native `tls_ctx`, which
-# answers every later read with it: read after a deadline in the past is set,
-# so the read cannot wait on the socket. Not for a libssl ctx. 1.14.1
-fn _sandhi_conn_tls_recorded(tls_ctx): i64 {
-    tls_set_deadline(tls_ctx, 1);
-    var b[8];
-    return tls_read(tls_ctx, &b, 1);
-}
-
 # 1 when a read on `conn` failed because the TLS layer refused (1.14.1): on a
 # TLS conn of the native backend, what its failed ctx recorded
-# (`_sandhi_conn_tls_recorded`) is anything but its socket's failure
+# (`_sandhi_conn_tls_code`) is anything but its socket's failure
 # (TLS_ERR_IO) and the deadline (TLS_ERR_TIMEOUT), as for a failed handshake
 # (`_sandhi_conn_hs_err`): the peer's alert; a record or message that breaks
 # TLS (BAD_RECORD, DECRYPT, PROTOCOL, RECORD_OVERFLOW, BAD_HANDSHAKE); the TLS
@@ -1406,19 +1463,17 @@ fn _sandhi_conn_tls_held(conn): bool {
 }
 
 # The failure the TLS layer recorded on `conn` after one of its reads or writes
-# failed (`_sandhi_conn_tls_recorded`; every negative native read or write fails
+# failed (`tls_get_last_error`; every negative native read or write fails
 # the ctx with a sticky code), or 0: on a plaintext conn, and on the deprecated
-# libssl backend, whose failures are not asked. Only after a failure: on a sound
-# ctx the probe read would take a byte of plaintext the TLS layer holds. 1.14.5
+# libssl backend, whose failures are not asked. 1.14.5; through 1.14.16 a probe
+# read asked for it.
 fn _sandhi_conn_tls_code(conn): i64 {
     var code = 0;
     #ifndef CYRIUS_TLS_LIBSSL
     var tc = 0;
     if (conn != 0 && sandhi_conn_kind(conn) == SANDHI_CONN_TLS) { tc = sandhi_conn_tls_ctx(conn); }
     if (tc != 0 && tls_get_backend() == TLS_BACKEND_NATIVE) {
-        code = _sandhi_conn_tls_recorded(tc);
-        tls_set_deadline(tc, 0);
-        if (code > 0) { code = 0; }
+        code = tls_get_last_error(tc);
     }
     #endif
     return code;

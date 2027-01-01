@@ -368,6 +368,9 @@ fn _sandhi_h2_exchange_ex_a(a, h2c, method, url, user_headers, body, body_len, t
     store64(h2c + SANDHI_H2_CONN_OFF_EXCH_READ_MS, 0);
     store64(h2c + SANDHI_H2_CONN_OFF_EXCH_WRITE_MS, 0);
     store64(h2c + SANDHI_H2_CONN_OFF_EXCH_DEADLINE, 0);
+    var why[24];
+    _sandhi_conn_tls_why(sandhi_h2_conn_underlying(h2c), sandhi_http_err_kind(r) == SANDHI_ERR_TLS, &why);
+    _sandhi_resp_set_tls(r, &why);
     var doomed = 0;
     if (retire == 1) { doomed = _sandhi_h2_conn_detach_locked(h2c); }
     else { _h2_conn_touch(h2c); }
@@ -481,7 +484,8 @@ fn _sandhi_http_try_h2_promote_a(a, url, opts, host, port, pool, seed): i64 {
 # The promotion under the request's deadline `dl` (clock_now_ms(); 0 =
 # none). The h2 conn to use, or 0, with the SANDHI_ERR_* kind of a failed
 # open or handshake at `err_cell` (SANDHI_OK when the server chose
-# HTTP/1.1, or the conn could not be pooled).
+# HTTP/1.1, or the conn could not be pooled), and the TLS layer's reason in
+# `seed`'s context (1.15.0).
 #
 # 1.10.7 — a context of its own (no hook armed), so this open never picks
 # up a policy hook another thread armed and then pools the result.
@@ -511,6 +515,7 @@ fn _h2_promote_dl_a(a, u, method, opts, host, port, pool, seed, dl, err_cell): i
       read_ms, write_ms, dl, 0, rc, &oe);
     if (conn == 0) {
         store64(err_cell, load64(&oe));
+        if (seed != 0) { memcpy(_sandhi_reqctx_tls_why(seed), _sandhi_reqctx_tls_why(rc), _SANDHI_TLS_WHY_SIZE); }
         return 0;
     }
     if (sandhi_conn_alpn_is_h2(conn) == 0) {
@@ -522,6 +527,7 @@ fn _h2_promote_dl_a(a, u, method, opts, host, port, pool, seed, dl, err_cell): i
     var he[8];
     var hs = _h2_conn_handshake_a(a, conn, read_ms, write_ms, dl, &he);
     if (hs == 0) {
+        if (seed != 0) { _sandhi_conn_tls_why(conn, load64(&he) == SANDHI_ERR_TLS, _sandhi_reqctx_tls_why(seed)); }
         sandhi_conn_close(conn);
         store64(err_cell, load64(&he));
         return 0;
@@ -694,7 +700,7 @@ fn _sandhi_http_auto_once_a(a, method, url, user_headers, body, body_len, opts, 
                         # 10 s (R13-CROSS-1). 1.14.5 — and so is a TLS refusal on the
                         # native backend (`_h2_promote_final`).
                         if (h2c == 0 && _h2_promote_final(load64(&pe)) == 1) {
-                            return _sandhi_resp_err_a(a, load64(&pe));
+                            return _sandhi_resp_open_err_a(a, load64(&pe), seed);
                         }
                     }
                     if (h2c == 0) { break; }

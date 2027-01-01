@@ -27,13 +27,15 @@
 #     return <0  to abort with an I/O error (err_kind = INTERNAL)
 #   `buf` is lent to the sink: valid until it returns.
 #
-# Result struct (64 bytes; 32 through 1.14.16):
+# Result struct (88 bytes; 32 through 1.14.16):
 #   +0   http_status     (int — final-hop status; 0 if no status seen)
 #   +8   bytes_written    (int — body bytes delivered to the sink)
 #   +16  err_kind         (int — SandhiErrorKind on failure, 0 on clean)
 #   +24  stopped_by_cb    (int — 1 if sink returned 0, else 0)
 #   +32  0, +40  0, +48  0  (unused)
 #   +56  url              (cstr — `sandhi_http_url`, at a response's offset)
+#   +64  tls_error, +72 tls_alert, +80 tls_version  (`sandhi_http_tls_error`
+#                          and its kin, at a response's offsets)
 #
 # Only a 2xx final response streams to the sink. A non-2xx final (a 4xx,
 # or an unfollowable 3xx) returns its status with err_kind=REMOTE and
@@ -67,7 +69,7 @@ enum SandhiDownloadOff {
     SANDHI_DL_OFF_STOPPED = 24;
 }
 
-var SANDHI_DOWNLOAD_RESULT_SIZE = 64;
+var SANDHI_DOWNLOAD_RESULT_SIZE = 88;
 const _SANDHI_DL_READ_CHUNK = 16384;
 const _SANDHI_DL_WORK_CAP   = 262144;
 
@@ -83,6 +85,7 @@ const _SANDHI_DL_WORK_CAP   = 262144;
 #   +40  clen        (declared Content-Length, or -1 when none was)
 #   +48  err         (SandhiErrorKind when conn == 0)
 #   +56  deadline    (the hop's total_ms deadline in ms, 0 = none)
+#   +64  tls_why     (conn.cyr's three words of a hop that failed)
 enum SandhiDlHopOff {
     SANDHI_DL_HOP_CONN     = 0;
     SANDHI_DL_HOP_STATUS   = 8;
@@ -92,8 +95,9 @@ enum SandhiDlHopOff {
     SANDHI_DL_HOP_CLEN     = 40;
     SANDHI_DL_HOP_ERR      = 48;
     SANDHI_DL_HOP_DEADLINE = 56;
+    SANDHI_DL_HOP_TLS_WHY  = 64;
 }
-const _SANDHI_DL_HOP_SIZE = 64;
+const _SANDHI_DL_HOP_SIZE = 88;
 
 # ----------------------------------------------------------------
 # Result struct
@@ -110,6 +114,7 @@ fn _sandhi_dl_result_a(a, status, bytes, err, stopped): i64 {
     store64(r + 40, 0);
     store64(r + SANDHI_RESP_OFF_ERR_REUSED, 0);
     store64(r + SANDHI_RESP_OFF_URL, 0);
+    _sandhi_tls_why_clear(r + SANDHI_RESP_OFF_TLS_ERROR);
     return r;
 }
 
@@ -193,9 +198,13 @@ fn _sandhi_dl_open_drain_a(a, url, headers, opts): i64 {
     # TLS policy — the same pre/post-open bracketing as the stream path.
     # A pinned host is enforced fail-closed; a pinned host that 30x's
     # cross-authority fails closed on the next hop's SPKI (safe default).
-    var oe[8];
+    var oe[32];
     var conn = _sandhi_stream_open_a(a, u, "GET", req, headers, opts, deadline_ms, &oe);
-    if (conn == 0) { store64(hop + SANDHI_DL_HOP_ERR, load64(&oe)); return hop; }
+    if (conn == 0) {
+        store64(hop + SANDHI_DL_HOP_ERR, load64(&oe));
+        memcpy(hop + SANDHI_DL_HOP_TLS_WHY, &oe + 8, _SANDHI_TLS_WHY_SIZE);
+        return hop;
+    }
 
     var req_data = str_data(req);
     # 1.14.0 — the write and the header reads are bounded by the deadline.
@@ -209,8 +218,9 @@ fn _sandhi_dl_open_drain_a(a, url, headers, opts): i64 {
         return hop;
     }
     if (sw < 0) {
-        sandhi_conn_close(conn);
         store64(hop + SANDHI_DL_HOP_ERR, _sandhi_conn_recv_err_kind(sw));
+        _sandhi_conn_tls_why(conn, load64(hop + SANDHI_DL_HOP_ERR) == SANDHI_ERR_TLS, hop + SANDHI_DL_HOP_TLS_WHY);
+        sandhi_conn_close(conn);
         return hop;
     }
 
@@ -249,8 +259,9 @@ fn _sandhi_dl_drain_headers_dl_a(a, hop, conn, read_ms, deadline_ms): i64 {
     else { status = he; }
     if (status < 0) {
         _sandhi_sb_free(buf);
-        sandhi_conn_close(conn);
         store64(hop + SANDHI_DL_HOP_ERR, 0 - status);
+        _sandhi_conn_tls_why(conn, 0 - status == SANDHI_ERR_TLS, hop + SANDHI_DL_HOP_TLS_WHY);
+        sandhi_conn_close(conn);
         return hop;
     }
     # The bytes past the head stay in the buffer: the start of the body.
@@ -485,20 +496,22 @@ fn sandhi_http_download_sink_headers_a(a, url, cb, ctx, headers, opts): i64 {
         var conn = load64(hop + SANDHI_DL_HOP_CONN);
         if (conn == 0) {
             store64(res + SANDHI_DL_OFF_ERR, load64(hop + SANDHI_DL_HOP_ERR));
-            return res;
+            return _sandhi_resp_set_tls(res, hop + SANDHI_DL_HOP_TLS_WHY);
         }
         var status = load64(hop + SANDHI_DL_HOP_STATUS);
         var v = _sandhi_hop_next_a(a, &nx, status, load64(hop + SANDHI_DL_HOP_HEADERS));
         var out = 0;
         if (v == 0) { out = _sandhi_dl_stream_body_a(a, hop, cb, ctx, opts); }
+        var why[24];
+        _sandhi_conn_tls_why(conn, v == 0 && sandhi_download_err(out) == SANDHI_ERR_TLS, &why);
         sandhi_conn_close(conn);
         _sandhi_dl_hop_release(hop);
-        if (v == 0) { return _sandhi_resp_set_url(out, u); }
+        if (v == 0) { return _sandhi_resp_set_tls(_sandhi_resp_set_url(out, u), &why); }
         # A refused redirect writes nothing either: its status with the reason.
         if (v < 0) {
             store64(res + SANDHI_DL_OFF_STATUS, status);
             store64(res + SANDHI_DL_OFF_ERR, 0 - v);
-            return res;
+            return _sandhi_resp_set_tls(res, &why);
         }
     }
     return 0;

@@ -207,6 +207,13 @@ fn _ck_wait(what, fd): i64 {
         var answer = alloc(4194304);
         return _sandhi_send_within(fd, answer, 4194304, 300) == 0 - _SANDHI_EAGAIN;
     }
+    if (what == 15) {                                        # a server's certificate has dates, and there is no today
+        var so = sandhi_http_options_new();
+        sandhi_http_options_read_ms(so, 2000);
+        sandhi_http_options_tls_policy(so, sandhi_tls_policy_new_trust_store("programs/_tls_fixtures/cert.pem"));
+        var sr = sandhi_http_get_opts("https://127.0.0.1:24790/", 0, so);
+        return sandhi_http_err_kind(sr) == SANDHI_ERR_TLS && sandhi_http_tls_error(sr) == TLS_ERR_CLOCK;
+    }
     return 0;
 }
 
@@ -395,6 +402,39 @@ fn test_public_paths_without_a_clock() {
     assert(ms >= 0 && ms < 2000, "no clock: a stream whose server goes silent gets its idle turns and ends as TIMEOUT");
     return 0;
 }
+
+# 1.15.0: a TLS request says that the clock is what it lacks (`sandhi_http_tls_error`), which a machine that has
+# just booted may be told. The server is a process of its own, whose clock works.
+fn test_tls_without_a_clock() {
+    var cert = alloc(8192);
+    var key = alloc(8192);
+    var cn = file_read_all("programs/_tls_fixtures/cert.der", cert, 8192);
+    var kn = file_read_all("programs/_tls_fixtures/key.pem", key, 8192);
+    var lt, lfd = tcp_socket();
+    if (cn <= 0 || kn <= 0 || tls_available() == 0 || is_err_result(lt) == 1) {
+        assert_skip("no clock: TLS, the fixture or loopback unavailable");
+        return 0;
+    }
+    sock_reuse(lfd);
+    if (is_err_result(sock_bind(lfd, INADDR_LOOPBACK(), 24790)) == 1 || is_err_result(sock_listen(lfd, 4)) == 1) {
+        assert_skip("no clock: port 24790 is taken");
+        sock_close(lfd);
+        return 0;
+    }
+    var pid = sys_fork();
+    if (pid == 0) {
+        var at, c = sock_accept(lfd);
+        if (is_err_result(at) == 0) { tls_accept(c, cert, cn, key, kn); }
+        sys_exit(0);
+    }
+    var ms = _ck_run(15, 0);
+    assert(ms >= 0 && ms < 2000, "no clock: a TLS request fails as TLS_ERR_CLOCK");
+    sys_kill(pid, 9);
+    var st[8];
+    sys_waitpid(pid, &st, 0);
+    sock_close(lfd);
+    return 0;
+}
 #endif
 
 fn main() {
@@ -410,6 +450,8 @@ fn main() {
     test_pool_close_without_a_clock();
     test_group("clock/11413/public");
     test_public_paths_without_a_clock();
+    test_group("clock/1150/tls");
+    test_tls_without_a_clock();
     #else
     assert_skip("only Linux can refuse a process its clock");
     #endif

@@ -115,6 +115,31 @@ sandhi_http_options_tls_policy(opts, pinned_policy);
 var r = sandhi_http_get_opts(url, 0, opts);
 ```
 
+## Why a connection failed, and the version it spoke
+
+`SANDHI_ERR_TLS` says that the TLS layer refused. Three calls say more (since 1.15.0). They
+answer for a response, a stream's result and a download's result:
+
+- `sandhi_http_tls_error(r)` is the `TLS_ERR_*` of `lib/tls.cyr` that ended the connection.
+- `sandhi_http_tls_alert(r)` is the number of the alert that the server sent, when it was one.
+- `sandhi_http_tls_version(r)` is `0x0304` for TLS 1.3 and `0x0303` for 1.2, and is there for an
+  answer too. `sandhi_conn_tls_version(conn)` is the same for a connection that you opened.
+
+| `tls_error` | `tls_alert` | What to tell a user |
+|---|---|---|
+| `TLS_ERR_CERT_INVALID` (-6) | 0 | nobody trusted has signed this site's certificate, or its dates are over |
+| `TLS_ERR_CERT_HOSTNAME_MISMATCH` (-7) | 0 | the certificate is for another name |
+| `TLS_ERR_ALERT` (-17) | 70 or 40 | the site speaks no TLS that we do: it may be too old |
+| `TLS_ERR_ALERT` (-17) | 116 | the site wants a client certificate |
+| `TLS_ERR_CLOCK` (-24) | 0 | this machine has no usable clock, so no certificate's dates can be judged |
+| 0 | 0 | sandhi refused it: a redirect from https to http, a pin that does not match, a policy that cannot be enforced |
+
+- A connection that was cut, or that ran out of time, is `SANDHI_ERR_CONNECT` or
+  `SANDHI_ERR_TIMEOUT`, and both calls are 0.
+- ⚠ An alert that comes before the handshake is over can be written by anyone on the way. It is
+  good for a message, and proves nothing.
+- On the deprecated libssl backend the version is 0, and a clock that cannot be read is `-6`.
+
 ## Applying to RPC (WebDriver / Appium / MCP)
 
 The RPC convenience verbs (`sandhi_wd_*`, `sandhi_ap_*`, `sandhi_rpc_mcp_*`) take

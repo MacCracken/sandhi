@@ -19,6 +19,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **http: `sandhi_http_options_post_redirect_get(opts, 1)`: a POST that is answered with 301 or 302 goes on as a GET**, as in
   browsers and curl (filed by voyager). It goes without the body, and without the headers that were about it; those stay behind
   after a 303 too then. The default stays what it was, a POST again with its body: a program that talks to an API sees no change.
+- **tls: why a TLS connection failed** (filed by voyager). `sandhi_http_tls_error(r)` is the stdlib's `TLS_ERR_*`: the certificate,
+  its name, the server's alert, the clock. `sandhi_http_tls_alert(r)` is the alert's number. Every one of these was
+  `SANDHI_ERR_TLS` and nothing else. A failure after the handshake has its reason too. They answer for a response, a stream's
+  result and a download's.
+- **tls: the version of a connection**: `sandhi_http_tls_version(r)` and `sandhi_conn_tls_version(conn)`, `0x0304` for TLS 1.3 and
+  `0x0303` for 1.2; 0 over http and on the deprecated libssl backend.
 
 ### Fixed
 
@@ -30,8 +36,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
-- **Struct sizes:** `SANDHI_RESP_STRUCT_SIZE` 56 → 64, `SANDHI_STREAM_RESULT_SIZE` 56 → 64, `SANDHI_DOWNLOAD_RESULT_SIZE` 32 → 64,
-  `SANDHI_HTTP_OPT_STRUCT_SIZE` 96 → 128, `SANDHI_REQCTX_SIZE` 80 → 88.
+- **Struct sizes:** `SANDHI_RESP_STRUCT_SIZE` 56 → 88, `SANDHI_STREAM_RESULT_SIZE` 56 → 88, `SANDHI_DOWNLOAD_RESULT_SIZE` 32 → 88,
+  `SANDHI_HTTP_OPT_STRUCT_SIZE` 96 → 128, `SANDHI_CONN_STRUCT_SIZE` 64 → 72, `SANDHI_REQCTX_SIZE` 80 → 112.
 - A response, and a download's result, keep a copy of the URL in the request's allocator. When it does not fit, the request is
   `SANDHI_ERR_INTERNAL` and nothing is sent.
 - The buffered verbs, the `_auto` verbs and the download follow redirects by one rule in the source. They had a copy each.

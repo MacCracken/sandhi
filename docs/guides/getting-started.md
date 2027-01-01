@@ -95,6 +95,9 @@ as is any read the TLS layer refuses, while a read whose connection fails is `CO
 deprecated libssl backend, a failed handshake is `TLS` unless `total_ms` ran out, and a
 refused read is `CONNECT`.)
 
+For `TLS`, `sandhi_http_tls_error(r)` says which it was (since 1.15.0): the certificate, its
+name, the server's alert, the clock. See [tls-policy.md](tls-policy.md#why-a-connection-failed-and-the-version-it-spoke).
+
 Call `sandhi_err_kind_name(kind)` to get a printable string ("OK", "CONNECT",
 "TIMEOUT", etc.).
 

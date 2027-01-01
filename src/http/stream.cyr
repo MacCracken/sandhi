@@ -20,7 +20,7 @@
 # stream with that status and SANDHI_ERR_REMOTE, the body unread (1.14.1,
 # as download has always done). Interim 1xx heads are skipped.
 #
-# Result struct (64 bytes; 56 through 1.14.16, 32 through 1.14.11):
+# Result struct (88 bytes; 56 through 1.14.16, 32 through 1.14.11):
 #   +0   http_status        (int — 0 if no status line ever seen)
 #   +8   events_dispatched  (int — how many events the callback got)
 #   +16  err_kind           (int — SandhiErrorKind on failure, 0 on clean)
@@ -28,6 +28,8 @@
 #   +32  0, +40  0          (unused)
 #   +48  err_reused         (int — `sandhi_http_err_reused`, at a response's offset)
 #   +56  0                  (a response's url, `sandhi_http_url`: a stream follows nothing)
+#   +64  tls_error, +72 tls_alert, +80 tls_version  (`sandhi_http_tls_error` and its kin,
+#                            at a response's offsets; 1.15.0)
 #
 # Kept under the Cyrius local-count threshold by delegating the
 # per-chunk work to helper fns.
@@ -39,7 +41,7 @@ enum SandhiStreamOff {
     SANDHI_STREAM_OFF_STOPPED = 24;
 }
 
-var SANDHI_STREAM_RESULT_SIZE = 64;
+var SANDHI_STREAM_RESULT_SIZE = 88;
 const _SANDHI_STREAM_READ_CHUNK = 16384;
 const _SANDHI_STREAM_BUF_CAP    = 262144;
 # The largest cap a stream takes (2^62); a larger one is held to it.
@@ -63,6 +65,7 @@ fn _sandhi_stream_result_a(a, status, events, err, stopped): i64 {
     store64(r + 40, 0);
     store64(r + SANDHI_RESP_OFF_ERR_REUSED, 0);
     store64(r + SANDHI_RESP_OFF_URL, 0);
+    _sandhi_tls_why_clear(r + SANDHI_RESP_OFF_TLS_ERROR);
     return r;
 }
 
@@ -645,7 +648,9 @@ fn _sandhi_stream_build_req_a(a, u, method, headers, body_len, keep): i64 {
 
 # Open the connection for a stream or a download through the client's own
 # open (`_sandhi_http_open_a`): the conn, or 0 with the SANDHI_ERR_* kind
-# at `err_cell`. `headers` key the TLS session by their credentials;
+# at `err_cell` and the TLS layer's reason (conn.cyr's three words; all 0
+# when it did not refuse) from `err_cell + 8` on: 32 bytes, the caller's.
+# `headers` key the TLS session by their credentials;
 # `opts` give the timeouts and the TLS policy, bracketed around the open
 # there. Shared by stream.cyr and download.cyr. 1.14.1
 #
@@ -656,6 +661,7 @@ fn _sandhi_stream_build_req_a(a, u, method, headers, body_len, keep): i64 {
 # until it closed, and the failure then read TLS, not TIMEOUT (S6-01, S3-02).
 fn _sandhi_stream_open_a(a, u, method, req, headers, opts, deadline_ms, err_cell): i64 {
     store64(err_cell, SANDHI_ERR_INTERNAL);
+    _sandhi_tls_why_clear(err_cell + 8);
     var rc = _sandhi_reqctx_new_a(a);
     if (rc == 0) { return 0; }
     store64(rc + SANDHI_REQCTX_OFF_CRED_DIGEST, _sandhi_compute_cred_digest(headers));
@@ -665,9 +671,13 @@ fn _sandhi_stream_open_a(a, u, method, req, headers, opts, deadline_ms, err_cell
         has_policy = 1;
         store64(rc + SANDHI_REQCTX_OFF_TLS_POLICY, policy);
     }
-    return _sandhi_http_open_a(a, u, method, req,
+    var conn = _sandhi_http_open_a(a, u, method, req,
       sandhi_http_options_get_connect_ms(opts), sandhi_http_options_get_read_ms(opts),
       sandhi_http_options_get_write_ms(opts), deadline_ms, has_policy, rc, err_cell);
+    if (conn == 0 && load64(err_cell) == SANDHI_ERR_TLS) {
+        memcpy(err_cell + 8, _sandhi_reqctx_tls_why(rc), _SANDHI_TLS_WHY_SIZE);
+    }
+    return conn;
 }
 
 # Opts-aware variant — honors `max_response_bytes` for the stream
@@ -728,13 +738,15 @@ fn _sandhi_stream_opts_mode_a(a, url, method, user_headers, body, body_len, cb, 
         _sandhi_conn_set_rw_ms(conn, sandhi_http_options_get_read_ms(opts), sandhi_http_options_get_write_ms(opts));
     }
     var cap = sandhi_http_options_bytes(opts);
-    var leg[72];
+    var leg[96];
     var got = 0;
     loop {
         if (conn == 0) {
-            var oe[8];
+            var oe[32];
             conn = _sandhi_stream_open_a(a, u, method, req, user_headers, opts, deadline_ms, &oe);
-            if (conn == 0) { return _sandhi_stream_result_a(a, 0, 0, load64(&oe), 0); }
+            if (conn == 0) {
+                return _sandhi_resp_set_tls(_sandhi_stream_result_a(a, 0, 0, load64(&oe), 0), &oe + 8);
+            }
         }
         _sandhi_stream_leg_a(a, conn, req, body, body_len, cb, ctx, cap, deadline_ms, opts, mode, keep, &leg);
         got = load64(&leg + _SANDHI_LEG_GOT);
@@ -773,7 +785,7 @@ fn _sandhi_stream_run_a(a, conn, req, body, body_len, cb, ctx, cap, deadline_ms,
 
 # The same in stream mode `mode` (`_sandhi_stream_opts_mode_a`). 1.14.1
 fn _sandhi_stream_run_mode_a(a, conn, req, body, body_len, cb, ctx, cap, deadline_ms, opts, mode): i64 {
-    var leg[72];
+    var leg[96];
     _sandhi_stream_leg_a(a, conn, req, body, body_len, cb, ctx, cap, deadline_ms, opts, mode, 0, &leg);
     sandhi_conn_close(conn);
     return _sandhi_stream_leg_result_a(a, &leg);
@@ -790,7 +802,8 @@ const _SANDHI_LEG_GOT     = 40;   # answer bytes read up to the end of its head
 const _SANDHI_LEG_IO      = 48;   # what the last read of the head, or a failed write, returned
 const _SANDHI_LEG_CLOSE   = 56;   # 1 when the conn must not carry another request
 const _SANDHI_LEG_HEAD    = 64;   # 1 when the request is a HEAD
-const _SANDHI_LEG_SIZE    = 72;
+const _SANDHI_LEG_TLS_WHY = 72;   # conn.cyr's three words
+const _SANDHI_LEG_SIZE    = 96;
 
 # A new leg in the cell `leg`: nothing written or read, the conn to be closed.
 fn _sandhi_stream_leg_init(leg): i64 {
@@ -804,8 +817,9 @@ fn _sandhi_stream_leg_init(leg): i64 {
 
 # The stream result of the leg in `leg`, in `a`.
 fn _sandhi_stream_leg_result_a(a, leg): i64 {
-    return _sandhi_stream_result_a(a, load64(leg + _SANDHI_LEG_STATUS), load64(leg + _SANDHI_LEG_EVENTS),
-      load64(leg + _SANDHI_LEG_ERR), load64(leg + _SANDHI_LEG_STOPPED));
+    return _sandhi_resp_set_tls(_sandhi_stream_result_a(a, load64(leg + _SANDHI_LEG_STATUS),
+        load64(leg + _SANDHI_LEG_EVENTS), load64(leg + _SANDHI_LEG_ERR), load64(leg + _SANDHI_LEG_STOPPED)),
+      leg + _SANDHI_LEG_TLS_WHY);
 }
 
 # Run one leg on `conn` into the cell `leg`: write the request, read the answer. Never
@@ -826,6 +840,7 @@ fn _sandhi_stream_leg_a(a, conn, req, body, body_len, cb, ctx, cap, deadline_ms,
     if (w < 0) {
         store64(leg + _SANDHI_LEG_IO, w);
         store64(leg + _SANDHI_LEG_ERR, _sandhi_conn_recv_err_kind(w));
+        _sandhi_conn_tls_why(conn, load64(leg + _SANDHI_LEG_ERR) == SANDHI_ERR_TLS, leg + _SANDHI_LEG_TLS_WHY);
         return 0;
     }
     return _sandhi_stream_read_leg_a(a, conn, cb, ctx, cap, deadline_ms, opts, mode, keep, leg);
@@ -1187,7 +1202,7 @@ fn _sandhi_stream_read_loop_a(a, conn, cb, ctx, cap, deadline_ms, opts): i64 {
 # _SANDHI_STREAM_JSON_OK a 2xx application/json body that ends cleanly is
 # handed to `cb` as one event once it has ended. 1.14.1
 fn _sandhi_stream_read_loop_mode_a(a, conn, cb, ctx, cap, deadline_ms, opts, mode): i64 {
-    var leg[72];
+    var leg[96];
     _sandhi_stream_leg_init(&leg);
     _sandhi_stream_read_leg_a(a, conn, cb, ctx, cap, deadline_ms, opts, mode, 0, &leg);
     return _sandhi_stream_leg_result_a(a, &leg);
@@ -1261,6 +1276,7 @@ fn _sandhi_stream_read_leg_a(a, conn, cb, ctx, cap, deadline_ms, opts, mode, kee
     store64(leg + _SANDHI_LEG_STATUS, status);
     store64(leg + _SANDHI_LEG_EVENTS, load64(st + _SANDHI_STRM_EVENTS));
     store64(leg + _SANDHI_LEG_ERR, err);
+    _sandhi_conn_tls_why(conn, err == SANDHI_ERR_TLS, leg + _SANDHI_LEG_TLS_WHY);
     if (err == SANDHI_OK) { store64(leg + _SANDHI_LEG_STOPPED, load64(st + _SANDHI_STRM_STOP)); }
     _sandhi_strm_free(st);
     return 0;

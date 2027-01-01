@@ -894,6 +894,422 @@ fn test_post_after_a_redirect_oom() {
     return 0;
 }
 
+# ================================================================
+# TLS: a scripted server
+# ================================================================
+#
+# Each connection is counted and served by the next word of the script, the last one again for
+# all that follow. 0 to 255: read the ClientHello, send that alert, close. Else:
+const _TA_S_CUT  = 1000;    # read the ClientHello and close
+const _TA_S_MUTE = 1001;    # read the ClientHello and say nothing until the client is done
+const _TA_S_12   = 1012;    # a TLS server that speaks 1.2 alone
+const _TA_S_13   = 1013;    # one that speaks 1.3 and 1.2, as cyrius's does by itself
+const _TA_S_CERT = 1020;    # as that one, and it asks for a client certificate that nobody has
+const _TA_S_BAD  = 1021;    # as 1013, and it answers a request with a record that no key opens
+const _TA_S_HALF = 1022;    # the same after a head and ten bytes of a body of a hundred
+
+var _ta_script = 0;
+var _ta_script_n = 0;
+var _ta_tls_conns = 0;
+var _ta_tls_done = 0;
+var _ta_cert = 0;
+var _ta_cert_len = 0;
+var _ta_key = 0;
+var _ta_key_len = 0;
+var _ta_tbuf = 0;
+# What the last ClientHello that the script read itself had in it, and the one before.
+var _ta_h_scsv: i64[2];     # 1 when TLS_FALLBACK_SCSV was among its suites
+var _ta_h_13: i64[2];       # 1 when it offered TLS 1.3
+var _ta_h_h2: i64[2];       # 1 when it offered the protocol h2
+
+# 1 when TLS, threads and the fixture are there.
+fn _ta_tls_ready() {
+    if (tls_available() == 0 || THREADS_CONCURRENT != 1) { return 0; }
+    if (_ta_cert != 0) { return 1; }
+    var c = alloc(8192);
+    var k = alloc(8192);
+    _ta_cert_len = file_read_all("programs/_tls_fixtures/cert.der", c, 8192);
+    _ta_key_len = file_read_all("programs/_tls_fixtures/key.pem", k, 8192);
+    if (_ta_cert_len <= 0 || _ta_key_len <= 0) { return 0; }
+    _ta_script = alloc(64);
+    _ta_tbuf = alloc(16384);
+    _ta_key = k;
+    _ta_cert = c;
+    return 1;
+}
+
+fn _ta_be16(p) {
+    return (load8(p) << 8) | load8(p + 1);
+}
+
+# Read the ClientHello off `c` and note what it has. 1, or 0 when none came.
+fn _ta_hello(c) {
+    var b = _ta_tbuf;
+    var have = 0;
+    while (have < 5 || have < 5 + _ta_be16(b + 3)) {
+        if (fd_wait_ready(c, 0, 2000) != 1) { return 0; }
+        var rt, n = sock_recv(c, b + have, 16384 - have);
+        if (is_err_result(rt) == 1 || n <= 0) { return 0; }
+        have = have + n;
+    }
+    _ta_h_scsv[0] = _ta_h_scsv[1];
+    _ta_h_13[0] = _ta_h_13[1];
+    _ta_h_h2[0] = _ta_h_h2[1];
+    _ta_h_scsv[1] = 0;
+    _ta_h_13[1] = 0;
+    _ta_h_h2[1] = 0;
+    # 5 record, 4 handshake, 2 version, 32 random, the session id, the suites, the
+    # compression methods, the extensions.
+    var p = b + 43;
+    p = p + 1 + load8(p);
+    var sn = _ta_be16(p);
+    var i = 0;
+    while (i < sn) {
+        if (_ta_be16(p + 2 + i) == 0x5600) { _ta_h_scsv[1] = 1; }
+        i = i + 2;
+    }
+    p = p + 2 + sn;
+    p = p + 1 + load8(p);
+    var end = p + 2 + _ta_be16(p);
+    p = p + 2;
+    while (p + 4 <= end) {
+        var t = _ta_be16(p);
+        var l = _ta_be16(p + 2);
+        if (t == 43) {
+            i = 1;
+            while (i < l) {
+                if (_ta_be16(p + 4 + i) == 0x0304) { _ta_h_13[1] = 1; }
+                i = i + 2;
+            }
+        }
+        if (t == 16 && l >= 5 && memeq(p + 6, "\x02h2", 3) == 1) { _ta_h_h2[1] = 1; }
+        p = p + 4 + l;
+    }
+    return 1;
+}
+
+# The TLS server's own setup: 1.2 alone, or a client certificate wanted.
+fn _ta_srv_hook(mode, handle) {
+    if (mode == _TA_S_12) { tls_native_set_version_range(handle, 0x0303, 0x0303); }
+    if (mode == _TA_S_CERT && tls_set_verify(handle, 3, 0) != 0) { return 1; }
+    return 0;
+}
+
+# Serve requests on `c` over TLS until one says `Connection: close` or the client goes.
+# "/down" is a 302 to http, "/three" three bytes that are packed by a coding.
+fn _ta_serve_tls(c, mode) {
+    _sandhi_conn_set_timeout_ms(c, 3000, _SANDHI_SO_RCVTIMEO);
+    _sandhi_conn_set_timeout_ms(c, 3000, _SANDHI_SO_SNDTIMEO);
+    var creds[32];
+    store64(&creds, _ta_cert);
+    store64(&creds + 8, _ta_cert_len);
+    store64(&creds + 16, _ta_key);
+    store64(&creds + 24, _ta_key_len);
+    var t = tls_accept_alloc(c, &creds, &_ta_srv_hook, mode);
+    if (t == 0) { return 0; }
+    var more = tls_accept_complete(t);
+    while (more == 1) {
+        var have = 0;
+        store8(_ta_tbuf, 0);
+        while (strstr(_ta_tbuf, "\r\n\r\n") < 0) {
+            var n = tls_read(t, _ta_tbuf + have, 16000 - have);
+            if (n <= 0) { more = 0; break; }
+            have = have + n;
+            store8(_ta_tbuf + have, 0);
+        }
+        if (more == 1 && mode >= _TA_S_BAD) {
+            var half = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n0123456789";
+            if (mode == _TA_S_HALF) { tls_write(t, half, strlen(half)); }
+            var bad[64];
+            memset(&bad, 7, 64);
+            store8(&bad, 23);
+            store8(&bad + 1, 3);
+            store8(&bad + 2, 3);
+            store8(&bad + 3, 0);
+            store8(&bad + 4, 59);
+            sock_send_all(c, &bad, 64);
+            more = 0;
+        }
+        if (more == 1) {
+            var a = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+            if (strstr(_ta_tbuf, " /down ") >= 0) {
+                a = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1/x\r\nContent-Length: 0\r\n\r\n";
+            }
+            if (strstr(_ta_tbuf, " /event ") >= 0) { a = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\ndata: a\n\n"; }
+            tls_write(t, a, strlen(a));
+            if (strstr(_ta_tbuf, "Connection: close") >= 0) { more = 0; }
+        }
+    }
+    # Let what the client still sends come in, so that the close is no reset.
+    while (fd_wait_ready(c, 0, 50) == 1) {
+        var rt, rn = sock_recv(c, _ta_tbuf, 16384);
+        if (is_err_result(rt) == 1 || rn <= 0) { break; }
+    }
+    tls_close(t);
+    return 0;
+}
+
+fn _ta_tls_server(arg) {
+    var end = clock_now_ms() + 20000;
+    while (clock_now_ms() < end) {
+        if (fd_wait_ready(_ta_lfd, 0, 20) == 1) {
+            var at, c = sock_accept(_ta_lfd);
+            if (is_err_result(at) == 0) {
+                var k = atomic_fetch_add(&_ta_tls_conns, 1);
+                if (k >= _ta_script_n) { k = _ta_script_n - 1; }
+                var w = load64(_ta_script + k * 8);
+                if (w >= _TA_S_12) {
+                    _ta_serve_tls(c, w);
+                } elif (_ta_hello(c) == 1) {
+                    if (w < 256) {
+                        var al[8];
+                        store8(&al, 21);
+                        store8(&al + 1, 3);
+                        store8(&al + 2, 3);
+                        store8(&al + 3, 0);
+                        store8(&al + 4, 2);
+                        store8(&al + 5, 2);
+                        if (w == 0) { store8(&al + 5, 1); }
+                        store8(&al + 6, w);
+                        sock_send_all(c, &al, 7);
+                    }
+                    if (w == _TA_S_MUTE) {
+                        while (atomic_load(&_ta_tls_done) == 0 && clock_now_ms() < end) { sleep_ms(5); }
+                    }
+                }
+                sock_close(c);
+            }
+        } elif (atomic_load(&_ta_tls_done) == 1) { end = 0; }
+    }
+    return 0;
+}
+
+# Start the server on `port` with a script of `n` words: its thread, or 0.
+fn _ta_tls_start(port, n, w0, w1) {
+    _ta_lfd = _ta_listen(port);
+    if (_ta_lfd < 0) { return 0; }
+    _ta_port = port;
+    store64(_ta_script, w0);
+    store64(_ta_script + 8, w1);
+    _ta_script_n = n;
+    atomic_store(&_ta_tls_conns, 0);
+    atomic_store(&_ta_tls_done, 0);
+    return thread_create(&_ta_tls_server, 0);
+}
+
+# The connections that the server took, once the client is done.
+fn _ta_tls_end(th) {
+    atomic_store(&_ta_tls_done, 1);
+    thread_join(th);
+    sock_close(_ta_lfd);
+    _ta_lfd = 0 - 1;
+    return atomic_load(&_ta_tls_conns);
+}
+
+var _ta_evs = 0;
+
+fn _ta_on_event(ctx, ev) {
+    _ta_evs = _ta_evs + 1;
+    return 1;
+}
+
+# What a TLS request by `kind` tells. 0 buffered, 1 auto, 2 auto with a pool, 3 a stream, 4 a
+# download, 5 buffered with a pool.
+const _TA_T_KIND    = 0;
+const _TA_T_STATUS  = 8;
+const _TA_T_ERR     = 16;
+const _TA_T_ALERT   = 24;
+const _TA_T_VERSION = 32;
+
+fn _ta_tls_one(kind, url, policy, out) {
+    var o = sandhi_http_options_new();
+    sandhi_http_options_read_ms(o, 3000);
+    sandhi_http_options_total_ms(o, 5000);
+    sandhi_http_options_follow_redirects(o, 1);
+    sandhi_http_options_tls_policy(o, policy);
+    var r = 0;
+    var pool = 0;
+    if (kind == 2 || kind == 5) {
+        pool = sandhi_http_pool_new(4, 60000);
+        sandhi_http_options_pool(o, pool);
+    }
+    if (kind == 0 || kind == 5) { r = sandhi_http_get_opts(url, 0, o); }
+    if (kind == 1 || kind == 2) { r = sandhi_http_get_auto(url, 0, o); }
+    if (kind <= 2 || kind == 5) {
+        store64(out + _TA_T_KIND, sandhi_http_err_kind(r));
+        store64(out + _TA_T_STATUS, sandhi_http_status(r));
+    }
+    if (kind == 3) {
+        r = sandhi_http_stream_opts(url, "GET", 0, 0, 0, &_ta_on_event, 0, o);
+        store64(out + _TA_T_KIND, sandhi_stream_err(r));
+        store64(out + _TA_T_STATUS, sandhi_stream_status(r));
+    }
+    if (kind == 4) {
+        r = sandhi_http_download_sink(url, &_ta_sink, 0, o);
+        store64(out + _TA_T_KIND, sandhi_download_err(r));
+        store64(out + _TA_T_STATUS, sandhi_download_status(r));
+    }
+    store64(out + _TA_T_ERR, sandhi_http_tls_error(r));
+    store64(out + _TA_T_ALERT, sandhi_http_tls_alert(r));
+    store64(out + _TA_T_VERSION, sandhi_http_tls_version(r));
+    if (pool != 0) { sandhi_http_pool_close(pool); }
+    return 0;
+}
+
+fn _ta_tls_name(kind) {
+    if (kind == 0) { return "buffered"; }
+    if (kind == 1) { return "auto"; }
+    if (kind == 2) { return "auto with a pool"; }
+    if (kind == 3) { return "stream"; }
+    if (kind == 4) { return "download"; }
+    return "buffered with a pool";
+}
+
+# One request by `kind` and what it has to tell.
+fn _ta_tls_row(kind, url, policy, ek, err, alert, version, tail) {
+    var t[40];
+    _ta_tls_one(kind, url, policy, &t);
+    var what = _ta_msg(_ta_msg("tls", tail), _ta_tls_name(kind));
+    assert_eq(load64(&t + _TA_T_KIND), ek, what);
+    assert_eq(load64(&t + _TA_T_ERR), err, _ta_msg(what, "the TLS error"));
+    assert_eq(load64(&t + _TA_T_ALERT), alert, _ta_msg(what, "the alert"));
+    assert_eq(load64(&t + _TA_T_VERSION), version, _ta_msg(what, "the version"));
+    return 0;
+}
+
+# The three rows of the filing that answered the same, and what is no TLS refusal.
+fn test_tls_reason() {
+    if (_ta_tls_ready() == 0) { assert_eq(1, 1, "tls: TLS, threads or the fixture unavailable, skipped"); return 0; }
+    var trust = sandhi_tls_policy_new_trust_store("programs/_tls_fixtures/cert.pem");
+    var ip = _ta_url("https://127.0.0.1:", 24730, "/event");
+    var nm = _ta_url("https://localhost:", 24730, "/event");
+    var dn = _ta_url("https://127.0.0.1:", 24730, "/down");
+    var kind = 0;
+    while (kind <= 5) {
+        var th = _ta_tls_start(24730, 1, _TA_S_13, 0);
+        if (th == 0) { assert_eq(1, 1, "tls: loopback unavailable, skipped"); return 0; }
+        _ta_tls_row(kind, ip, 0, SANDHI_ERR_TLS, 0 - 6, 0, 0, "a certificate that nobody trusts");
+        _ta_tls_row(kind, nm, trust, SANDHI_ERR_TLS, 0 - 7, 0, 0, "a trusted one of another name");
+        _ta_tls_row(kind, ip, trust, SANDHI_OK, 0, 0, 0x0304, "the right one");
+        if (kind != 3) {
+            _ta_tls_row(kind, dn, trust, SANDHI_ERR_TLS, 0, 0, 0x0304, "a redirect to http, which sandhi refuses itself");
+        }
+        var pin = sandhi_tls_policy_new_pinned("00000000000000000000000000000000000000000000000000000000000000aa");
+        _ta_tls_row(kind, ip, sandhi_tls_policy_combine(trust, pin), SANDHI_ERR_TLS, 0, 0, 0,
+          "a pin that does not match, which sandhi refuses itself");
+        _ta_tls_end(th);
+
+        th = _ta_tls_start(24731, 1, _TA_S_12, 0);
+        var u12 = _ta_url("https://127.0.0.1:", 24731, "/event");
+        _ta_tls_row(kind, u12, trust, SANDHI_ERR_TLS, 0 - 17, 70, 0, "a server with TLS 1.2 alone");
+        assert_eq(_ta_tls_end(th), 1, _ta_msg("tls: a server with TLS 1.2 alone: one connection", _ta_tls_name(kind)));
+
+        th = _ta_tls_start(24732, 2, 40, 0);
+        var ua = _ta_url("https://127.0.0.1:", 24732, "/event");
+        _ta_tls_row(kind, ua, trust, SANDHI_ERR_TLS, 0 - 17, 40, 0, "a server that says handshake_failure");
+        _ta_tls_row(kind, ua, trust, SANDHI_ERR_TLS, 0 - 17, 0, 0, "one that says close_notify");
+        _ta_tls_end(th);
+
+        th = _ta_tls_start(24733, 1, _TA_S_CUT, 0);
+        _ta_tls_row(kind, _ta_url("https://127.0.0.1:", 24733, "/"), trust, SANDHI_ERR_CONNECT, 0, 0, 0,
+          "a connection that is cut is no TLS error");
+        _ta_tls_end(th);
+
+        # TLS 1.3: the client's side of the handshake is done when the server refuses it.
+        th = _ta_tls_start(24734, 1, _TA_S_CERT, 0);
+        _ta_tls_row(kind, _ta_url("https://127.0.0.1:", 24734, "/event"), trust, SANDHI_ERR_TLS, 0 - 17, 116, 0x0304,
+          "a server that wants a certificate of ours");
+        _ta_tls_end(th);
+
+        th = _ta_tls_start(24738, 1, _TA_S_BAD, 0);
+        _ta_tls_row(kind, _ta_url("https://127.0.0.1:", 24738, "/"), trust, SANDHI_ERR_TLS, 0 - 15, 0, 0x0304,
+          "an answer that no key opens");
+        _ta_tls_end(th);
+        th = _ta_tls_start(24739, 1, _TA_S_HALF, 0);
+        _ta_tls_row(kind, _ta_url("https://127.0.0.1:", 24739, "/"), trust, SANDHI_ERR_TLS, 0 - 15, 0, 0x0304,
+          "the same in the middle of a body");
+        _ta_tls_end(th);
+        kind = kind + 1;
+    }
+    return 0;
+}
+
+# A TLS conn to `url` that trusts the fixture, and allows `policy` beside it (0: nothing), put
+# into `pool` as a request would leave it: a request with no trust store of its own, which the
+# pool is for, then goes over it. 1, or 0 when it could not be opened.
+fn _ta_tls_pooled(pool, url, policy) {
+    var a = default_alloc();
+    var u = sandhi_url_parse_a(a, url);
+    var o = sandhi_http_options_new();
+    sandhi_http_options_read_ms(o, 3000);
+    sandhi_http_options_tls_policy(o,
+      sandhi_tls_policy_combine(sandhi_tls_policy_new_trust_store("programs/_tls_fixtures/cert.pem"), policy));
+    var oe[32];
+    var c = _sandhi_stream_open_a(a, u, "GET", 0, 0, o, 0, &oe);
+    if (c == 0) { return 0; }
+    _sandhi_pool_put(pool, sandhi_url_host(u), sandhi_url_port(u), 1, c);
+    return 1;
+}
+
+# The same words where the connection came out of a pool, which no request with a trust store
+# of its own uses.
+fn test_tls_reason_pooled() {
+    if (_ta_tls_ready() == 0) { assert_eq(1, 1, "tls pooled: TLS, threads or the fixture unavailable, skipped"); return 0; }
+    var pool = sandhi_http_pool_new(4, 60000);
+    var o = sandhi_http_options_new();
+    sandhi_http_options_read_ms(o, 3000);
+    sandhi_http_options_pool(o, pool);
+    var th = _ta_tls_start(24736, 1, _TA_S_13, 0);
+    if (th == 0) { assert_eq(1, 1, "tls pooled: loopback unavailable, skipped"); return 0; }
+    var u = _ta_url("https://127.0.0.1:", 24736, "/x");
+    assert_eq(_ta_tls_pooled(pool, u, 0), 1, "tls pooled: the setup holds");
+    var r = sandhi_http_post_opts(u, 0, "a=1", 3, o);
+    assert_eq(sandhi_http_status(r), 200, "tls pooled: an answer");
+    assert_eq(sandhi_http_tls_version(r), 0x0304, "tls pooled: tells its version");
+    sandhi_http_pool_close(pool);
+    _ta_tls_end(th);
+
+    th = _ta_tls_start(24737, 1, _TA_S_BAD, 0);
+    u = _ta_url("https://127.0.0.1:", 24737, "/x");
+    assert_eq(_ta_tls_pooled(pool, u, 0), 1, "tls pooled: the setup holds again");
+    r = sandhi_http_post_opts(u, 0, "a=1", 3, o);
+    assert_eq(sandhi_http_err_kind(r), SANDHI_ERR_TLS, "tls pooled: a record that no key opens is TLS");
+    assert_eq(sandhi_http_err_reused(r), 1, "tls pooled: on the reused conn");
+    assert_eq(sandhi_http_tls_error(r), 0 - 15, "tls pooled: with its reason, TLS_ERR_DECRYPT");
+    assert_eq(sandhi_http_tls_alert(r), 0, "tls pooled: which is no alert");
+    assert_eq(sandhi_http_tls_version(r), 0x0304, "tls pooled: and the version");
+    sandhi_http_pool_free(pool);
+    _ta_tls_end(th);
+    return 0;
+}
+
+fn test_tls_words_elsewhere() {
+    # The reason goes with a TLS failure alone: a refusal that came as the deadline passed is a TIMEOUT.
+    var ctx = _sandhi_reqctx_new_a(default_alloc());
+    store64(_sandhi_reqctx_tls_why(ctx) + _SANDHI_TLS_WHY_ERR, 0 - 6);
+    assert_eq(sandhi_http_tls_error(_sandhi_resp_open_err_a(default_alloc(), SANDHI_ERR_TLS, ctx)), 0 - 6, "tls words: a refusal's");
+    assert_eq(sandhi_http_tls_error(_sandhi_resp_open_err_a(default_alloc(), SANDHI_ERR_TIMEOUT, ctx)), 0, "tls words: no timeout's");
+    assert_eq(sandhi_http_tls_error(0) + sandhi_http_tls_alert(0) + sandhi_http_tls_version(0), 0, "tls words: of a 0 response");
+    var th = _ta_start(24735);
+    if (th != 0) {
+        var r = sandhi_http_get(_ta_url("http://127.0.0.1:", 24735, "/x"), 0);
+        assert_eq(sandhi_http_status(r), 200, "tls words: an answer over http");
+        assert_eq(sandhi_http_tls_error(r) + sandhi_http_tls_alert(r) + sandhi_http_tls_version(r), 0, "tls words: has none");
+        _ta_end(th);
+    }
+    # Only a TLS conn that sandhi opened has a version. A record built by hand may hold anything there.
+    var c[72];
+    memset(&c, 0x55, 72);
+    store64(&c + SANDHI_CONN_OFF_KIND, SANDHI_CONN_TLS);
+    assert_eq(sandhi_conn_tls_version(&c), 0, "tls words: a conn built by hand has no version");
+    store64(&c + SANDHI_CONN_OFF_TLS_VERSION, 0x0304);
+    assert_eq(sandhi_conn_tls_version(&c), 0x0304, "tls words: one that sandhi opened");
+    store64(&c + SANDHI_CONN_OFF_KIND, SANDHI_CONN_PLAIN);
+    assert_eq(sandhi_conn_tls_version(&c), 0, "tls words: a plaintext one");
+    assert_eq(sandhi_conn_tls_version(0), 0, "tls words: none");
+    return 0;
+}
+
 fn main() {
     alloc_init();
     fl_init();
@@ -915,6 +1331,11 @@ fn main() {
     test_group("answer/post_redirect");
     test_post_after_a_redirect();
     test_post_after_a_redirect_oom();
+
+    test_group("answer/tls_reason");
+    test_tls_reason();
+    test_tls_reason_pooled();
+    test_tls_words_elsewhere();
 
     return assert_summary();
 }
