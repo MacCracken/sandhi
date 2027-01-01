@@ -7,15 +7,23 @@
 # h2 tests include the modules they exercise + their dependencies.
 # Bite 5a's h2/conn.cyr depends on http/conn.cyr (sandhi_conn_*) and
 # http/headers.cyr (used transitively). Trim aggressively to stay
-# under the per-program fixup-table cap (32768).
+# under the per-program fixup-table cap (32768). client.cyr, with the TLS
+# policy it opens through, has the redirect rule h2/dispatch.cyr follows by
+# (1.15.0).
 include "src/version_str.cyr"
 include "src/error.cyr"
+include "src/obs/trace.cyr"
+include "src/obs/prof.cyr"
 include "src/http/headers.cyr"
 include "src/http/url.cyr"
 include "src/tls_policy/session_cache.cyr"
 include "src/http/conn.cyr"
+include "src/tls_policy/policy.cyr"
+include "src/tls_policy/fingerprint.cyr"
+include "src/tls_policy/apply.cyr"
 include "src/http/response.cyr"
 include "src/net/resolve.cyr"
+include "src/http/client.cyr"
 include "src/http/h2/huffman.cyr"
 include "src/http/h2/hpack.cyr"
 include "src/http/h2/frame.cyr"

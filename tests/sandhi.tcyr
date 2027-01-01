@@ -6051,20 +6051,6 @@ fn test_download_fd_sink() {
     return 0;
 }
 
-# Build a synthetic hop and exercise the redirect-target resolver: a 302
-# with a Location resolves to the next URL; a 200 is terminal; follow=0
-# is terminal; an https→http downgrade returns the cur_url sentinel; out
-# of hops is terminal.
-fn _test_dl_make_hop(status, location): i64 {
-    var a = default_alloc();
-    var hop = alloc_via(a, _SANDHI_DL_HOP_SIZE);
-    store64(hop + SANDHI_DL_HOP_STATUS, status);
-    var h = sandhi_headers_new_a(a);
-    if (location != 0) { sandhi_headers_set_a(a, h, "Location", location); }
-    store64(hop + SANDHI_DL_HOP_HEADERS, h);
-    return hop;
-}
-
 # ── 1.9.3: the streaming download API can send request headers ────
 # Before 1.9.3 `sandhi_http_download_sink_a` hardcoded `headers = 0`, so the
 # ONE API that does not buffer the whole body could not send
@@ -6142,34 +6128,54 @@ fn test_recv_malformed_is_distinct() {
     return 0;
 }
 
-fn test_download_redirect_target() {
-    var a = default_alloc();
+# `_sandhi_hop_next_a` after an answer of `status` with `Location: loc` (0: none) to a
+# POST of "k=1" with two headers at `url`, `left` redirects to go; the cell is `hop`.
+fn _t_hop(hop, url, left, status, loc) {
+    var h = sandhi_headers_new();
+    sandhi_headers_add(h, "Authorization", "Bearer s");
+    sandhi_headers_add(h, "X-Keep", "1");
+    _sandhi_hop_init(hop, "POST", url, h, "k=1", 3, left, 0);
+    var rh = sandhi_headers_new();
+    if (loc != 0) { sandhi_headers_add(rh, "Location", loc); }
+    return _sandhi_hop_next_a(default_alloc(), hop, status, rh);
+}
+
+# The one rule of the three redirect followers (1.15.0; they had a copy each, and
+# the download's was asked here alone).
+fn test_redirect_next_hop() {
+    var hop[56];
     var cur = "http://a.example/x";
+    assert_eq(_t_hop(&hop, cur, 5, 302, "http://b.example/y"), 1, "hop: 302 yields a request");
+    assert_streq(load64(&hop + _SANDHI_HOP_URL), "http://b.example/y", "hop: at the Location");
+    assert_eq(load64(&hop + _SANDHI_HOP_LEFT), 4, "hop: one redirect fewer to go");
+    assert_streq(load64(&hop + _SANDHI_HOP_METHOD), "POST", "hop: a 302 keeps the method");
+    assert_eq(load64(&hop + _SANDHI_HOP_BODY_LEN), 3, "hop: and the body");
+    var h = load64(&hop + _SANDHI_HOP_HEADERS);
+    assert_eq(sandhi_headers_has(h, "Authorization"), 0, "hop: another host does not get the credentials");
+    assert_eq(sandhi_headers_has(h, "X-Keep"), 1, "hop: but the other headers");
 
-    # 302 → absolute Location on a different authority resolves.
-    var hop302 = _test_dl_make_hop(302, "http://b.example/y");
-    var nxt = _sandhi_dl_redirect_target_a(a, hop302, cur, 1, 0, 10);
-    assert(nxt != 0, "dl: 302 yields a target");
-    assert(nxt != cur, "dl: 302 target is not the downgrade sentinel");
+    assert_eq(_t_hop(&hop, cur, 5, 307, "/y?q=1"), 1, "hop: 307 yields a request");
+    assert_streq(load64(&hop + _SANDHI_HOP_URL), "http://a.example/y?q=1", "hop: at the resolved reference");
+    assert_eq(sandhi_headers_has(load64(&hop + _SANDHI_HOP_HEADERS), "Authorization"), 1,
+      "hop: the same host gets the credentials");
 
-    # 200 is terminal (no follow).
-    var hop200 = _test_dl_make_hop(200, 0);
-    assert_eq(_sandhi_dl_redirect_target_a(a, hop200, cur, 1, 0, 10), 0, "dl: 200 terminal");
+    assert_eq(_t_hop(&hop, cur, 5, 303, "/y"), 1, "hop: 303 yields a request");
+    assert_streq(load64(&hop + _SANDHI_HOP_METHOD), "GET", "hop: a 303 makes it a GET");
+    assert_eq(load64(&hop + _SANDHI_HOP_BODY) + load64(&hop + _SANDHI_HOP_BODY_LEN), 0, "hop: with no body");
 
-    # follow disabled → terminal even on a 302.
-    assert_eq(_sandhi_dl_redirect_target_a(a, hop302, cur, 0, 0, 10), 0, "dl: follow=0 terminal");
+    assert_eq(_t_hop(&hop, cur, 5, 200, "/y"), 0, "hop: 200 is the answer");
+    assert_eq(_t_hop(&hop, cur, 5, 304, "/y"), 0, "hop: 304 is the answer");
+    assert_eq(_t_hop(&hop, cur, 5, 302, 0), 0, "hop: 302 without Location is the answer");
+    assert_eq(_t_hop(&hop, cur, 5, 302, "ftp://b.example/y"), 0, "hop: another scheme is not followed");
+    assert_eq(_t_hop(&hop, cur, 1, 302, "/y"), 1, "hop: the last redirect is followed");
+    assert_eq(_t_hop(&hop, cur, 0, 302, "/y"), 0, "hop: none left, the 302 is the answer");
+    assert_eq(_t_hop(&hop, cur, 0 - 1, 302, "/y"), 0, "hop: nor for a negative number");
+    assert_streq(load64(&hop + _SANDHI_HOP_URL), cur, "hop: and the cell still has the request");
 
-    # Out of hops → terminal.
-    assert_eq(_sandhi_dl_redirect_target_a(a, hop302, cur, 1, 10, 10), 0, "dl: hops exhausted terminal");
-
-    # 302 with no Location → terminal.
-    var hopNoLoc = _test_dl_make_hop(302, 0);
-    assert_eq(_sandhi_dl_redirect_target_a(a, hopNoLoc, cur, 1, 0, 10), 0, "dl: 302 without Location terminal");
-
-    # https→http downgrade returns the cur_url sentinel (caller → ERR_TLS).
-    var curs = "https://a.example/x";
-    var hopDown = _test_dl_make_hop(302, "http://a.example/y");
-    assert_eq(_sandhi_dl_redirect_target_a(a, hopDown, curs, 1, 0, 10), curs, "dl: downgrade returns sentinel");
+    assert_eq(_t_hop(&hop, "https://a.example/x", 5, 302, "http://a.example/y"), 0 - SANDHI_ERR_TLS,
+      "hop: https to http is refused");
+    assert_streq(load64(&hop + _SANDHI_HOP_URL), "https://a.example/x", "hop: and the cell still has the request");
+    assert_eq(_sandhi_hop_next_a(default_alloc(), &hop, 302, 0), 0, "hop: an answer without a header block");
     return 0;
 }
 
@@ -7125,8 +7131,8 @@ fn main() {
     test_group("download/fd_sink");
     test_download_fd_sink();
 
-    test_group("download/redirect_target");
-    test_download_redirect_target();
+    test_group("client/redirect_next_hop");
+    test_redirect_next_hop();
 
     test_group("client/resolver_hook");
     test_client_resolver_hook_can_refuse();

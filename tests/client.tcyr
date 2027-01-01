@@ -1316,9 +1316,8 @@ fn test_redirect_heap_flat() {
 # Location cannot be used. Swept over fixed arenas from just below where the
 # 302 alone fits: no size answers the 302 but as INTERNAL, and some size lands
 # in the window (the 302 fits, its Location does not). Mutation: dropping the
-# `_sandhi_resolve_location_oom` check from `_sandhi_http_follow_a`, from
-# `_sandhi_http_auto_follow_a`, or (answering 0) from
-# `_sandhi_dl_redirect_target_a` fails that verb's first row.
+# `_sandhi_resolve_location_oom` check from `_sandhi_hop_next_a` fails the
+# first row of each.
 var _tc_ro_kind = 0;
 
 fn _tc_ro_sink(ctx, p, n) {

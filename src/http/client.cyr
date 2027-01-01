@@ -1222,6 +1222,12 @@ fn sandhi_http_options_hops(opts): i64 {
     return load64(opts + SANDHI_HTTP_OPT_OFF_MAX_HOPS);
 }
 
+# How many redirects a request with `opts` follows: max_hops, or 0 without follow_redirects.
+fn _sandhi_http_options_hops_left(opts): i64 {
+    if (sandhi_http_options_follow(opts) != 1) { return 0; }
+    return sandhi_http_options_hops(opts);
+}
+
 fn sandhi_http_options_bytes(opts): i64 {
     if (opts == 0) { return SANDHI_HTTP_DEFAULT_MAX_BYTES; }
     return load64(opts + SANDHI_HTTP_OPT_OFF_MAX_BYTES);
@@ -1610,14 +1616,42 @@ fn _sandhi_http_hop_headers_ok_a(a, ctx, u, next, h, out_cell): bool {
     return ok == 1;
 }
 
-# Redirect-following driver. Keep compact — each iteration reassigns
-# locals rather than allocating new ones, so the function stays under
-# the Cyrius local-count threshold. total_ms resets per hop (each
-# destination gets its own request budget); if a tighter end-to-end
-# bound is needed, the caller should lower max_hops or pre-compute.
+# The request a redirect follower sends next, in a cell of _SANDHI_HOP_SIZE
+# bytes, the caller's. 1.15.0
+const _SANDHI_HOP_METHOD   = 0;
+const _SANDHI_HOP_URL      = 8;
+const _SANDHI_HOP_HEADERS  = 16;
+const _SANDHI_HOP_BODY     = 24;
+const _SANDHI_HOP_BODY_LEN = 32;
+const _SANDHI_HOP_LEFT     = 40;   # redirects that may still be followed
+const _SANDHI_HOP_CTX      = 48;   # the request context whose credential digest follows the headers, or 0
+const _SANDHI_HOP_SIZE     = 56;
+
+# The first request of a chain that follows at most `max_hops` redirects (<= 0:
+# none), into the cell `hop`.
+fn _sandhi_hop_init(hop, method, url, headers, body, body_len, max_hops, ctx): i64 {
+    store64(hop + _SANDHI_HOP_METHOD, method);
+    store64(hop + _SANDHI_HOP_URL, url);
+    store64(hop + _SANDHI_HOP_HEADERS, headers);
+    store64(hop + _SANDHI_HOP_BODY, body);
+    store64(hop + _SANDHI_HOP_BODY_LEN, body_len);
+    store64(hop + _SANDHI_HOP_LEFT, max_hops);
+    store64(hop + _SANDHI_HOP_CTX, ctx);
+    return 0;
+}
+
+# What comes after an answer of `status` with the headers `rh` (a block, or 0) to
+# the request in `hop`:
+#   1                         the next request, which `hop` holds now;
+#   0                         nothing: this is the chain's answer;
+#   0 - SANDHI_ERR_TLS        nothing: the redirect goes from https to http;
+#   0 - SANDHI_ERR_INTERNAL   nothing: `a` has no room for the next request.
+# `hop` is changed by a 1 alone. The one rule for every follower: the buffered
+# verbs, the `_auto` verbs and the download. total_ms starts again with each hop;
+# who needs a bound for the whole chain lowers max_hops.
 #
 # 0.9.0 P0 #4 — security-aware redirect handling:
-#   - Refuse https→http downgrades (return the prior response with
+#   - Refuse https→http downgrades (the prior response comes back with
 #     `SANDHI_ERR_TLS` rather than silently leaking creds in
 #     plaintext to an attacker-controlled `Location:`).
 #   - Strip `Authorization` / `Cookie` / `Proxy-Authorization` from
@@ -1630,56 +1664,63 @@ fn _sandhi_http_hop_headers_ok_a(a, ctx, u, next, h, out_cell): bool {
 #     which the spec doesn't mandate).
 #   - Each hop's credential digest (the TLS session-cache key part)
 #     is recomputed from the headers it sends (1.13.6).
+# 1.14.1 — headers that do not fit in `a` end the chain as INTERNAL, and since
+# 1.14.2 so does a Location that resolves but does not fit
+# (`_sandhi_resolve_location_oom`).
+#
+# 1.15.0 — one function. The three followers each had a copy of this.
+fn _sandhi_hop_next_a(a, hop, status, rh): i64 {
+    if (load64(hop + _SANDHI_HOP_LEFT) <= 0 || _sandhi_is_redirect(status) == 0) { return 0; }
+    if (rh == 0) { return 0; }
+    var loc = sandhi_headers_get(rh, "Location");
+    if (loc == 0) { return 0; }
+    var u = load64(hop + _SANDHI_HOP_URL);
+    var next = _sandhi_resolve_location_a(a, u, loc);
+    if (next == 0) {
+        if (_sandhi_resolve_location_oom(u, loc) == 1) { return 0 - SANDHI_ERR_INTERNAL; }
+        return 0;
+    }
+    if (_sandhi_url_is_https_downgrade(u, next) == 1) { return 0 - SANDHI_ERR_TLS; }
+    var h = load64(hop + _SANDHI_HOP_HEADERS);
+    if (_sandhi_http_hop_headers_ok_a(a, load64(hop + _SANDHI_HOP_CTX), u, next, h, &h) == 0) {
+        return 0 - SANDHI_ERR_INTERNAL;
+    }
+    store64(hop + _SANDHI_HOP_HEADERS, h);
+    store64(hop + _SANDHI_HOP_METHOD, _sandhi_redirect_method(status, load64(hop + _SANDHI_HOP_METHOD)));
+    if (status == 303) {
+        store64(hop + _SANDHI_HOP_BODY, 0);
+        store64(hop + _SANDHI_HOP_BODY_LEN, 0);
+    }
+    store64(hop + _SANDHI_HOP_URL, next);
+    store64(hop + _SANDHI_HOP_LEFT, load64(hop + _SANDHI_HOP_LEFT) - 1);
+    return 1;
+}
+
+# `_sandhi_hop_next_a` after the response `r` (0 when memory ran out): 1 when the
+# follower sends the request in `hop`, 0 when it returns `r`, whose error kind then
+# says why the chain ended early.
+fn _sandhi_hop_after_a(a, hop, r): i64 {
+    var v = _sandhi_hop_next_a(a, hop, sandhi_http_status(r), sandhi_http_headers(r));
+    if (v < 0) {
+        store64(r + SANDHI_RESP_OFF_ERR_KIND, 0 - v);
+        return 0;
+    }
+    return v;
+}
+
+# Send the request, and with `max_hops` > 0 follow up to so many redirects
+# (`_sandhi_hop_next_a` has the rules).
 fn _sandhi_http_follow_a(a, method, url, headers, body, body_len, max_hops,
   max_bytes, connect_ms, read_ms, write_ms, total_ms, pool, ctx): i64 {
-    var m = method;
-    var u = url;
-    var b = body;
-    var bl = body_len;
-    var h = headers;
-    var hops = 0;
-    var r = _sandhi_http_do_a(a, m, u, h, b, bl, max_bytes,
-      connect_ms, read_ms, write_ms, total_ms, pool, ctx);
-    while (hops < max_hops) {
-        if (_sandhi_is_redirect(sandhi_http_status(r)) == 0) { return r; }
-        var loc = sandhi_headers_get(sandhi_http_headers(r), "Location");
-        if (loc == 0) { return r; }
-        var next = _sandhi_resolve_location_a(a, u, loc);
-        if (next == 0) {
-            # A Location that resolves but does not fit in `a` ends the
-            # chain as INTERNAL (1.14.2).
-            if (_sandhi_resolve_location_oom(u, loc) == 1) {
-                store64(r + SANDHI_RESP_OFF_ERR_KIND, SANDHI_ERR_INTERNAL);
-            }
-            return r;
-        }
-
-        # Refuse https→http downgrade — surface the redirect response
-        # with err_kind=TLS so the caller sees the refusal rather
-        # than transparently following.
-        if (_sandhi_url_is_https_downgrade(u, next) == 1) {
-            store64(r + SANDHI_RESP_OFF_ERR_KIND, SANDHI_ERR_TLS);
-            return r;
-        }
-
-        # Strip sensitive headers if crossing authorities, and key the
-        # hop's TLS session under what it sends. A copy that does not fit
-        # ends the chain with INTERNAL (1.14.1).
-        var nh[8];
-        if (_sandhi_http_hop_headers_ok_a(a, ctx, u, next, h, &nh) == 0) {
-            store64(r + SANDHI_RESP_OFF_ERR_KIND, SANDHI_ERR_INTERNAL);
-            return r;
-        }
-        h = load64(&nh);
-
-        m = _sandhi_redirect_method(sandhi_http_status(r), m);
-        if (sandhi_http_status(r) == 303) { b = 0; bl = 0; }
-        u = next;
-        hops = hops + 1;
-        r = _sandhi_http_do_a(a, m, u, h, b, bl, max_bytes,
-          connect_ms, read_ms, write_ms, total_ms, pool, ctx);
+    var hop[56];
+    _sandhi_hop_init(&hop, method, url, headers, body, body_len, max_hops, ctx);
+    loop {
+        var r = _sandhi_http_do_a(a, load64(&hop + _SANDHI_HOP_METHOD), load64(&hop + _SANDHI_HOP_URL),
+          load64(&hop + _SANDHI_HOP_HEADERS), load64(&hop + _SANDHI_HOP_BODY),
+          load64(&hop + _SANDHI_HOP_BODY_LEN), max_bytes, connect_ms, read_ms, write_ms, total_ms, pool, ctx);
+        if (_sandhi_hop_after_a(a, &hop, r) == 0) { return r; }
     }
-    return r;
+    return 0;
 }
 
 fn _sandhi_http_follow(method, url, headers, body, body_len, max_hops,
@@ -1732,16 +1773,8 @@ fn _sandhi_http_dispatch_stop_a(a, method, url, headers, body, body_len, opts, s
     store64(ctx + SANDHI_REQCTX_OFF_TLS_POLICY, sandhi_http_options_get_tls_policy(opts));
     store64(ctx + SANDHI_REQCTX_OFF_LAST_ERR, SANDHI_CONN_OPEN_OK);
     store64(ctx + SANDHI_REQCTX_OFF_SSE_STOP, stop);
-    var r = 0;
-    if (sandhi_http_options_follow(opts) == 1) {
-        var hops = sandhi_http_options_hops(opts);
-        r = _sandhi_http_follow_a(a, method, url, headers, body, body_len, hops,
-          max_bytes, connect_ms, read_ms, write_ms, total_ms, pool, ctx);
-    } else {
-        r = _sandhi_http_do_a(a, method, url, headers, body, body_len,
-          max_bytes, connect_ms, read_ms, write_ms, total_ms, pool, ctx);
-    }
-    return r;
+    return _sandhi_http_follow_a(a, method, url, headers, body, body_len, _sandhi_http_options_hops_left(opts),
+      max_bytes, connect_ms, read_ms, write_ms, total_ms, pool, ctx);
 }
 
 fn _sandhi_http_dispatch(method, url, headers, body, body_len, opts): i64 {
