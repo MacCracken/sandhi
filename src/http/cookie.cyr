@@ -923,6 +923,166 @@ fn _sandhi_jar_grow(jar): bool {
 }
 
 # ================================================================
+# Rules
+# ================================================================
+
+# The key of a rule for `domain` in the map, in the cell `cell` of `_sandhi_cookie_canon`; 0 when it is
+# no host. "example.com" means it and every name below it, "=example.com" that host alone.
+fn _sandhi_cookie_rule_key(domain, cell): i64 {
+    if (domain == 0) { return 0; }
+    var key = cell + 1;
+    if (load8(domain) == 61) {
+        domain = domain + 1;
+        key = cell;
+    }
+    if (_sandhi_cookie_canon(domain, strlen(domain), cell) == 0) { return 0; }
+    return key;
+}
+
+# Add the rule `verdict` (SANDHI_COOKIE_ALLOW, _SESSION_ONLY or _BLOCK) for `domain`: "example.com" for
+# it and every name below it, "=example.com" for that host alone. 0; -1 for no jar, no such verdict
+# or a text that is no host; -2 when there is no memory.
+#
+# For a request the rule with the longest name that fits its host counts, and for one name that
+# for the host alone first. Several verdicts may stand for one name: a block counts before a
+# session, and that before an allow. Without a rule the jar's setting counts
+# (SANDHI_COOKIE_OPT_TAKE). A rule takes nothing out of the jar: `sandhi_cookie_jar_remove` does. 1.15.0
+fn sandhi_cookie_jar_rule(jar, verdict, domain): i64 {
+    if (_sandhi_jar_ok(jar) == 0) { return 0 - 1; }
+    if (verdict != SANDHI_COOKIE_ALLOW && verdict != SANDHI_COOKIE_SESSION_ONLY && verdict != SANDHI_COOKIE_BLOCK) {
+        return 0 - 1;
+    }
+    var c[264];
+    var k = _sandhi_cookie_rule_key(domain, &c);
+    if (k == 0) { return 0 - 1; }
+    _sandhi_jar_lock(jar);
+    var ok = _sandhi_jar_rule_add(jar, verdict, k);
+    _sandhi_jar_unlock(jar);
+    if (ok == 0) { return 0 - 2; }
+    return 0;
+}
+
+# The rule's text is a freelist block of its own; the map holds its address. Under the lock.
+fn _sandhi_jar_rule_add(jar, verdict, k): bool {
+    var m = load64(jar + _SANDHI_JAR_RULES);
+    if (m == 0) {
+        m = map_new_a(fl_allocator());
+        if (m == 0) { return false; }
+        store64(jar + _SANDHI_JAR_RULES, m);
+    }
+    var old = map_get(m, k);
+    if (old != 0) { return map_set_a(fl_allocator(), m, map_get_key(m, k), old | verdict) == 0; }
+    var n = strlen(k) + 1;
+    var text = fl_alloc(n);
+    if (text == 0) { return false; }
+    memcpy(text, k, n);
+    if (map_set_a(fl_allocator(), m, text, verdict) == 0) { return true; }
+    fl_free(text);
+    return false;
+}
+
+# Take the rule `verdict` for `domain` away: 1 when it was there, else 0. 1.15.0
+fn sandhi_cookie_jar_rule_remove(jar, verdict, domain): i64 {
+    if (_sandhi_jar_ok(jar) == 0) { return 0; }
+    var c[264];
+    var k = _sandhi_cookie_rule_key(domain, &c);
+    if (k == 0) { return 0; }
+    var gone = 0;
+    _sandhi_jar_lock(jar);
+    var m = load64(jar + _SANDHI_JAR_RULES);
+    if (m != 0) {
+        var old = map_get(m, k);
+        if ((old & verdict) != 0) {
+            gone = 1;
+            var text = map_get_key(m, k);
+            if ((old & ~verdict) != 0) { map_set_a(fl_allocator(), m, text, old & ~verdict); }
+            else {
+                map_delete(m, k);
+                fl_free(text);
+            }
+        }
+    }
+    _sandhi_jar_unlock(jar);
+    return gone;
+}
+
+# The verdicts of the rule that counts for the host in `cell`, 0 when there is none; its text at the
+# word `rule`. Under the lock.
+fn _sandhi_jar_rule_for(jar, cell, rule): i64 {
+    store64(rule, 0);
+    var m = load64(jar + _SANDHI_JAR_RULES);
+    if (m == 0) { return 0; }
+    var addr = _sandhi_cookie_is_addr(cell + 1);
+    var p = cell;
+    loop {
+        var v = map_get(m, p);
+        if (v != 0) {
+            store64(rule, map_get_key(m, p));
+            return v;
+        }
+        if (p > cell) {
+            if (addr == 1) { return 0; }
+            while (load8(p) != 0 && load8(p) != 46) { p = p + 1; }
+            if (load8(p) == 0) { return 0; }
+        }
+        p = p + 1;
+    }
+    return 0;
+}
+
+# One text of the map, for `sandhi_cookie_jar_rules_a`. `ctx` holds the allocator, the vec, and 1 once
+# memory has run out.
+fn _sandhi_jar_rule_out(ctx, text, verdicts): i64 {
+    var a = load64(ctx);
+    var v = 1;
+    while (v <= SANDHI_COOKIE_BLOCK) {
+        if ((verdicts & v) != 0) {
+            var n = strlen(text) + 1;
+            var r = alloc_via(a, 8 + n);
+            if (r == 0) {
+                store64(ctx + 16, 1);
+                return 0;
+            }
+            store64(r, v);
+            memcpy(r + 8, text, n);
+            if (vec_push_a(a, load64(ctx + 8), r) < 0) { store64(ctx + 16, 1); }
+        }
+        v = v * 2;
+    }
+    return 0;
+}
+
+# The jar's rules in `a`: a vec with one for each verdict of each text, in no order, for
+# `sandhi_cookie_rule_domain` and `sandhi_cookie_rule_verdict`. 0 for no jar or when `a` has no room.
+# 1.15.0
+fn sandhi_cookie_jar_rules_a(a, jar): i64 {
+    if (_sandhi_jar_ok(jar) == 0) { return 0; }
+    var ctx[24];
+    store64(&ctx, a);
+    store64(&ctx + 8, vec_new_a(a));
+    store64(&ctx + 16, 0);
+    if (load64(&ctx + 8) == 0) { return 0; }
+    _sandhi_jar_lock(jar);
+    var m = load64(jar + _SANDHI_JAR_RULES);
+    if (m != 0) { map_iter_ctx(m, &_sandhi_jar_rule_out, &ctx); }
+    _sandhi_jar_unlock(jar);
+    if (load64(&ctx + 16) != 0) { return 0; }
+    return load64(&ctx + 8);
+}
+
+# The text of a rule from `sandhi_cookie_jar_rules_a`, in the jar's spelling of a host: lower case,
+# no dot at its end, an IPv6 address as eight groups. 1.15.0
+fn sandhi_cookie_rule_domain(r): i64 {
+    if (r == 0) { return 0; }
+    return r + 8;
+}
+
+fn sandhi_cookie_rule_verdict(r): i64 {
+    if (r == 0) { return 0; }
+    return load64(r);
+}
+
+# ================================================================
 # A request, as the jar sees it
 # ================================================================
 
@@ -1009,9 +1169,17 @@ fn _sandhi_cookie_req(q, jar, method, url, opts): bool {
     return true;
 }
 
-# What the jar says to cookies of the request `q`, coming or going: a SANDHI_COOKIE_* verdict. Under
-# the lock.
-fn _sandhi_jar_judge(jar, q): i64 {
+# What the jar says to cookies of the request `q`, coming or going: a SANDHI_COOKIE_* verdict, and
+# the text of the rule that says so at the word `rule`, 0 when it is the setting. A rule goes before
+# the setting, and in one rule a block before the session before an allow. Under the lock.
+#
+# The host that the request goes to is judged, not the domain of a cookie: a blocked host gets no
+# cookie of its parent and cannot set one for it.
+fn _sandhi_jar_judge(jar, q, rule): i64 {
+    var v = _sandhi_jar_rule_for(jar, q + _SANDHI_COOKIE_Q_HOST, rule);
+    if ((v & SANDHI_COOKIE_BLOCK) != 0) { return SANDHI_COOKIE_BLOCK; }
+    if ((v & SANDHI_COOKIE_SESSION_ONLY) != 0) { return SANDHI_COOKIE_SESSION_ONLY; }
+    if (v != 0) { return SANDHI_COOKIE_ALLOW; }
     var take = _sandhi_jar_opt(jar, SANDHI_COOKIE_OPT_TAKE);
     if (take == SANDHI_COOKIES_ALL) { return SANDHI_COOKIE_ALLOW; }
     if (take == SANDHI_COOKIES_OWN_SITE
@@ -1019,6 +1187,27 @@ fn _sandhi_jar_judge(jar, q): i64 {
         return SANDHI_COOKIE_ALLOW;
     }
     return SANDHI_COOKIE_BLOCK;
+}
+
+# What the jar says to the cookies of a request to `url` with the options `opts` (or 0): the verdict, and
+# at the word `rule_cell` the rule that says so, a copy in `a` as `sandhi_cookie_rule_domain` has it,
+# or 0 when it is the jar's setting. For a list of what a page tried. SANDHI_COOKIE_BLOCK for
+# no jar and for a URL that is none; 0 when `a` has no room for the rule. 1.15.0
+fn sandhi_cookie_jar_judge_a(a, jar, url, opts, rule_cell): i64 {
+    store64(rule_cell, 0);
+    if (_sandhi_jar_ok(jar) == 0) { return SANDHI_COOKIE_BLOCK; }
+    var q[336];
+    if (_sandhi_cookie_req(&q, jar, 0, url, opts) == 0) { return SANDHI_COOKIE_BLOCK; }
+    _sandhi_jar_lock(jar);
+    var v = _sandhi_jar_judge(jar, &q, rule_cell);
+    var text = load64(rule_cell);
+    if (text != 0) {
+        text = _sandhi_hdr_cstr_dup_a(a, text);
+        store64(rule_cell, text);
+        if (text == 0) { v = 0; }
+    }
+    _sandhi_jar_unlock(jar);
+    return v;
 }
 
 # What a cookie with `flags` is to another site's request: SANDHI_COOKIE_F_CROSS, _LAX or _STRICT.
@@ -1113,7 +1302,8 @@ fn _sandhi_cookie_pair_len(c): i64 {
 # Under the lock.
 fn _sandhi_jar_line_a(a, jar, q, out): bool {
     store64(out, 0);
-    if (_sandhi_jar_judge(jar, q) == SANDHI_COOKIE_BLOCK) { return true; }
+    var rule[8];
+    if (_sandhi_jar_judge(jar, q, &rule) == SANDHI_COOKIE_BLOCK) { return true; }
     var pick[2048];
     var n = _sandhi_jar_pick(jar, q, _sandhi_jar_now(jar), &pick);
     var most = _sandhi_jar_opt(jar, SANDHI_COOKIE_OPT_SEND_BYTES);
@@ -1252,8 +1442,12 @@ fn _sandhi_cookie_own_path(q): i64 {
 # Take one Set-Cookie field s[0, n) of the answer to the request `q`: 0, or why it is refused. One
 # that is over takes the cookie out that it names. Under the lock.
 fn _sandhi_jar_take_one(jar, q, s, n): i64 {
-    var verdict = _sandhi_jar_judge(jar, q);
-    if (verdict == SANDHI_COOKIE_BLOCK) { return SANDHI_COOKIE_WHY_SETTING; }
+    var rule[8];
+    var verdict = _sandhi_jar_judge(jar, q, &rule);
+    if (verdict == SANDHI_COOKIE_BLOCK) {
+        if (load64(&rule) != 0) { return SANDHI_COOKIE_WHY_RULE; }
+        return SANDHI_COOKIE_WHY_SETTING;
+    }
     var p[104];
     var why = _sandhi_cookie_parse(s, n, _sandhi_jar_opt(jar, SANDHI_COOKIE_OPT_MAX_BYTES), &p);
     if (why != 0) { return why; }

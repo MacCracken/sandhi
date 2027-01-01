@@ -1383,6 +1383,8 @@ fn _tc_fill_and_free() {
     var jar = _tc_jar(1);
     var i = 0;
     while (i < 60) {
+        sandhi_cookie_jar_rule(jar, SANDHI_COOKIE_ALLOW, _tc_name(i));
+        sandhi_cookie_jar_rule_remove(jar, SANDHI_COOKIE_ALLOW, _tc_name(i / 2));
         _tc_take(jar, _tc_join("https://", _tc_name(i), ".com/"), "a=1; Max-Age=100");
         _tc_take(jar, _tc_join("https://", _tc_name(i), ".com/"), "a=2; Max-Age=100");
         i = i + 1;
@@ -1407,6 +1409,11 @@ fn test_no_jar() {
         assert_eq(sandhi_cookie_jar_on_refused(j, 0, 0), 0 - 1, "the one that is told");
         assert_eq(sandhi_cookie_jar_take(j, "https://example.com/", h, 0), 0, "take");
         assert_eq(sandhi_cookie_jar_line_a(default_alloc(), j, "GET", "https://example.com/", 0), 0, "line");
+        assert_eq(sandhi_cookie_jar_rule(j, SANDHI_COOKIE_BLOCK, "a.com"), 0 - 1, "rule");
+        assert_eq(sandhi_cookie_jar_rule_remove(j, SANDHI_COOKIE_BLOCK, "a.com"), 0, "a rule away");
+        assert_eq(sandhi_cookie_jar_rules_a(default_alloc(), j), 0, "the rules");
+        var rc[8];
+        assert_eq(sandhi_cookie_jar_judge_a(default_alloc(), j, "https://a.com/", 0, &rc), SANDHI_COOKIE_BLOCK, "the verdict");
         i = i + 1;
     }
     return 0;
@@ -1482,6 +1489,204 @@ fn test_threads() {
     return 0;
 }
 
+# ================================================================
+# Rules
+# ================================================================
+
+# The verdict for `url` and the rule that gives it ("-": the setting's).
+fn _tc_judged(jar, url, opts, v, rule) {
+    var c[8];
+    var got = sandhi_cookie_jar_judge_a(default_alloc(), jar, url, opts, &c);
+    assert_eq(got, v, _tc_join("the verdict for ", url, ""));
+    var t = load64(&c);
+    if (t == 0) { t = "-"; }
+    assert_streq(t, rule, "and the rule");
+    return 0;
+}
+
+fn test_rules() {
+    var jar = _tc_jar(0);
+    var block = SANDHI_COOKIE_BLOCK;
+    var allow = SANDHI_COOKIE_ALLOW;
+    var once = SANDHI_COOKIE_SESSION_ONLY;
+    _tc_judged(jar, "https://example.com/", 0, allow, "-");
+    assert_eq(sandhi_cookie_jar_rule(jar, block, "Example.com."), 0, "a rule for a name and what is below it");
+    _tc_judged(jar, "https://example.com/", 0, block, "example.com");
+    _tc_judged(jar, "https://a.b.example.com/", 0, block, "example.com");
+    _tc_judged(jar, "https://badexample.com/", 0, allow, "-");
+    _tc_judged(jar, "https://com/", 0, allow, "-");
+    sandhi_cookie_jar_rule(jar, allow, "www.example.com");
+    _tc_judged(jar, "https://a.www.example.com/", 0, allow, "www.example.com");
+    sandhi_cookie_jar_rule(jar, once, "=www.example.com");
+    _tc_judged(jar, "https://www.example.com/", 0, once, "=www.example.com");
+    _tc_judged(jar, "https://a.www.example.com/", 0, allow, "www.example.com");
+    # both for one name, whichever came first
+    sandhi_cookie_jar_rule(jar, block, "www.example.com");
+    _tc_judged(jar, "https://a.www.example.com/", 0, block, "www.example.com");
+    sandhi_cookie_jar_rule(jar, block, "x.com");
+    sandhi_cookie_jar_rule(jar, allow, "x.com");
+    sandhi_cookie_jar_rule(jar, once, "x.com");
+    _tc_judged(jar, "https://x.com/", 0, block, "x.com");
+    assert_eq(sandhi_cookie_jar_rule_remove(jar, block, "X.com"), 1, "the block is taken away");
+    _tc_judged(jar, "https://x.com/", 0, once, "x.com");
+    assert_eq(sandhi_cookie_jar_rule_remove(jar, block, "x.com"), 0, "it is gone");
+    assert_eq(sandhi_cookie_jar_rule_remove(jar, once, "x.com"), 1, "and the next");
+    _tc_judged(jar, "https://x.com/", 0, allow, "x.com");
+    assert_eq(sandhi_cookie_jar_rule_remove(jar, allow, "=x.com"), 0, "the host alone is another rule");
+    assert_eq(sandhi_cookie_jar_rule_remove(jar, allow, "x.com"), 1, "and the last");
+    _tc_judged(jar, "https://x.com/", 0, allow, "-");
+    assert_eq(sandhi_cookie_jar_rule(jar, block, "com"), 0, "a name of one label");
+    _tc_judged(jar, "https://x.com/", 0, block, "com");
+    _tc_judged(jar, "https://example.com/", 0, block, "example.com");
+    # what is none
+    assert_eq(sandhi_cookie_jar_rule(jar, block, 0), 0 - 1, "no name");
+    assert_eq(sandhi_cookie_jar_rule(jar, block, ""), 0 - 1, "an empty one");
+    assert_eq(sandhi_cookie_jar_rule(jar, block, "="), 0 - 1, "a '=' alone");
+    assert_eq(sandhi_cookie_jar_rule(jar, block, "a..b"), 0 - 1, "no host");
+    assert_eq(sandhi_cookie_jar_rule(jar, block, "==a"), 0 - 1, "nor this");
+    assert_eq(sandhi_cookie_jar_rule(jar, block, "https://a.com/"), 0 - 1, "a URL is none");
+    assert_eq(sandhi_cookie_jar_rule(jar, 3, "a.com"), 0 - 1, "two verdicts at once");
+    assert_eq(sandhi_cookie_jar_rule(jar, 0, "a.com"), 0 - 1, "and none");
+    _tc_judged(jar, "nonsense", 0, block, "-");
+    sandhi_cookie_jar_free(jar);
+    return 0;
+}
+
+# One host in every spelling that a request may have, against the rule that blocks it.
+fn test_rules_and_spellings() {
+    var jar = _tc_jar(0);
+    sandhi_cookie_jar_rule(jar, SANDHI_COOKIE_BLOCK, "ads.example.com");
+    sandhi_cookie_jar_rule(jar, SANDHI_COOKIE_BLOCK, "0::1");
+    sandhi_cookie_jar_rule(jar, SANDHI_COOKIE_BLOCK, "10.1.2.3");
+    _tc_judged(jar, "https://ADS.example.COM/", 0, SANDHI_COOKIE_BLOCK, "ads.example.com");
+    _tc_judged(jar, "https://ads.example.com./", 0, SANDHI_COOKIE_BLOCK, "ads.example.com");
+    _tc_judged(jar, "https://ads.example.com:8443/", 0, SANDHI_COOKIE_BLOCK, "ads.example.com");
+    _tc_judged(jar, "http://[::1]/", 0, SANDHI_COOKIE_BLOCK, "0:0:0:0:0:0:0:1");
+    _tc_judged(jar, "http://[0:0::0:1]/", 0, SANDHI_COOKIE_BLOCK, "0:0:0:0:0:0:0:1");
+    _tc_judged(jar, "http://10.1.2.3/", 0, SANDHI_COOKIE_BLOCK, "10.1.2.3");
+    _tc_judged(jar, "http://9.10.1.2.3/", 0, SANDHI_COOKIE_ALLOW, "-");
+    _tc_judged(jar, "https://ads%2Eexample.com/", 0, SANDHI_COOKIE_BLOCK, "-");
+    _tc_judged(jar, "https://ads.example.com/", 0, SANDHI_COOKIE_BLOCK, "ads.example.com");
+    sandhi_cookie_jar_free(jar);
+    return 0;
+}
+
+fn test_rules_hold() {
+    var jar = _tc_jar(1);
+    var news = _tc_opts("https://news.org/", 0);
+    _tc_take(jar, "https://www.example.com/", "p=1; Domain=example.com");
+    _tc_take(jar, "https://ads.example.com/", "q=1");
+    _tc_sent(jar, "https://ads.example.com/", "p=1; q=1", "before the rule");
+    sandhi_cookie_jar_rule(jar, SANDHI_COOKIE_BLOCK, "ads.example.com");
+    _tc_sent(jar, "https://ads.example.com/", "", "a blocked host gets neither its own nor its parent's");
+    _tc_sent(jar, "https://www.example.com/", "p=1", "the parent is not blocked");
+    assert_eq(_tc_take(jar, "https://ads.example.com/", "r=1; Domain=example.com"), SANDHI_COOKIE_WHY_RULE,
+      "nor can it set one for the parent");
+    assert_eq(_tc_take_o(jar, "https://ads.example.com/", "\x01", news), SANDHI_COOKIE_WHY_RULE, "the rule is the first reason");
+    assert_eq(_tc_count(jar), 2, "a rule takes nothing out");
+    # an allow goes before the jar's setting, not before SameSite
+    assert_eq(_tc_take_o(jar, "https://img.test.com/", "a=1; SameSite=None; Secure", news), SANDHI_COOKIE_WHY_SETTING,
+      "another site's cookie");
+    sandhi_cookie_jar_rule(jar, SANDHI_COOKIE_ALLOW, "test.com");
+    assert_eq(_tc_take_o(jar, "https://img.test.com/", "a=1; SameSite=None; Secure", news), 0, "with an allow");
+    assert_eq(_tc_take_o(jar, "https://img.test.com/", "b=1", news), SANDHI_COOKIE_WHY_SAME_SITE, "SameSite is the server's word");
+    _tc_sent_o(jar, "GET", "https://img.test.com/", news, "a=1", "and it is sent there");
+    sandhi_cookie_jar_set(jar, SANDHI_COOKIE_OPT_TAKE, SANDHI_COOKIES_NONE);
+    _tc_sent(jar, "https://img.test.com/", "a=1", "an allow goes before none at all");
+    _tc_sent(jar, "https://www.example.com/", "", "which holds for the others");
+    # a session rule keeps the end and marks the cookie
+    sandhi_cookie_jar_rule(jar, SANDHI_COOKIE_SESSION_ONLY, "shop.com");
+    _tc_take(jar, "https://shop.com/", "s=1; Max-Age=100");
+    var c = _sandhi_jar_at(jar, _tc_count(jar) - 1);
+    assert_eq(load64(c + _SANDHI_COOKIE_OFF_FLAGS) & SANDHI_COOKIE_F_SESSION, SANDHI_COOKIE_F_SESSION, "held to the session");
+    assert_eq(load64(c + _SANDHI_COOKIE_OFF_EXPIRES) > 0, 1, "with its own end");
+    sandhi_cookie_jar_free(jar);
+    return 0;
+}
+
+fn test_rules_listed() {
+    var jar = _tc_jar(0);
+    assert_eq(vec_len(sandhi_cookie_jar_rules_a(default_alloc(), jar)), 0, "no rules");
+    sandhi_cookie_jar_rule(jar, SANDHI_COOKIE_BLOCK, "a.com");
+    sandhi_cookie_jar_rule(jar, SANDHI_COOKIE_ALLOW, "A.com");
+    sandhi_cookie_jar_rule(jar, SANDHI_COOKIE_SESSION_ONLY, "=b.com");
+    sandhi_cookie_jar_rule(jar, SANDHI_COOKIE_BLOCK, "c.com");
+    sandhi_cookie_jar_rule_remove(jar, SANDHI_COOKIE_BLOCK, "c.com");
+    var v = sandhi_cookie_jar_rules_a(default_alloc(), jar);
+    assert_eq(vec_len(v), 3, "three rules");
+    var seen = 0;
+    var i = 0;
+    while (i < vec_len(v)) {
+        var d = sandhi_cookie_rule_domain(vec_get(v, i));
+        var k = sandhi_cookie_rule_verdict(vec_get(v, i));
+        if (streq(d, "a.com") == 1 && k == SANDHI_COOKIE_BLOCK) { seen = seen | 1; }
+        if (streq(d, "a.com") == 1 && k == SANDHI_COOKIE_ALLOW) { seen = seen | 2; }
+        if (streq(d, "=b.com") == 1 && k == SANDHI_COOKIE_SESSION_ONLY) { seen = seen | 4; }
+        i = i + 1;
+    }
+    assert_eq(seen, 7, "each of them");
+    assert_eq(sandhi_cookie_rule_domain(0), 0, "no rule has no text");
+    assert_eq(sandhi_cookie_rule_verdict(0), 0, "and no verdict");
+    sandhi_cookie_jar_free(jar);
+    return 0;
+}
+
+# A block list of some size: the map grows, and is found and emptied again.
+fn test_rules_many() {
+    var jar = _tc_jar(0);
+    var i = 0;
+    while (i < 2000) {
+        sandhi_cookie_jar_rule(jar, SANDHI_COOKIE_BLOCK, _tc_join(_tc_name(i), ".example", ""));
+        i = i + 1;
+    }
+    _tc_judged(jar, "https://x.n0.example/", 0, SANDHI_COOKIE_BLOCK, "n0.example");
+    _tc_judged(jar, "https://n1999.example/", 0, SANDHI_COOKIE_BLOCK, "n1999.example");
+    _tc_judged(jar, "https://n2000.example/", 0, SANDHI_COOKIE_ALLOW, "-");
+    i = 0;
+    while (i < 2000) {
+        sandhi_cookie_jar_rule_remove(jar, SANDHI_COOKIE_BLOCK, _tc_join(_tc_name(i), ".example", ""));
+        i = i + 1;
+    }
+    _tc_judged(jar, "https://n1999.example/", 0, SANDHI_COOKIE_ALLOW, "-");
+    assert_eq(vec_len(sandhi_cookie_jar_rules_a(default_alloc(), jar)), 0, "none is left");
+    sandhi_cookie_jar_free(jar);
+    return 0;
+}
+
+# Every allocation of a rule refused in turn.
+fn test_rules_no_memory() {
+    var jar = _tc_jar(0);
+    var k = 0;
+    while (k < 8) {
+        fl_fail_after(k);
+        var rc = sandhi_cookie_jar_rule(jar, SANDHI_COOKIE_BLOCK, "a.com");
+        fl_fail_after(0 - 1);
+        if (rc == 0) { break; }
+        assert_eq(rc, 0 - 2, "no memory for a rule");
+        k = k + 1;
+    }
+    assert_eq(k > 0, 1, "it was refused first");
+    _tc_judged(jar, "https://a.com/", 0, SANDHI_COOKIE_BLOCK, "a.com");
+    var i = 0;
+    while (i < 40) {
+        fl_fail_after(1);
+        var r1 = sandhi_cookie_jar_rule(jar, SANDHI_COOKIE_BLOCK, _tc_name(i));
+        fl_fail_after(0 - 1);
+        if (r1 != 0) { assert_eq(sandhi_cookie_jar_rule(jar, SANDHI_COOKIE_BLOCK, _tc_name(i)), 0, "a table that grows, later"); }
+        i = i + 1;
+    }
+    _tc_judged(jar, "https://n39/", 0, SANDHI_COOKIE_BLOCK, "n39");
+    assert_eq(vec_len(sandhi_cookie_jar_rules_a(default_alloc(), jar)), 41, "all of them are there once");
+    var ar = arena_allocator(64);
+    assert_eq(sandhi_cookie_jar_rules_a(ar, jar), 0, "no room for the list");
+    var c[8];
+    while (alloc_via(ar, 8) != 0) { }
+    assert_eq(sandhi_cookie_jar_judge_a(ar, jar, "https://a.com/", 0, &c), 0, "nor for a rule's text");
+    assert_eq(load64(&c), 0, "and none is given");
+    sandhi_cookie_jar_free(jar);
+    return 0;
+}
+
 fn main() {
     alloc_init();
     fl_init();
@@ -1526,6 +1731,14 @@ fn main() {
     test_group("cookie/site");
     test_same_site_sent();
     test_same_site_taken();
+
+    test_group("cookie/rules");
+    test_rules();
+    test_rules_and_spellings();
+    test_rules_hold();
+    test_rules_listed();
+    test_rules_many();
+    test_rules_no_memory();
 
     test_group("cookie/options");
     test_option_ranges();
