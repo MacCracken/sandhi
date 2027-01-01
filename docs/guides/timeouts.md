@@ -40,7 +40,8 @@ at a time can no longer hold a request past its deadline. It is the only knob th
 bounds the lookup (`connect_ms` starts after it). Without it, or when it is longer, the
 lookup's own bound applies: 5 s per address family, the A lookup and then the AAAA one,
 so a name whose nameserver never answers fails `SANDHI_ERR_DISCOVERY` after about 10 s
-(Linux and macOS; on Windows the system resolver's own timing applies). The `_retry` verbs
+(Linux and macOS; about 5 s on AGNOS, which looks up no IPv6 address; on Windows the system
+resolver's own timing applies). The `_retry` verbs
 retry `SANDHI_ERR_DISCOVERY`, and each attempt pays that bound again: about 30 s at the
 default three attempts, plus the backoff between them. `total_ms` bounds each attempt, not
 the sequence.

@@ -20,6 +20,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   browsers and curl (filed by voyager). It goes without the body, and without the headers that were about it; those stay behind
   after a 303 too then. The default stays what it was, a POST again with its body: a program that talks to an API sees no change.
 
+### Fixed
+
+- **dns: on AGNOS a host is found by its name** (filed by voyager). Every request to one failed there, as
+  `SANDHI_ERR_DISCOVERY`: AGNOS has no datagram socket, and sandhi's query goes through one. sandhi asks the stdlib there now, as
+  it does on Windows: over AGNOS's own UDP calls, and the nameserver that the kernel has from its DHCP lease, or the one in
+  `/etc/resolv.conf` when it has none. `total_ms` bounds the lookup. No IPv6 address is looked up there, for AGNOS has no IPv6.
+  Checked against cyrius's scripted fake kernel, not on a booted AGNOS.
+
 ### Changed
 
 - **Struct sizes:** `SANDHI_RESP_STRUCT_SIZE` 56 → 64, `SANDHI_STREAM_RESULT_SIZE` 56 → 64, `SANDHI_DOWNLOAD_RESULT_SIZE` 32 → 64,

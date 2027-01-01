@@ -25,6 +25,10 @@
 #     the stdlib's `net_resolve_ipv4_ms` (the system resolver),
 #     the AAAA lookup answers 0, and resolv.conf is never opened. See
 #     `_sandhi_resolve_read_resolv_conf_a` for why (CYRIUS-2026-0014).
+#   - agnos is another (1.15.0): it has no datagram socket, so the A lookup is
+#     the stdlib's there too, over agnos's own UDP calls, and the nameserver is
+#     the one that the kernel has from its DHCP lease. No IPv6, so the AAAA
+#     lookup answers 0.
 #
 # All RFC 1035 packet building + parsing is inline — it's tight, and
 # pulling in a generic DNS library would inflate the fold-into-stdlib
@@ -737,7 +741,11 @@ fn _sandhi_resolve_ipv6_query_tmo_a(a, host, txid, tmo_ms): i64 {
     #ifdef CYRIUS_TARGET_WIN
     return 0;
     #endif
+    #ifdef CYRIUS_TARGET_AGNOS
+    return 0;
+    #endif
     #ifndef CYRIUS_TARGET_WIN
+    #ifndef CYRIUS_TARGET_AGNOS
     if (net_is_localhost(host)) {
         var lo = alloc_via(a, 16);
         if (lo == 0) { return 0; }
@@ -746,6 +754,7 @@ fn _sandhi_resolve_ipv6_query_tmo_a(a, host, txid, tmo_ms): i64 {
         return lo;
     }
     return _sandhi_resolve_ipv6_query_conf_a(a, host, txid, tmo_ms, "/etc/resolv.conf", 53);
+    #endif
     #endif
 }
 
@@ -917,6 +926,11 @@ fn _sandhi_resolve_ipv4_query_a(a, host, txid): i64 {
 # time passes. It took none, so a request's total_ms did not cover a slow
 # lookup (S4-25). Without a deadline the system resolver's own timing applies,
 # as before. A Windows before 8 cannot cancel one: under a deadline it misses.
+#
+# 1.15.0 — agnos asks through the stdlib as well (`net_resolve_ipv4_ms`, cyrius
+# 6.8.8), within `tmo_ms`. sandhi's own query goes through `udp_socket()`, which
+# agnos does not have: every request to a host by name failed there as DISCOVERY
+# (filed by voyager).
 fn _sandhi_resolve_ipv4_query_tmo_a(a, host, txid, tmo_ms): i64 {
     if (host == 0) { return 0 - 1; }
     if (txid < 0) { return 0 - 1; }
@@ -924,10 +938,15 @@ fn _sandhi_resolve_ipv4_query_tmo_a(a, host, txid, tmo_ms): i64 {
     if (tmo_ms >= _SANDHI_RESOLVE_NO_BOUND) { return net_resolve_ipv4(host); }
     return net_resolve_ipv4_ms(host, tmo_ms);
     #endif
+    #ifdef CYRIUS_TARGET_AGNOS
+    return net_resolve_ipv4_ms(host, tmo_ms);
+    #endif
     #ifndef CYRIUS_TARGET_WIN
+    #ifndef CYRIUS_TARGET_AGNOS
     var local = _sandhi_resolve_local_ipv4(host, "/etc/hosts");
     if (local != 0 - 1) { return local; }
     return _sandhi_resolve_ipv4_query_conf_a(a, host, txid, tmo_ms, "/etc/resolv.conf", 53);
+    #endif
     #endif
 }
 
