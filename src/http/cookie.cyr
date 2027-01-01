@@ -1553,6 +1553,272 @@ fn sandhi_cookie_jar_take(jar, url, headers, opts): i64 {
 }
 
 # ================================================================
+# What a program does with the cookies it has
+# ================================================================
+
+# Overwrite and take out the cookies of `domain`, in the two spellings of a rule: "example.com" with every
+# name below it, "=example.com" alone. 0: all of them. How many went. 1.15.0
+fn sandhi_cookie_jar_remove(jar, domain): i64 {
+    if (_sandhi_jar_ok(jar) == 0) { return 0; }
+    var which = _SANDHI_JAR_ALL;
+    var c[264];
+    if (domain != 0) {
+        var key = _sandhi_cookie_rule_key(domain, &c);
+        if (key == 0) { return 0; }
+        which = _SANDHI_JAR_BELOW;
+        if (key == &c) { which = _SANDHI_JAR_HOST; }
+    }
+    _sandhi_jar_lock(jar);
+    var gone = _sandhi_jar_purge(jar, which, &c + 1, 0);
+    _sandhi_jar_unlock(jar);
+    return gone;
+}
+
+# The jar's cookies in `a`: a vec of copies, the oldest first, for the readers below. 0 for no jar or
+# when `a` has no room. The values are in them, credentials among them: they are the
+# caller's to overwrite. 1.15.0
+fn sandhi_cookie_jar_list_a(a, jar): i64 {
+    if (_sandhi_jar_ok(jar) == 0) { return 0; }
+    var v = vec_new_a(a);
+    if (v == 0) { return 0; }
+    _sandhi_jar_lock(jar);
+    var now = _sandhi_jar_now(jar);
+    var n = load64(jar + _SANDHI_JAR_COUNT);
+    var i = 0;
+    while (i < n) {
+        var c = _sandhi_jar_at(jar, i);
+        if (_sandhi_cookie_ended(c, now) == 0) {
+            var size = load64(c + _SANDHI_COOKIE_OFF_SIZE);
+            var copy = alloc_via(a, size);
+            if (copy == 0) { break; }
+            memcpy(copy, c, size);
+            if (vec_push_a(a, v, copy) < 0) { break; }
+        }
+        i = i + 1;
+    }
+    _sandhi_jar_unlock(jar);
+    if (i < n) { return 0; }
+    return v;
+}
+
+# A cookie of `sandhi_cookie_jar_list_a`. Its name ("" for none), its value, the domain it is for (that host
+# alone when SANDHI_COOKIE_F_HOST_ONLY is in its flags), its path, its end in epoch seconds
+# (0: with the session), its flags, SANDHI_COOKIE_F_*. 1.15.0
+fn sandhi_cookie_name(c): i64 {
+    if (c == 0) { return 0; }
+    return _sandhi_cookie_text(c, _SANDHI_COOKIE_OFF_NAME);
+}
+
+fn sandhi_cookie_value(c): i64 {
+    if (c == 0) { return 0; }
+    return _sandhi_cookie_text(c, _SANDHI_COOKIE_OFF_VALUE);
+}
+
+fn sandhi_cookie_domain(c): i64 {
+    if (c == 0) { return 0; }
+    return _sandhi_cookie_text(c, _SANDHI_COOKIE_OFF_DOMAIN);
+}
+
+fn sandhi_cookie_path(c): i64 {
+    if (c == 0) { return 0; }
+    return _sandhi_cookie_text(c, _SANDHI_COOKIE_OFF_PATH);
+}
+
+fn sandhi_cookie_expires(c): i64 {
+    if (c == 0) { return 0; }
+    return load64(c + _SANDHI_COOKIE_OFF_EXPIRES);
+}
+
+fn sandhi_cookie_flags(c): i64 {
+    if (c == 0) { return 0; }
+    return load64(c + _SANDHI_COOKIE_OFF_FLAGS);
+}
+
+# ================================================================
+# Saving and loading
+# ================================================================
+#
+# Text, a first line and then one line a cookie:
+#   domain TAB path TAB flags TAB end TAB name=value LF
+# The value is last, for it may hold a TAB; the '=' is always there. sandhi opens no file.
+
+# The first line of a saved jar.
+fn _sandhi_cookie_file_head(): i64 { return "sandhi cookies 1\n"; }
+
+# 1 when the cookie `c` belongs in a saved jar: it has an end that has not passed, and no rule blocks
+# its domain or holds it to the session. Under the lock.
+fn _sandhi_jar_saves(jar, c, now): bool {
+    if (load64(c + _SANDHI_COOKIE_OFF_EXPIRES) == 0 || _sandhi_cookie_ended(c, now) == 1) { return false; }
+    if ((load64(c + _SANDHI_COOKIE_OFF_FLAGS) & SANDHI_COOKIE_F_SESSION) != 0) { return false; }
+    var cell[264];
+    var rule[8];
+    var dom = _sandhi_cookie_text(c, _SANDHI_COOKIE_OFF_DOMAIN);
+    store8(&cell, 61);
+    memcpy(&cell + 1, dom, strlen(dom) + 1);
+    return (_sandhi_jar_rule_for(jar, &cell, &rule) & (SANDHI_COOKIE_BLOCK | SANDHI_COOKIE_SESSION_ONLY)) == 0;
+}
+
+# The cstr `s` and the byte `sep` at t + w; where the next one goes.
+fn _sandhi_cookie_file_put(t, w, s, sep): i64 {
+    var n = strlen(s);
+    memcpy(t + w, s, n);
+    store8(t + w + n, sep);
+    return w + n + 1;
+}
+
+# The jar's cookies as text in `a`, a cstr, for `sandhi_cookie_jar_load`; 0 for no jar or when `a` has no
+# room. Cookies that end with the session are not in it, nor those that a rule blocks or holds to the
+# session, nor the rules and options. Whoever can read the text can use the sessions in it: keep the
+# file to its owner (mode 0600), write it beside the old one and rename it. 1.15.0
+fn sandhi_cookie_jar_save_a(a, jar): i64 {
+    if (_sandhi_jar_ok(jar) == 0) { return 0; }
+    var head = _sandhi_cookie_file_head();
+    _sandhi_jar_lock(jar);
+    var now = _sandhi_jar_now(jar);
+    var n = load64(jar + _SANDHI_JAR_COUNT);
+    var total = strlen(head) + 1;
+    var i = 0;
+    while (i < n) {
+        # The texts, their four ends, and two numbers with theirs, each of 20 digits at most.
+        total = total + load64(_sandhi_jar_at(jar, i) + _SANDHI_COOKIE_OFF_SIZE) - _SANDHI_COOKIE_HEAD + 42;
+        i = i + 1;
+    }
+    var t = alloc_via(a, total);
+    if (t != 0) {
+        var w = strlen(head);
+        memcpy(t, head, w);
+        i = 0;
+        while (i < n) {
+            var c = _sandhi_jar_at(jar, i);
+            if (_sandhi_jar_saves(jar, c, now) == 1) { w = _sandhi_cookie_file_line(t, w, c); }
+            i = i + 1;
+        }
+        store8(t + w, 0);
+    }
+    _sandhi_jar_unlock(jar);
+    return t;
+}
+
+# The line of the cookie `c` at t + w; where the next one goes.
+fn _sandhi_cookie_file_line(t, w, c): i64 {
+    w = _sandhi_cookie_file_put(t, w, sandhi_cookie_domain(c), 9);
+    w = _sandhi_cookie_file_put(t, w, sandhi_cookie_path(c), 9);
+    w = w + fmt_int_buf(sandhi_cookie_flags(c), t + w);
+    store8(t + w, 9);
+    w = w + 1;
+    w = w + fmt_int_buf(sandhi_cookie_expires(c), t + w);
+    store8(t + w, 9);
+    w = w + 1;
+    w = _sandhi_cookie_file_put(t, w, sandhi_cookie_name(c), 61);
+    return _sandhi_cookie_file_put(t, w, sandhi_cookie_value(c), 10);
+}
+
+# The number in s[b, e), or -1 when it is none or has over 15 digits.
+fn _sandhi_cookie_file_num(s, b, e): i64 {
+    var v[8];
+    var k = _sandhi_cookie_num(s, b, e, 15, &v);
+    if (k < 1 || k > 15 || b + k != e) { return 0 - 1; }
+    return load64(&v);
+}
+
+# 1 when `fl` are flags that a saved cookie can have: no unknown one, none of the session, one SameSite
+# at most.
+fn _sandhi_cookie_file_flags_ok(fl): bool {
+    if (fl < 0 || (fl & SANDHI_COOKIE_F_SESSION) != 0 || fl >= SANDHI_COOKIE_F_CROSS * 2) { return false; }
+    var ss = fl & (SANDHI_COOKIE_F_LAX | SANDHI_COOKIE_F_STRICT | SANDHI_COOKIE_F_CROSS);
+    return (ss & (ss - 1)) == 0;
+}
+
+# Put the cookie of the saved line s[b, e) into the jar: 1, or 0 when the line is left out. It is
+# held to what an answer is held to.
+fn _sandhi_jar_load_line(jar, s, b, e): bool {
+    var t1 = _sandhi_cookie_find(s, b, e, 9);
+    var t2 = _sandhi_cookie_find(s, t1 + 1, e, 9);
+    var t3 = _sandhi_cookie_find(s, t2 + 1, e, 9);
+    var t4 = _sandhi_cookie_find(s, t3 + 1, e, 9);
+    if (t4 >= e) { return false; }
+    var cell[264];
+    var dom = &cell + 1;
+    var dl = t1 - b;
+    if (_sandhi_cookie_canon(s + b, dl, &cell) != dl || dl == 0 || memeq(dom, s + b, dl) != 1) { return false; }
+    var path = s + t1 + 1;
+    var pl = t2 - t1 - 1;
+    if (pl < 1 || pl > _SANDHI_COOKIE_ATTR_MAX || load8(path) != 47) { return false; }
+    var i = 0;
+    while (i < pl) {
+        if (load8(path + i) <= 32 || load8(path + i) == 127) { return false; }
+        i = i + 1;
+    }
+    var fl = _sandhi_cookie_file_num(s, t2 + 1, t3);
+    var end = _sandhi_cookie_file_num(s, t3 + 1, t4);
+    if (_sandhi_cookie_file_flags_ok(fl) == 0 || end <= 0) { return false; }
+    if ((fl & SANDHI_COOKIE_F_HOST_ONLY) == 0 && _sandhi_cookie_is_addr(dom) == 1) { return false; }
+    # name=value is the first part of a field, and is read as one.
+    var f = s + t4 + 1;
+    var n = e - t4 - 1;
+    if (_sandhi_cookie_find(f, 0, n, 59) < n || _sandhi_cookie_find(f, 0, n, 61) == n) { return false; }
+    _sandhi_jar_lock(jar);
+    var check = load64(jar + _SANDHI_JAR_SUFFIX_FN);
+    var ctx = load64(jar + _SANDHI_JAR_SUFFIX_CTX);
+    _sandhi_jar_unlock(jar);
+    var self[8];
+    var site = _sandhi_cookie_site(dom, check, ctx, &self);
+    if (site >= 0) { site = dom + site; }
+    else { site = 0; }
+    _sandhi_jar_lock(jar);
+    var ok = _sandhi_jar_load_one(jar, f, n, dom, site, path, pl, fl, end);
+    _sandhi_jar_unlock(jar);
+    return ok == 1;
+}
+
+# The rest of it under the lock.
+fn _sandhi_jar_load_one(jar, f, n, dom, site, path, pl, fl, end): bool {
+    var p[104];
+    if (_sandhi_cookie_parse(f, n, _sandhi_jar_opt(jar, SANDHI_COOKIE_OPT_MAX_BYTES), &p) != 0) { return false; }
+    var nm = f + load64(&p + _SANDHI_COOKIE_P_NAME);
+    var nl = f + load64(&p + _SANDHI_COOKIE_P_NAME + 8) - nm;
+    var va = f + load64(&p + _SANDHI_COOKIE_P_VALUE);
+    var vl = f + load64(&p + _SANDHI_COOKIE_P_VALUE + 8) - va;
+    var own_domain = 1;
+    if ((fl & SANDHI_COOKIE_F_HOST_ONLY) != 0) { own_domain = 0; }
+    if (_sandhi_cookie_prefix_ok(nm, nl, va, vl, fl, own_domain, 1, path, pl) == 0) { return false; }
+    if ((fl & SANDHI_COOKIE_F_CROSS) != 0 && (fl & SANDHI_COOKIE_F_SECURE) == 0
+      && _sandhi_jar_opt(jar, SANDHI_COOKIE_OPT_SAME_SITE) != SANDHI_COOKIE_SAME_SITE_OFF) {
+        return false;
+    }
+    var now = _sandhi_jar_now(jar);
+    var longest = _sandhi_jar_opt(jar, SANDHI_COOKIE_OPT_MAX_AGE);
+    if (now != 0) {
+        if (end <= now) { return false; }
+        if (end > now + longest) { end = now + longest; }
+    }
+    var c = _sandhi_cookie_make(nm, nl, va, vl, dom, path, pl, fl, end);
+    if (c == 0) { return false; }
+    return _sandhi_jar_put(jar, c, _sandhi_jar_same(jar, nm, nl, dom, path, pl, fl), site, now, 1) == 0;
+}
+
+# Put the cookies of a saved text s[0, n) into the jar, beside those that it has: how many, or -1 when the
+# text is no saved jar. A line that is not as it should be is left out, and so is a last one
+# without its end: a file that was cut short must not give half a credential. An end that is
+# further away than the jar keeps a cookie is brought nearer. The rules are not asked: sending and
+# the next saving do that. 1.15.0
+fn sandhi_cookie_jar_load(jar, s, n): i64 {
+    var head = _sandhi_cookie_file_head();
+    var hl = strlen(head);
+    if (_sandhi_jar_ok(jar) == 0 || s == 0 || n < hl) { return 0 - 1; }
+    if (memeq(s, head, hl) != 1) { return 0 - 1; }
+    var taken = 0;
+    var i = hl;
+    loop {
+        var e = _sandhi_cookie_find(s, i, n, 10);
+        if (e >= n) { return taken; }
+        if (_sandhi_jar_load_line(jar, s, i, e) == 1) { taken = taken + 1; }
+        i = e + 1;
+    }
+    return taken;
+}
+
+# ================================================================
 # A request's options
 # ================================================================
 

@@ -1412,6 +1412,10 @@ fn test_no_jar() {
         assert_eq(sandhi_cookie_jar_rule(j, SANDHI_COOKIE_BLOCK, "a.com"), 0 - 1, "rule");
         assert_eq(sandhi_cookie_jar_rule_remove(j, SANDHI_COOKIE_BLOCK, "a.com"), 0, "a rule away");
         assert_eq(sandhi_cookie_jar_rules_a(default_alloc(), j), 0, "the rules");
+        assert_eq(sandhi_cookie_jar_remove(j, 0), 0, "remove");
+        assert_eq(sandhi_cookie_jar_list_a(default_alloc(), j), 0, "list");
+        assert_eq(sandhi_cookie_jar_save_a(default_alloc(), j), 0, "save");
+        assert_eq(sandhi_cookie_jar_load(j, "sandhi cookies 1\n", 17), 0 - 1, "load");
         var rc[8];
         assert_eq(sandhi_cookie_jar_judge_a(default_alloc(), j, "https://a.com/", 0, &rc), SANDHI_COOKIE_BLOCK, "the verdict");
         i = i + 1;
@@ -1687,6 +1691,228 @@ fn test_rules_no_memory() {
     return 0;
 }
 
+# ================================================================
+# Listing, removing, saving and loading
+# ================================================================
+
+fn test_list() {
+    var jar = _tc_jar(1);
+    assert_eq(vec_len(sandhi_cookie_jar_list_a(default_alloc(), jar)), 0, "an empty jar");
+    _tc_take(jar, "https://www.example.com/x/y", "a=1; Domain=example.com; HttpOnly; Max-Age=100");
+    _tc_take(jar, "https://other.com/", "=v; Secure; SameSite=Strict");
+    _tc_take(jar, "https://www.example.com/x/y", "a=2; Domain=example.com; HttpOnly; Max-Age=100");
+    var v = sandhi_cookie_jar_list_a(default_alloc(), jar);
+    assert_eq(vec_len(v), 2, "two cookies");
+    var c = vec_get(v, 0);
+    assert_streq(sandhi_cookie_name(c), "a", "the oldest first: its name");
+    assert_streq(sandhi_cookie_value(c), "2", "its value");
+    assert_streq(sandhi_cookie_domain(c), "example.com", "its domain");
+    assert_streq(sandhi_cookie_path(c), "/x", "its path");
+    assert_eq(sandhi_cookie_flags(c), SANDHI_COOKIE_F_HTTP_ONLY, "its flags");
+    var left = sandhi_cookie_expires(c) - clock_epoch_secs();
+    assert_eq(left >= 98 && left <= 100, 1, "its end");
+    c = vec_get(v, 1);
+    assert_streq(sandhi_cookie_name(c), "", "one without a name");
+    assert_eq(sandhi_cookie_flags(c), SANDHI_COOKIE_F_SECURE | SANDHI_COOKIE_F_STRICT | SANDHI_COOKIE_F_HOST_ONLY, "its flags");
+    assert_eq(sandhi_cookie_expires(c), 0, "for the session");
+    # a copy: what is done with it does not reach the jar
+    store8(sandhi_cookie_value(c), 120);
+    _tc_sent(jar, "https://other.com/", "v", "the jar's own is as it was");
+    store64(_sandhi_jar_at(jar, 0) + _SANDHI_COOKIE_OFF_EXPIRES, 1);
+    assert_eq(vec_len(sandhi_cookie_jar_list_a(default_alloc(), jar)), 1, "one that has ended is not listed");
+    var ar = arena_allocator(128);
+    _tc_take(jar, "https://other.com/", "w=2");
+    _tc_take(jar, "https://other.com/", "x=2");
+    assert_eq(sandhi_cookie_jar_list_a(ar, jar), 0, "no room for the list");
+    assert_eq(sandhi_cookie_name(0), 0, "no cookie has no name");
+    assert_eq(sandhi_cookie_value(0) | sandhi_cookie_domain(0) | sandhi_cookie_path(0), 0, "nor the other texts");
+    assert_eq(sandhi_cookie_expires(0) | sandhi_cookie_flags(0), 0, "nor the numbers");
+    sandhi_cookie_jar_free(jar);
+    return 0;
+}
+
+fn test_remove() {
+    var jar = _tc_jar(1);
+    _tc_take(jar, "https://example.com/", "a=1");
+    _tc_take(jar, "https://www.example.com/", "b=1");
+    _tc_take(jar, "https://www.example.com/", "c=1; Domain=example.com");
+    _tc_take(jar, "https://badexample.com/", "d=1");
+    _tc_take(jar, "https://x.other.com/", "e=1");
+    _tc_take(jar, "http://[::1]/", "f=1");
+    var p = _tc_value_at(jar, 1);
+    assert_eq(sandhi_cookie_jar_remove(jar, "=Example.com"), 2, "a domain alone");
+    _tc_sent(jar, "https://www.example.com/", "b=1", "what is below it stays");
+    assert_eq(sandhi_cookie_jar_remove(jar, "example.com"), 1, "and with what is below");
+    _tc_wiped(p, "a value that was removed");
+    assert_eq(sandhi_cookie_jar_remove(jar, "example.com"), 0, "nothing is left of it");
+    assert_eq(sandhi_cookie_jar_remove(jar, "no host"), 0, "no host");
+    assert_eq(sandhi_cookie_jar_remove(jar, ""), 0, "an empty text is not everything");
+    assert_eq(sandhi_cookie_jar_remove(jar, "0::1"), 1, "an address in another spelling");
+    _tc_sent(jar, "https://badexample.com/", "d=1", "another name with the same end");
+    assert_eq(sandhi_cookie_jar_remove(jar, 0), 2, "all of them");
+    assert_eq(_tc_count(jar), 0, "the jar is empty");
+    _tc_take(jar, "https://example.com/", "a=1");
+    _tc_sent(jar, "https://example.com/", "a=1", "and goes on");
+    sandhi_cookie_jar_free(jar);
+    return 0;
+}
+
+fn test_save() {
+    var jar = _tc_jar(1);
+    assert_streq(sandhi_cookie_jar_save_a(default_alloc(), jar), "sandhi cookies 1\n", "an empty jar is its first line");
+    _tc_take(jar, "https://www.example.com/", "a=b=c\td; Domain=example.com; Path=/x; HttpOnly; Max-Age=1000");
+    _tc_take(jar, "https://www.example.com/", "session=1");
+    _tc_take(jar, "https://www.example.com/", "novalue=; Max-Age=1000; Secure; SameSite=None");
+    _tc_take(jar, "https://www.example.com/", "noname; Max-Age=1000");
+    _tc_take(jar, "http://[::1]:8080/", "six=1; Max-Age=1000");
+    store64(_sandhi_jar_at(jar, 0) + _SANDHI_COOKIE_OFF_EXPIRES, 1900000000);
+    store64(_sandhi_jar_at(jar, 2) + _SANDHI_COOKIE_OFF_EXPIRES, 1900000001);
+    store64(_sandhi_jar_at(jar, 3) + _SANDHI_COOKIE_OFF_EXPIRES, 1900000002);
+    store64(_sandhi_jar_at(jar, 4) + _SANDHI_COOKIE_OFF_EXPIRES, 1900000003);
+    var want = "sandhi cookies 1\nexample.com\t/x\t2\t1900000000\ta=b=c\td\nwww.example.com\t/\t69\t1900000001\tnovalue=\nwww.example.com\t/\t4\t1900000002\t=noname\n0:0:0:0:0:0:0:1\t/\t4\t1900000003\tsix=1\n";
+    var t = sandhi_cookie_jar_save_a(default_alloc(), jar);
+    assert_streq(t, want, "the text of a jar");
+    var two = _tc_jar(1);
+    _tc_take(two, "https://old.com/", "old=1");
+    _tc_take(two, "https://www.example.com/x", "noname; Path=/; Max-Age=5");
+    sandhi_cookie_jar_set(two, SANDHI_COOKIE_OPT_MAX_AGE, 1 << 40);
+    assert_eq(sandhi_cookie_jar_load(two, t, strlen(t)), 4, "four cookies are loaded");
+    assert_eq(_tc_count(two), 5, "beside the old ones, in the place of the same one");
+    _tc_sent(two, "https://www.example.com/x", "a=b=c\td; noname; novalue=", "and go where they went");
+    _tc_sent(two, "https://old.com/", "old=1", "the old one is there");
+    sandhi_cookie_jar_remove(two, "www.example.com");
+    sandhi_cookie_jar_remove(two, "old.com");
+    assert_streq(sandhi_cookie_jar_save_a(default_alloc(), two),
+      "sandhi cookies 1\nexample.com\t/x\t2\t1900000000\ta=b=c\td\n0:0:0:0:0:0:0:1\t/\t4\t1900000003\tsix=1\n", "saved again");
+    sandhi_cookie_jar_free(two);
+    # what a rule holds back, also one that came after the cookie
+    sandhi_cookie_jar_rule(jar, SANDHI_COOKIE_BLOCK, "=www.example.com");
+    sandhi_cookie_jar_rule(jar, SANDHI_COOKIE_SESSION_ONLY, "::1");
+    assert_streq(sandhi_cookie_jar_save_a(default_alloc(), jar), "sandhi cookies 1\nexample.com\t/x\t2\t1900000000\ta=b=c\td\n",
+      "a blocked one and one for the session are not saved");
+    _tc_take(jar, "http://[::1]/", "six=2; Max-Age=1000");
+    sandhi_cookie_jar_rule_remove(jar, SANDHI_COOKIE_SESSION_ONLY, "::1");
+    sandhi_cookie_jar_rule_remove(jar, SANDHI_COOKIE_BLOCK, "=www.example.com");
+    assert_eq(strstr(sandhi_cookie_jar_save_a(default_alloc(), jar), "six=") < 0, 1,
+      "one that was taken for the session stays so");
+    assert_eq(strstr(sandhi_cookie_jar_save_a(default_alloc(), jar), "noname") >= 0, 1, "the others are back");
+    store64(_sandhi_jar_at(jar, 0) + _SANDHI_COOKIE_OFF_EXPIRES, 1);
+    assert_eq(strstr(sandhi_cookie_jar_save_a(default_alloc(), jar), "a=b=c") < 0, 1, "one that has ended is not");
+    var ar = arena_allocator(64);
+    assert_eq(sandhi_cookie_jar_save_a(ar, jar), 0, "no room for the text");
+    sandhi_cookie_jar_free(jar);
+    return 0;
+}
+
+# How many cookies come from the lines `t` behind the first one.
+fn _tc_loads(jar, t, want) {
+    var text = _tc_join("sandhi cookies 1\n", t, "");
+    assert_eq(sandhi_cookie_jar_load(jar, text, strlen(text)), want, _tc_join("load: ", t, ""));
+    return 0;
+}
+
+fn test_load_refuses() {
+    var jar = _tc_jar(1);
+    assert_eq(sandhi_cookie_jar_load(jar, "", 0), 0 - 1, "nothing is no saved jar");
+    assert_eq(sandhi_cookie_jar_load(jar, 0, 0), 0 - 1, "nor is 0");
+    assert_eq(sandhi_cookie_jar_load(jar, "sandhi cookies 2\na", 18), 0 - 1, "nor another first line");
+    assert_eq(sandhi_cookie_jar_load(jar, "sandhi cookies 1\n", 16), 0 - 1, "nor half of it");
+    assert_eq(sandhi_cookie_jar_load(jar, "sandhi cookies 1\n", 17), 0, "the first line alone is an empty jar");
+    _tc_loads(jar, "a.com\t/\t4\t1900000000\ta=1\n", 1);
+    _tc_loads(jar, "a.com\t/\t4\t1900000000\ta=1\nb.com\t/\t4\t1900000000\tb=secret", 1);
+    _tc_loads(jar, "\n\n a \na.com\t/\t4\t1900000000\ta=1\n\n", 1);
+    _tc_loads(jar, "A.com\t/\t4\t1900000000\ta=1\n", 0);
+    _tc_loads(jar, "a.com.\t/\t4\t1900000000\ta=1\n", 0);
+    _tc_loads(jar, "::1\t/\t4\t1900000000\ta=1\n", 0);
+    _tc_loads(jar, "\t/\t4\t1900000000\ta=1\n", 0);
+    _tc_loads(jar, "a b\t/\t4\t1900000000\ta=1\n", 0);
+    _tc_loads(jar, "a.com\t\t4\t1900000000\ta=1\n", 0);
+    _tc_loads(jar, "a.com\tx\t4\t1900000000\ta=1\n", 0);
+    _tc_loads(jar, "a.com\t/x y\t4\t1900000000\ta=1\n", 0);
+    _tc_loads(jar, "a.com\t/a;b\t4\t1900000000\ta=1\n", 1);
+    _tc_loads(jar, "a.com\t/\t\t1900000000\ta=1\n", 0);
+    _tc_loads(jar, "a.com\t/\t-4\t1900000000\ta=1\n", 0);
+    _tc_loads(jar, "a.com\t/\t4x\t1900000000\ta=1\n", 0);
+    _tc_loads(jar, "a.com\t/\t128\t1900000000\ta=1\n", 0);
+    _tc_loads(jar, "a.com\t/\t12\t1900000000\ta=1\n", 0);
+    _tc_loads(jar, "a.com\t/\t52\t1900000000\ta=1\n", 0);
+    _tc_loads(jar, "a.com\t/\t68\t1900000000\ta=1\n", 0);
+    _tc_loads(jar, "a.com\t/\t69\t1900000000\ta=1\n", 1);
+    _tc_loads(jar, "a.com\t/\t4\t0\ta=1\n", 0);
+    _tc_loads(jar, "a.com\t/\t4\t1\ta=1\n", 0);
+    _tc_loads(jar, "a.com\t/\t4\t9999999999999999\ta=1\n", 0);
+    _tc_loads(jar, "a.com\t/\t4\t1900000000\ta\n", 0);
+    _tc_loads(jar, "a.com\t/\t4\t1900000000\n", 0);
+    _tc_loads(jar, "a.com\t/\t4\t1900000000\t=\n", 0);
+    _tc_loads(jar, "a.com\t/\t4\t1900000000\t=a=b\n", 0);
+    _tc_loads(jar, "a.com\t/\t4\t1900000000\ta=1; Path=/\n", 0);
+    _tc_loads(jar, "a.com\t/\t4\t1900000000\ta=1\x0d\n", 0);
+    _tc_loads(jar, "a.com\t/\t4\t1900000000\t__Host-a=1\n", 0);
+    _tc_loads(jar, "a.com\t/\t1\t1900000000\t__Host-a=1\n", 0);
+    _tc_loads(jar, "a.com\t/x\t5\t1900000000\t__Host-a=1\n", 0);
+    _tc_loads(jar, "a.com\t/\t5\t1900000000\t__Host-a=1\n", 1);
+    _tc_loads(jar, "10.1.2.3\t/\t0\t1900000000\ta=1\n", 0);
+    _tc_loads(jar, "10.1.2.3\t/\t4\t1900000000\ta=1\n", 1);
+    sandhi_cookie_jar_set(jar, SANDHI_COOKIE_OPT_SAME_SITE, SANDHI_COOKIE_SAME_SITE_OFF);
+    _tc_loads(jar, "a.com\t/\t68\t1900000000\ta=1\n", 1);
+    sandhi_cookie_jar_set(jar, SANDHI_COOKIE_OPT_MAX_BYTES, 4);
+    _tc_loads(jar, "a.com\t/\t4\t1900000000\tab=12\na.com\t/\t4\t1900000000\tab=123\n", 1);
+    sandhi_cookie_jar_free(jar);
+    return 0;
+}
+
+fn test_load_bounds() {
+    var jar = _tc_jar(1);
+    # the paths of 1,024 bytes and one more; an end beyond 400 days
+    _tc_loads(jar, _tc_join("a.com\t/", _tc_rep(112, 1023), "\t4\t1900000000\ta=1\n"), 1);
+    _tc_loads(jar, _tc_join("a.com\t/", _tc_rep(112, 1024), "\t4\t1900000000\ta=1\n"), 0);
+    sandhi_cookie_jar_remove(jar, 0);
+    _tc_loads(jar, "a.com\t/\t4\t253402300799\ta=1\n", 1);
+    var left = load64(_sandhi_jar_at(jar, 0) + _SANDHI_COOKIE_OFF_EXPIRES) - clock_epoch_secs();
+    assert_eq(left >= 34559998 && left <= 34560000, 1, "400 days from now at most");
+    # a domain cookie is not wider in a jar without the check
+    _tc_loads(jar, "example.com\t/\t0\t1900000000\td=1\n", 1);
+    _tc_sent(jar, "https://www.example.com/", "d=1", "with the check");
+    sandhi_cookie_jar_suffix_check(jar, 0, 0);
+    _tc_sent(jar, "https://www.example.com/", "", "without it");
+    # and one for a public suffix goes nowhere but there
+    sandhi_cookie_jar_suffix_check(jar, &_tc_suffix, 0);
+    _tc_loads(jar, "github.io\t/\t0\t1900000000\te=1\n", 1);
+    _tc_sent(jar, "https://me.github.io/", "", "a file cannot set one for a public suffix");
+    # the limits hold for a file too
+    sandhi_cookie_jar_set(jar, SANDHI_COOKIE_OPT_PER_DOMAIN, 2);
+    _tc_loads(jar, "b.com\t/\t4\t1900000000\ta=1\nb.com\t/\t4\t1900000000\tb=1\nb.com\t/\t4\t1900000000\tc=1\n", 3);
+    _tc_sent(jar, "https://b.com/", "b=1; c=1", "the last two of a domain that may have two");
+    # no memory: what fits is loaded
+    fl_fail_after(0);
+    var text = "sandhi cookies 1\nc.com\t/\t4\t1900000000\ta=1\n";
+    var got = sandhi_cookie_jar_load(jar, text, strlen(text));
+    fl_fail_after(0 - 1);
+    assert_eq(got, 0, "no memory for a cookie of the file");
+    sandhi_cookie_jar_free(jar);
+    return 0;
+}
+
+# A file that was cut at any byte gives whole cookies alone.
+fn test_load_cut_short() {
+    var t = "sandhi cookies 1\na.com\t/\t4\t1900000000\ta=secret\nb.com\t/\t4\t1900000000\tb=secret\n";
+    var bad = 0;
+    var n = 17;
+    while (n <= strlen(t)) {
+        var jar = _tc_jar(0);
+        var got = sandhi_cookie_jar_load(jar, t, n);
+        var l = sandhi_cookie_jar_line_a(default_alloc(), jar, "GET", "https://a.com/", 0);
+        if (l != 0) { if (streq(l, "a=secret") != 1) { bad = bad + 1; } }
+        l = sandhi_cookie_jar_line_a(default_alloc(), jar, "GET", "https://b.com/", 0);
+        if (l != 0) { if (streq(l, "b=secret") != 1) { bad = bad + 1; } }
+        if (got != _tc_count(jar)) { bad = bad + 1; }
+        sandhi_cookie_jar_free(jar);
+        n = n + 1;
+    }
+    assert_eq(bad, 0, "no half of a credential at any length");
+    return 0;
+}
+
 fn main() {
     alloc_init();
     fl_init();
@@ -1739,6 +1965,14 @@ fn main() {
     test_rules_listed();
     test_rules_many();
     test_rules_no_memory();
+
+    test_group("cookie/kept");
+    test_list();
+    test_remove();
+    test_save();
+    test_load_refuses();
+    test_load_bounds();
+    test_load_cut_short();
 
     test_group("cookie/options");
     test_option_ranges();
