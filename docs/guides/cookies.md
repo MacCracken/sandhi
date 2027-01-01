@@ -29,6 +29,9 @@ sandhi_cookie_jar_free(jar);       # overwrites every cookie
   redirect set is taken first. So a login that answers 302 works. Nothing of the first host goes
   to the second.
 - Every answer counts, a 404 and a 401 too. One that sandhi refuses as malformed sets nothing.
+- **A cookie belongs to a host, not to a port** (RFC 10025 §8.5). Every port of the host gets it, and two
+  services on one machine see each other's. `http://127.0.0.1./`, an address with a dot behind it, has
+  no cookies: it is a name that a nameserver is asked for.
 - **Headers that hold a `Cookie` of your own go out as they are**, without the jar's. What the
   answer sets is taken all the same.
 - When the line does not fit in the request's allocator, the request is `SANDHI_ERR_INTERNAL`

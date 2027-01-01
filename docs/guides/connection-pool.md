@@ -168,7 +168,7 @@ hands back to the caller — you don't have to do anything.
   take them: `sandhi_http_pool_free` does (see [Ending a pool](#ending-a-pool)). An HTTP/2 route that an
   `_auto` promotion used also keeps a list of the connections the promotion built for it,
   about 150 bytes from the pool's allocator, made by its first promotion (since 1.14.1).
-- **Per idle conn:** a 64-byte conn record (`SANDHI_CONN_STRUCT_SIZE`; a freelist block
+- **Per idle conn:** a 72-byte conn record (`SANDHI_CONN_STRUCT_SIZE`; a freelist block
   for plaintext), and for TLS the conn's own connection arena (about 192 KB at its high
   water), held until the conn is closed. There is no separate idle record: a conn's put
   time is in the conn.
