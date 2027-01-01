@@ -1125,6 +1125,28 @@ fn test_limit_per_site() {
     return 0;
 }
 
+# A public suffix is a site alone: its own cookies put out none of the sites below it. By an answer and
+# by a loaded file.
+fn test_limit_of_a_suffix() {
+    var jar = _tc_jar(1);
+    var i = 0;
+    while (i < 180) {
+        _tc_take(jar, _tc_join("https://u", _tc_name(i), ".github.io/"), "s=1");
+        i = i + 1;
+    }
+    _tc_take(jar, "https://github.io/", "a=1");
+    assert_eq(_tc_count(jar), 181, "180 sites below a suffix, and its own");
+    _tc_sent(jar, "https://un0.github.io/", "s=1", "the longest unused one is still there");
+    var t = "sandhi cookies 1\ngithub.io\t/\t4\t1830000000\tb=1\n";
+    assert_eq(sandhi_cookie_jar_load(jar, t, strlen(t)), 1, "one from a file");
+    assert_eq(_tc_count(jar), 182, "puts out none either");
+    sandhi_cookie_jar_set(jar, SANDHI_COOKIE_OPT_PER_DOMAIN, 2);
+    _tc_take(jar, "https://github.io/", "c=1");
+    assert_eq(_tc_count(jar), 182, "its own limit is that of a domain");
+    sandhi_cookie_jar_free(jar);
+    return 0;
+}
+
 fn test_limit_total() {
     var jar = _tc_jar(0);
     var i = 0;
@@ -2654,6 +2676,7 @@ fn main() {
     test_limit_bytes();
     test_limit_per_domain();
     test_limit_per_site();
+    test_limit_of_a_suffix();
     test_limit_total();
     test_limit_fields();
     test_limit_sent();

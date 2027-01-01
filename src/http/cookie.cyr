@@ -442,8 +442,8 @@ fn _sandhi_cookie_below(h, d): bool {
 
 # Where in the host `h` the name of its site begins: the shortest name above or equal to `h` that
 # is no public suffix, by the program's `check(ctx, name)`. -1 without a check. The word at
-# `self_cell` becomes 1 when `h` is a public suffix itself. A name without a dot counts as one and
-# is not asked; an address is its own site.
+# `self_cell` becomes 1 when `h` is a public suffix itself: it is a site alone, and the names below it
+# are others'. A name without a dot counts as one and is not asked; an address is its own site.
 #
 # §5.7 asks of the one name in `Domain` alone. Below a suffix such as *.compute.amazonaws.com
 # a host could then set a cookie for amazonaws.com, which is no suffix; so the walk begins at the
@@ -895,7 +895,8 @@ fn _sandhi_jar_tick(jar): i64 {
 
 # Put the new cookie `c` into the jar, in the place of slot `old`, or with -1 behind the others,
 # for which room is made: in its domain, in `site` (0: none is known) and in the jar. 0, or
-# SANDHI_COOKIE_WHY_NO_ROOM, and then `c` is gone. Under the lock.
+# SANDHI_COOKIE_WHY_NO_ROOM, and then `c` is gone. `site` is 0 for a public suffix too: what
+# is below it is no part of its site, and would be put out for it. Under the lock.
 fn _sandhi_jar_put(jar, c, old, site, now, safe): i64 {
     store64(c + _SANDHI_COOKIE_OFF_USED, _sandhi_jar_tick(jar));
     if (old >= 0) {
@@ -1522,7 +1523,9 @@ fn _sandhi_jar_take_one(jar, q, s, n): i64 {
     var c = _sandhi_cookie_make(nm, nl, va, vl, dom, path, pl, flags, end);
     if (c == 0) { return SANDHI_COOKIE_WHY_NO_ROOM; }
     var site = 0;
-    if (load64(q + _SANDHI_COOKIE_Q_SITE) >= 0) { site = _sandhi_cookie_host(q) + load64(q + _SANDHI_COOKIE_Q_SITE); }
+    if (load64(q + _SANDHI_COOKIE_Q_SITE) >= 0 && load64(q + _SANDHI_COOKIE_Q_SUFFIX) == 0) {
+        site = _sandhi_cookie_host(q) + load64(q + _SANDHI_COOKIE_Q_SITE);
+    }
     return _sandhi_jar_put(jar, c, old, site, now, safe);
 }
 
@@ -1782,7 +1785,7 @@ fn _sandhi_jar_load_line(jar, s, b, e): bool {
     _sandhi_jar_unlock(jar);
     var self[8];
     var site = _sandhi_cookie_site(dom, check, ctx, &self);
-    if (site >= 0) { site = dom + site; }
+    if (site >= 0 && load64(&self) == 0) { site = dom + site; }
     else { site = 0; }
     _sandhi_jar_lock(jar);
     var ok = _sandhi_jar_load_one(jar, f, n, dom, site, path, pl, fl, end);
