@@ -9,6 +9,9 @@
 # ================================================================
 
 const _SANDHI_COOKIE_ATTR_MAX   = 1024;          # an attribute's value, and a cookie's path
+const _SANDHI_COOKIE_FIELDS_MAX = 100;           # Set-Cookie fields of one answer
+const _SANDHI_COOKIE_SEND_MAX   = 256;           # cookies in one Cookie line
+const _SANDHI_COOKIE_CLOCK_FLOOR = 1798761600;   # 2027-01-01: a clock that reads less is not set
 
 # ================================================================
 # What a cookie is, and why one is refused
@@ -38,6 +41,41 @@ enum SandhiCookieWhy {
     SANDHI_COOKIE_WHY_PREFIX         = 9;
     SANDHI_COOKIE_WHY_NO_ROOM        = 10;
     SANDHI_COOKIE_WHY_TOO_MANY       = 11;
+}
+
+# What `sandhi_cookie_jar_set` sets.
+enum SandhiCookieOpt {
+    SANDHI_COOKIE_OPT_TAKE       = 0;
+    SANDHI_COOKIE_OPT_SAME_SITE  = 1;
+    SANDHI_COOKIE_OPT_SECURE     = 2;
+    SANDHI_COOKIE_OPT_MAX_BYTES  = 3;
+    SANDHI_COOKIE_OPT_PER_DOMAIN = 4;
+    SANDHI_COOKIE_OPT_PER_SITE   = 5;
+    SANDHI_COOKIE_OPT_TOTAL      = 6;
+    SANDHI_COOKIE_OPT_SEND_BYTES = 7;
+    SANDHI_COOKIE_OPT_MAX_AGE    = 8;
+}
+const _SANDHI_COOKIE_OPTS = 9;
+
+# SANDHI_COOKIE_OPT_TAKE: whose cookies are taken, where no rule says otherwise.
+enum SandhiCookieTake {
+    SANDHI_COOKIES_OWN_SITE = 0;
+    SANDHI_COOKIES_ALL      = 1;
+    SANDHI_COOKIES_NONE     = 2;
+}
+
+# SANDHI_COOKIE_OPT_SAME_SITE: what a cookie without SameSite is.
+enum SandhiCookieSameSite {
+    SANDHI_COOKIE_UNSET_IS_LAX  = 0;
+    SANDHI_COOKIE_UNSET_IS_NONE = 1;
+    SANDHI_COOKIE_SAME_SITE_OFF = 2;
+}
+
+# What a rule says of a host.
+enum SandhiCookieVerdict {
+    SANDHI_COOKIE_ALLOW        = 1;
+    SANDHI_COOKIE_SESSION_ONLY = 2;
+    SANDHI_COOKIE_BLOCK        = 4;
 }
 
 # ================================================================
@@ -425,4 +463,927 @@ fn _sandhi_cookie_site(h, check, ctx, self_cell): i64 {
 fn _sandhi_cookie_path_in(path, pn, req, rn): bool {
     if (pn > rn || memeq(path, req, pn) != 1) { return false; }
     return pn == rn || load8(path + pn - 1) == 47 || load8(req + pn) == 47;
+}
+
+# ================================================================
+# The jar
+# ================================================================
+#
+# Everything of a jar is in lib/freelist blocks. It outlives the arena of every request,
+# `alloc_reset()` and an `alloc_push` scope; its cookies come and go one by one, and each is
+# overwritten before its memory is given back. Only what a caller asks for is in the caller's `a`.
+#
+# One mutex a jar, held for the whole of one line, one cookie that is stored, one rule. The
+# program's two functions are called without it, so they may use the jar themselves.
+
+enum _SandhiJarOff {
+    _SANDHI_JAR_MAGIC       = 0;
+    _SANDHI_JAR_LOCK        = 8;
+    _SANDHI_JAR_SLOTS       = 16;       # {the hash of the domain, the cookie}, in the order of their making
+    _SANDHI_JAR_COUNT       = 24;
+    _SANDHI_JAR_CAP         = 32;
+    _SANDHI_JAR_RULES       = 40;       # a lib/hashmap map from a rule's text to its verdicts; 0 before the first
+    _SANDHI_JAR_SUFFIX_FN   = 48;
+    _SANDHI_JAR_SUFFIX_CTX  = 56;
+    _SANDHI_JAR_REFUSED_FN  = 64;
+    _SANDHI_JAR_REFUSED_CTX = 72;
+    _SANDHI_JAR_SEQ         = 80;       # counts up; orders making and use without a clock
+    _SANDHI_JAR_ID          = 88;
+    _SANDHI_JAR_CLOCK       = 96;       # wall clock minus monotonic clock, in seconds; 0: not known yet
+    _SANDHI_JAR_SWEPT       = 104;      # when the ended cookies were last taken out
+    _SANDHI_JAR_OPTS        = 112;
+}
+const _SANDHI_JAR_SIZE  = 184;
+const _SANDHI_JAR_IS    = 0x534A415230303031;
+const _SANDHI_JAR_FIRST = 16;
+
+# A cookie: one block, its four texts behind the words, each with a NUL. NAME to PATH are
+# offsets from the block's begin, so a copy of it is one memcpy.
+enum _SandhiCookieOff {
+    _SANDHI_COOKIE_OFF_SIZE    = 0;
+    _SANDHI_COOKIE_OFF_HASH    = 8;
+    _SANDHI_COOKIE_OFF_EXPIRES = 16;    # epoch seconds; 0: when the session ends
+    _SANDHI_COOKIE_OFF_MADE    = 24;    # both from the jar's SEQ
+    _SANDHI_COOKIE_OFF_USED    = 32;
+    _SANDHI_COOKIE_OFF_FLAGS   = 40;
+    _SANDHI_COOKIE_OFF_NAME    = 48;
+    _SANDHI_COOKIE_OFF_VALUE   = 56;
+    _SANDHI_COOKIE_OFF_DOMAIN  = 64;
+    _SANDHI_COOKIE_OFF_PATH    = 72;
+}
+const _SANDHI_COOKIE_HEAD = 80;
+
+# A text of the cookie `c`.
+fn _sandhi_cookie_text(c, off): i64 { return c + load64(c + off); }
+
+fn _sandhi_cookie_hash(s): i64 { return _sandhi_fnv1a_mix(0xCBF29CE484222325, s); }
+
+# Overwrite the cookie `c` and give its memory back.
+fn _sandhi_cookie_drop(c): i64 {
+    memset(c, 0, load64(c + _SANDHI_COOKIE_OFF_SIZE));
+    fl_free(c);
+    return 0;
+}
+
+# Copy s[0, n) to c + at with a NUL, and its offset to the word at c + off: where the next one goes.
+fn _sandhi_cookie_put_text(c, off, at, s, n): i64 {
+    store64(c + off, at);
+    if (n > 0) { memcpy(c + at, s, n); }
+    store8(c + at + n, 0);
+    return at + n + 1;
+}
+
+# A new cookie, or 0 when there is no memory. `dom` is a cstr.
+fn _sandhi_cookie_make(nm, nl, va, vl, dom, path, pl, flags, expires): i64 {
+    var dl = strlen(dom);
+    var size = _SANDHI_COOKIE_HEAD + nl + vl + dl + pl + 4;
+    var c = fl_alloc(size);
+    if (c == 0) { return 0; }
+    store64(c + _SANDHI_COOKIE_OFF_SIZE, size);
+    store64(c + _SANDHI_COOKIE_OFF_HASH, _sandhi_cookie_hash(dom));
+    store64(c + _SANDHI_COOKIE_OFF_EXPIRES, expires);
+    store64(c + _SANDHI_COOKIE_OFF_MADE, 0);
+    store64(c + _SANDHI_COOKIE_OFF_USED, 0);
+    store64(c + _SANDHI_COOKIE_OFF_FLAGS, flags);
+    var at = _sandhi_cookie_put_text(c, _SANDHI_COOKIE_OFF_NAME, _SANDHI_COOKIE_HEAD, nm, nl);
+    at = _sandhi_cookie_put_text(c, _SANDHI_COOKIE_OFF_VALUE, at, va, vl);
+    at = _sandhi_cookie_put_text(c, _SANDHI_COOKIE_OFF_DOMAIN, at, dom, dl);
+    _sandhi_cookie_put_text(c, _SANDHI_COOKIE_OFF_PATH, at, path, pl);
+    return c;
+}
+
+fn _sandhi_jar_ok(jar): bool { return jar != 0 && load64(jar + _SANDHI_JAR_MAGIC) == _SANDHI_JAR_IS; }
+fn _sandhi_jar_lock(jar): i64 { return mutex_lock(load64(jar + _SANDHI_JAR_LOCK)); }
+fn _sandhi_jar_unlock(jar): i64 { return mutex_unlock(load64(jar + _SANDHI_JAR_LOCK)); }
+fn _sandhi_jar_opt(jar, which): i64 { return load64(jar + _SANDHI_JAR_OPTS + which * 8); }
+fn _sandhi_jar_at(jar, i): i64 { return load64(load64(jar + _SANDHI_JAR_SLOTS) + i * 16 + 8); }
+
+var _sandhi_cookie_jars = 0;
+
+# A new, empty jar, or 0 when there is no memory. It takes the cookies of the page's own site, each
+# for the host alone that set it, until it is told otherwise: `sandhi_cookie_jar_set`,
+# `sandhi_cookie_jar_suffix_check`, `sandhi_cookie_jar_rule`. Threads may share it. 1.15.0
+fn sandhi_cookie_jar_new(): i64 {
+    var jar = fl_alloc(_SANDHI_JAR_SIZE);
+    if (jar == 0) { return 0; }
+    memset(jar, 0, _SANDHI_JAR_SIZE);
+    var m = _sandhi_mutex_new_a(fl_allocator());
+    var s = fl_alloc(_SANDHI_JAR_FIRST * 16);
+    if (m == 0 || s == 0) {
+        fl_free(m);
+        fl_free(s);
+        fl_free(jar);
+        return 0;
+    }
+    store64(jar + _SANDHI_JAR_LOCK, m);
+    store64(jar + _SANDHI_JAR_SLOTS, s);
+    store64(jar + _SANDHI_JAR_CAP, _SANDHI_JAR_FIRST);
+    store64(jar + _SANDHI_JAR_OPTS + SANDHI_COOKIE_OPT_MAX_BYTES * 8, 4096);
+    store64(jar + _SANDHI_JAR_OPTS + SANDHI_COOKIE_OPT_PER_DOMAIN * 8, 50);
+    store64(jar + _SANDHI_JAR_OPTS + SANDHI_COOKIE_OPT_PER_SITE * 8, 180);
+    store64(jar + _SANDHI_JAR_OPTS + SANDHI_COOKIE_OPT_TOTAL * 8, 3000);
+    store64(jar + _SANDHI_JAR_OPTS + SANDHI_COOKIE_OPT_SEND_BYTES * 8, 8190);
+    store64(jar + _SANDHI_JAR_OPTS + SANDHI_COOKIE_OPT_MAX_AGE * 8, 34560000);
+    store64(jar + _SANDHI_JAR_ID, atomic_fetch_add(&_sandhi_cookie_jars, 1) + 1);
+    store64(jar + _SANDHI_JAR_MAGIC, _SANDHI_JAR_IS);
+    return jar;
+}
+
+fn _sandhi_jar_free_rule(ctx, text, verdicts): i64 {
+    fl_free(text);
+    return 0;
+}
+
+# Overwrite every cookie and give back everything of the jar. No request may be on it in another
+# thread, and no options that name it may be used again, those of a registered RPC endpoint
+# among them. 0. 1.15.0
+fn sandhi_cookie_jar_free(jar): i64 {
+    if (_sandhi_jar_ok(jar) == 0) { return 0; }
+    _sandhi_jar_purge(jar, _SANDHI_JAR_ALL, 0, 0);
+    fl_free(load64(jar + _SANDHI_JAR_SLOTS));
+    fl_free(load64(jar + _SANDHI_JAR_LOCK));
+    var rules = load64(jar + _SANDHI_JAR_RULES);
+    if (rules != 0) {
+        map_iter_ctx(rules, &_sandhi_jar_free_rule, 0);
+        fl_free(map_entries(rules));
+        fl_free(rules);
+    }
+    memset(jar, 0, _SANDHI_JAR_SIZE);
+    fl_free(jar);
+    return 0;
+}
+
+# The least and the most that option `which` may be, in the two words at `cell`. An option that
+# is none gets a range that holds nothing.
+fn _sandhi_jar_range(which, cell): i64 {
+    var lo = 1;
+    var hi = 100000;
+    if (which == SANDHI_COOKIE_OPT_TAKE || which == SANDHI_COOKIE_OPT_SAME_SITE) {
+        lo = 0;
+        hi = 2;
+    } elif (which == SANDHI_COOKIE_OPT_SECURE) {
+        lo = 0;
+        hi = 1;
+    } elif (which == SANDHI_COOKIE_OPT_MAX_BYTES) { hi = 65536; }
+    elif (which == SANDHI_COOKIE_OPT_SEND_BYTES) {
+        lo = 16;
+        hi = 65536;
+    } elif (which == SANDHI_COOKIE_OPT_MAX_AGE) { hi = 1 << 40; }
+    elif (which < SANDHI_COOKIE_OPT_PER_DOMAIN || which > SANDHI_COOKIE_OPT_TOTAL) { hi = 0; }
+    store64(cell, lo);
+    store64(cell + 8, hi);
+    return 0;
+}
+
+# Set an option of the jar: 0, or -1 when `n` is out of its range, and then nothing changes.
+#
+#   SANDHI_COOKIE_OPT_TAKE        SANDHI_COOKIES_OWN_SITE (the default): none from another site than
+#                                 the page's (`sandhi_http_options_cookie_site`). _ALL. _NONE: none
+#                                 is taken and none is sent
+#   SANDHI_COOKIE_OPT_SAME_SITE   SANDHI_COOKIE_UNSET_IS_LAX (the default), _UNSET_IS_NONE, or
+#                                 SANDHI_COOKIE_SAME_SITE_OFF: SameSite is not looked at
+#   SANDHI_COOKIE_OPT_SECURE      0 (the default): a Secure cookie goes over https alone. 1: also
+#                                 over http to this machine (localhost, 127.0.0.0/8, ::1)
+#   SANDHI_COOKIE_OPT_MAX_BYTES   name and value of a cookie together: 4,096, of 1 to 65,536
+#   SANDHI_COOKIE_OPT_PER_DOMAIN  cookies of one domain: 50, of 1 to 100,000
+#   SANDHI_COOKIE_OPT_PER_SITE    cookies of one site, with a check for public suffixes: 180
+#   SANDHI_COOKIE_OPT_TOTAL       cookies in the jar: 3,000
+#   SANDHI_COOKIE_OPT_SEND_BYTES  a Cookie line: 8,190, of 16 to 65,536. Many servers refuse more
+#   SANDHI_COOKIE_OPT_MAX_AGE     the longest that a cookie is kept, in seconds: 400 days
+#
+# It holds from the next request or answer on. 1.15.0
+fn sandhi_cookie_jar_set(jar, which, n): i64 {
+    if (_sandhi_jar_ok(jar) == 0) { return 0 - 1; }
+    var r[16];
+    _sandhi_jar_range(which, &r);
+    if (n < load64(&r) || n > load64(&r + 8)) { return 0 - 1; }
+    _sandhi_jar_lock(jar);
+    store64(jar + _SANDHI_JAR_OPTS + which * 8, n);
+    _sandhi_jar_unlock(jar);
+    return 0;
+}
+
+# Give the jar the program's check for public suffixes ("com", "co.uk", "github.io"), or take it
+# away with 0. `check(ctx, name)` answers anything but 0 when `name` is one. `name` is in lower
+# case and always has a dot in it: a name without one counts as a suffix, and is not asked.
+# Wildcards and exceptions of a list are the function's own affair.
+#
+# Without a check a cookie goes to the very host that set it and to no other, whatever its `Domain`
+# says, and only that host counts as the page's own site. With one, `Domain` holds up to the
+# host's site: one label more than its longest public suffix. 0, or -1 for no jar. 1.15.0
+fn sandhi_cookie_jar_suffix_check(jar, check, ctx): i64 {
+    if (_sandhi_jar_ok(jar) == 0) { return 0 - 1; }
+    _sandhi_jar_lock(jar);
+    store64(jar + _SANDHI_JAR_SUFFIX_FN, check);
+    store64(jar + _SANDHI_JAR_SUFFIX_CTX, ctx);
+    _sandhi_jar_unlock(jar);
+    return 0;
+}
+
+# The function that is told of each cookie that was not taken, or 0 for none:
+# `told(ctx, why, host, name, name_len)`, `why` a SANDHI_COOKIE_WHY_*. `host` and `name` are lent
+# for the call; `name` comes from the server as it is, without a NUL. The value is not told.
+# 0, or -1 for no jar. 1.15.0
+fn sandhi_cookie_jar_on_refused(jar, told, ctx): i64 {
+    if (_sandhi_jar_ok(jar) == 0) { return 0 - 1; }
+    _sandhi_jar_lock(jar);
+    store64(jar + _SANDHI_JAR_REFUSED_FN, told);
+    store64(jar + _SANDHI_JAR_REFUSED_CTX, ctx);
+    _sandhi_jar_unlock(jar);
+    return 0;
+}
+
+# ================================================================
+# The clock
+# ================================================================
+
+# The time in epoch seconds, or 0 when it is not known, from a wall clock that reads `wall` and a
+# monotonic one that reads `mono` seconds (0: neither can be read). Under the lock.
+#
+# A wall clock below the floor is not set: a board without a battery begins in 1970, and its
+# cookies would all end once it is. When the jar has known the time before, the monotonic
+# clock tells it on, so a clock that cannot be read for a moment changes nothing.
+fn _sandhi_jar_time(jar, wall, mono): i64 {
+    if (wall >= _SANDHI_COOKIE_CLOCK_FLOOR) {
+        if (mono > 0) { store64(jar + _SANDHI_JAR_CLOCK, wall - mono); }
+        return wall;
+    }
+    var gap = load64(jar + _SANDHI_JAR_CLOCK);
+    if (gap == 0 || mono <= 0) { return 0; }
+    return mono + gap;
+}
+
+# 1 when the cookie `c` has ended at the time `now` (0: not known, and then none has).
+fn _sandhi_cookie_ended(c, now): bool {
+    var e = load64(c + _SANDHI_COOKIE_OFF_EXPIRES);
+    return e != 0 && now != 0 && e <= now;
+}
+
+# The time. At most once a minute it also takes out every cookie that has ended, so that an ended
+# credential does not stay in memory. Under the lock.
+fn _sandhi_jar_now(jar): i64 {
+    var now = _sandhi_jar_time(jar, clock_epoch_secs(), clock_now_ms() / 1000);
+    if (now == 0) { return 0; }
+    var ago = now - load64(jar + _SANDHI_JAR_SWEPT);
+    if (ago < 0 || ago >= 60) {
+        store64(jar + _SANDHI_JAR_SWEPT, now);
+        _sandhi_jar_purge(jar, _SANDHI_JAR_ENDED, 0, now);
+    }
+    return now;
+}
+
+# When a cookie with the parsed field `p` ends: epoch seconds, 0 with the session, or -1 when it is
+# over already, which takes it out of the jar. Max-Age goes before Expires. Without the time a
+# cookie is kept for the session, but for one that is past by any clock.
+fn _sandhi_cookie_end(p, now, longest): i64 {
+    if (load64(p + _SANDHI_COOKIE_P_AGED) == 1) {
+        var age = load64(p + _SANDHI_COOKIE_P_AGE);
+        if (age <= 0) { return 0 - 1; }
+        if (now == 0) { return 0; }
+        if (age > longest) { age = longest; }
+        return now + age;
+    }
+    if (load64(p + _SANDHI_COOKIE_P_DATED) == 0) { return 0; }
+    var end = load64(p + _SANDHI_COOKIE_P_DATE);
+    if (end <= _SANDHI_COOKIE_CLOCK_FLOOR) { return 0 - 1; }
+    if (now == 0) { return 0; }
+    if (end <= now) { return 0 - 1; }
+    if (end > now + longest) { end = now + longest; }
+    return end;
+}
+
+# ================================================================
+# The slots
+# ================================================================
+
+# Which cookies a walk over the slots means.
+const _SANDHI_JAR_ALL   = 0;
+const _SANDHI_JAR_HOST  = 1;     # those of the domain `d`
+const _SANDHI_JAR_BELOW = 2;     # those of `d` and of every name below it
+const _SANDHI_JAR_ENDED = 3;     # those that have ended
+
+fn _sandhi_cookie_is(c, which, d, now): bool {
+    if (which == _SANDHI_JAR_ALL) { return true; }
+    if (which == _SANDHI_JAR_ENDED) { return _sandhi_cookie_ended(c, now); }
+    var dom = _sandhi_cookie_text(c, _SANDHI_COOKIE_OFF_DOMAIN);
+    if (which == _SANDHI_JAR_HOST) { return streq(dom, d) == 1; }
+    return _sandhi_cookie_below(dom, d);
+}
+
+# Take out every cookie that `which` and `d` mean, the others keep their order; how many went.
+# Under the lock.
+fn _sandhi_jar_purge(jar, which, d, now): i64 {
+    var s = load64(jar + _SANDHI_JAR_SLOTS);
+    var n = load64(jar + _SANDHI_JAR_COUNT);
+    var w = 0;
+    var i = 0;
+    while (i < n) {
+        var c = load64(s + i * 16 + 8);
+        if (_sandhi_cookie_is(c, which, d, now) == 1) { _sandhi_cookie_drop(c); }
+        else {
+            store64(s + w * 16, load64(s + i * 16));
+            store64(s + w * 16 + 8, c);
+            w = w + 1;
+        }
+        i = i + 1;
+    }
+    store64(jar + _SANDHI_JAR_COUNT, w);
+    return n - w;
+}
+
+# Take out the cookie in slot `i`.
+fn _sandhi_jar_del(jar, i): i64 {
+    var n = load64(jar + _SANDHI_JAR_COUNT) - 1;
+    var at = load64(jar + _SANDHI_JAR_SLOTS) + i * 16;
+    _sandhi_cookie_drop(load64(at + 8));
+    memmove(at, at + 16, (n - i) * 16);
+    store64(jar + _SANDHI_JAR_COUNT, n);
+    return 0;
+}
+
+# The slot of the cookie that has the name nm[0, nl), the domain `dom`, the path path[0, pl) and the
+# host-only flag of `flags` (§5.7: a cookie with these takes its place), or -1.
+fn _sandhi_jar_same(jar, nm, nl, dom, path, pl, flags): i64 {
+    var hash = _sandhi_cookie_hash(dom);
+    var s = load64(jar + _SANDHI_JAR_SLOTS);
+    var n = load64(jar + _SANDHI_JAR_COUNT);
+    var i = 0;
+    while (i < n) {
+        if (load64(s + i * 16) == hash) {
+            var c = load64(s + i * 16 + 8);
+            if (((load64(c + _SANDHI_COOKIE_OFF_FLAGS) ^ flags) & SANDHI_COOKIE_F_HOST_ONLY) == 0
+              && _sandhi_cookie_text_is(c, _SANDHI_COOKIE_OFF_NAME, nm, nl) == 1
+              && _sandhi_cookie_text_is(c, _SANDHI_COOKIE_OFF_PATH, path, pl) == 1
+              && streq(_sandhi_cookie_text(c, _SANDHI_COOKIE_OFF_DOMAIN), dom) == 1) {
+                return i;
+            }
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+# 1 when the text of `c` at `off` is s[0, n).
+fn _sandhi_cookie_text_is(c, off, s, n): bool {
+    var t = _sandhi_cookie_text(c, off);
+    return strlen(t) == n && memeq(t, s, n) == 1;
+}
+
+# Make the cookies that `which` and `d` mean fewer than `most`: 1, or 0 when only `Secure` ones are
+# left to put out and the answer that wants the room did not come over https (`safe` 0). Put out
+# first is what has ended, then, in a domain or a site, the longest unused without `Secure`, then
+# the longest unused; in the whole jar the longest unused.
+fn _sandhi_jar_make_room(jar, which, d, most, now, safe): bool {
+    loop {
+        var have = 0;
+        var best = 0 - 1;
+        var rank = 0;
+        var used = 0;
+        var n = load64(jar + _SANDHI_JAR_COUNT);
+        var i = 0;
+        while (i < n) {
+            var c = _sandhi_jar_at(jar, i);
+            if (_sandhi_cookie_is(c, which, d, now) == 1) {
+                have = have + 1;
+                var r = 1;
+                if (_sandhi_cookie_ended(c, now) == 1) { r = 0; }
+                elif ((load64(c + _SANDHI_COOKIE_OFF_FLAGS) & SANDHI_COOKIE_F_SECURE) != 0
+                  && (which != _SANDHI_JAR_ALL || safe == 0)) {
+                    r = 2;
+                }
+                var u = load64(c + _SANDHI_COOKIE_OFF_USED);
+                if (best < 0 || r < rank || (r == rank && u < used)) {
+                    best = i;
+                    rank = r;
+                    used = u;
+                }
+            }
+            i = i + 1;
+        }
+        if (have < most) { return true; }
+        if (rank == 2 && safe == 0) { return false; }
+        _sandhi_jar_del(jar, best);
+    }
+    return false;
+}
+
+# The next number of the jar's own count.
+fn _sandhi_jar_tick(jar): i64 {
+    var n = load64(jar + _SANDHI_JAR_SEQ) + 1;
+    store64(jar + _SANDHI_JAR_SEQ, n);
+    return n;
+}
+
+# Put the new cookie `c` into the jar, in the place of slot `old`, or with -1 behind the others,
+# for which room is made: in its domain, in `site` (0: none is known) and in the jar. 0, or
+# SANDHI_COOKIE_WHY_NO_ROOM, and then `c` is gone. Under the lock.
+fn _sandhi_jar_put(jar, c, old, site, now, safe): i64 {
+    store64(c + _SANDHI_COOKIE_OFF_USED, _sandhi_jar_tick(jar));
+    if (old >= 0) {
+        var was = _sandhi_jar_at(jar, old);
+        store64(c + _SANDHI_COOKIE_OFF_MADE, load64(was + _SANDHI_COOKIE_OFF_MADE));
+        store64(load64(jar + _SANDHI_JAR_SLOTS) + old * 16 + 8, c);
+        _sandhi_cookie_drop(was);
+        return 0;
+    }
+    store64(c + _SANDHI_COOKIE_OFF_MADE, load64(c + _SANDHI_COOKIE_OFF_USED));
+    var ok = _sandhi_jar_make_room(jar, _SANDHI_JAR_HOST, _sandhi_cookie_text(c, _SANDHI_COOKIE_OFF_DOMAIN),
+      _sandhi_jar_opt(jar, SANDHI_COOKIE_OPT_PER_DOMAIN), now, safe);
+    if (ok == 1 && site != 0) {
+        ok = _sandhi_jar_make_room(jar, _SANDHI_JAR_BELOW, site, _sandhi_jar_opt(jar, SANDHI_COOKIE_OPT_PER_SITE),
+          now, safe);
+    }
+    if (ok == 1) {
+        ok = _sandhi_jar_make_room(jar, _SANDHI_JAR_ALL, 0, _sandhi_jar_opt(jar, SANDHI_COOKIE_OPT_TOTAL), now, safe);
+    }
+    if (ok == 0 || _sandhi_jar_grow(jar) == 0) {
+        _sandhi_cookie_drop(c);
+        return SANDHI_COOKIE_WHY_NO_ROOM;
+    }
+    var n = load64(jar + _SANDHI_JAR_COUNT);
+    var at = load64(jar + _SANDHI_JAR_SLOTS) + n * 16;
+    store64(at, load64(c + _SANDHI_COOKIE_OFF_HASH));
+    store64(at + 8, c);
+    store64(jar + _SANDHI_JAR_COUNT, n + 1);
+    return 0;
+}
+
+# Room for one slot more: 1, or 0 when there is no memory.
+fn _sandhi_jar_grow(jar): bool {
+    var cap = load64(jar + _SANDHI_JAR_CAP);
+    if (load64(jar + _SANDHI_JAR_COUNT) < cap) { return true; }
+    var s = fl_alloc(cap * 32);
+    if (s == 0) { return false; }
+    var was = load64(jar + _SANDHI_JAR_SLOTS);
+    memcpy(s, was, cap * 16);
+    store64(jar + _SANDHI_JAR_SLOTS, s);
+    store64(jar + _SANDHI_JAR_CAP, cap * 2);
+    fl_free(was);
+    return true;
+}
+
+# ================================================================
+# A request, as the jar sees it
+# ================================================================
+
+# In a cell of _SANDHI_COOKIE_Q_SIZE bytes, the caller's.
+enum _SandhiCookieReq {
+    _SANDHI_COOKIE_Q_HTTPS  = 0;
+    _SANDHI_COOKIE_Q_SAFE   = 8;        # 1: `Secure` cookies may come and go
+    _SANDHI_COOKIE_Q_SITE   = 16;       # where in HOST its site begins; -1: no check says
+    _SANDHI_COOKIE_Q_SUFFIX = 24;       # 1: the host is a public suffix itself
+    _SANDHI_COOKIE_Q_OWN    = 32;       # 1: the host is of the page's own site, or no page is named
+    _SANDHI_COOKIE_Q_LOAD   = 40;       # 1: the request loads a page
+    _SANDHI_COOKIE_Q_READS  = 48;       # 1: its method only reads
+    _SANDHI_COOKIE_Q_PATH   = 56;       # the path, without a NUL, and its length
+    _SANDHI_COOKIE_Q_PATH_N = 64;
+    _SANDHI_COOKIE_Q_HOST   = 72;       # a cell of `_sandhi_cookie_canon`
+}
+const _SANDHI_COOKIE_Q_SIZE = 336;
+
+fn _sandhi_cookie_host(q): i64 { return q + _SANDHI_COOKIE_Q_HOST + 1; }
+
+# 1 when the host `h` is this machine.
+fn _sandhi_cookie_is_local(h): bool {
+    if (_sandhi_cookie_below(h, "localhost") == 1 || streq(h, "0:0:0:0:0:0:0:1") == 1) { return true; }
+    return memeq(h, "127.", 4) == 1 && sandhi_net_parse_ipv4(h) != 0 - 1;
+}
+
+# 1 when the host `h` is of the site of `page`: a URL, and then its scheme counts as well, or a bare
+# host. Without a check: that very host, or a name below it.
+fn _sandhi_cookie_own(h, https, site, page, check, ctx): bool {
+    var c[264];
+    var n = 0;
+    var sp[64];
+    if (_sandhi_url_scan(page, &sp) == 1) {
+        if ((load64(&sp + _SANDHI_URL_SP_SCHEME) == SANDHI_URL_HTTPS) != (https == 1)) { return false; }
+        var hs = load64(&sp + _SANDHI_URL_SP_HOST_S);
+        n = _sandhi_cookie_canon(page + hs, load64(&sp + _SANDHI_URL_SP_HOST_E) - hs, &c);
+    } else { n = _sandhi_cookie_canon(page, strlen(page), &c); }
+    if (n == 0) { return false; }
+    if (site < 0) { return _sandhi_cookie_below(h, &c + 1); }
+    var self[8];
+    return streq(h + site, &c + 1 + _sandhi_cookie_site(&c + 1, check, ctx, &self)) == 1;
+}
+
+# Fill the cell `q` for a request of `url`: 1, or 0 when there is no host that can have cookies. The
+# program's check is asked here, without the lock: for the host, and for the page's.
+fn _sandhi_cookie_req(q, jar, method, url, opts): bool {
+    var sp[64];
+    if (_sandhi_url_scan(url, &sp) == 0) { return false; }
+    var hs = load64(&sp + _SANDHI_URL_SP_HOST_S);
+    if (_sandhi_cookie_canon(url + hs, load64(&sp + _SANDHI_URL_SP_HOST_E) - hs, q + _SANDHI_COOKIE_Q_HOST) == 0) {
+        return false;
+    }
+    var h = _sandhi_cookie_host(q);
+    var ps = load64(&sp + _SANDHI_URL_SP_PATH_S);
+    store64(q + _SANDHI_COOKIE_Q_PATH, "/");
+    store64(q + _SANDHI_COOKIE_Q_PATH_N, 1);
+    if (ps >= 0) {
+        store64(q + _SANDHI_COOKIE_Q_PATH, url + ps);
+        store64(q + _SANDHI_COOKIE_Q_PATH_N, load64(&sp + _SANDHI_URL_SP_PATH_E) - ps);
+    }
+    _sandhi_jar_lock(jar);
+    var check = load64(jar + _SANDHI_JAR_SUFFIX_FN);
+    var ctx = load64(jar + _SANDHI_JAR_SUFFIX_CTX);
+    var local = _sandhi_jar_opt(jar, SANDHI_COOKIE_OPT_SECURE);
+    _sandhi_jar_unlock(jar);
+    var https = 0;
+    if (load64(&sp + _SANDHI_URL_SP_SCHEME) == SANDHI_URL_HTTPS) { https = 1; }
+    store64(q + _SANDHI_COOKIE_Q_HTTPS, https);
+    store64(q + _SANDHI_COOKIE_Q_SAFE, https);
+    if (local == 1 && _sandhi_cookie_is_local(h) == 1) { store64(q + _SANDHI_COOKIE_Q_SAFE, 1); }
+    var site = _sandhi_cookie_site(h, check, ctx, q + _SANDHI_COOKIE_Q_SUFFIX);
+    store64(q + _SANDHI_COOKIE_Q_SITE, site);
+    store64(q + _SANDHI_COOKIE_Q_LOAD, 0);
+    if (_sandhi_http_opt_cookie_load(opts) != 0) { store64(q + _SANDHI_COOKIE_Q_LOAD, 1); }
+    store64(q + _SANDHI_COOKIE_Q_READS, 0);
+    if (method != 0 && (_sandhi_method_is_replay_safe(method) == 1 || streq(method, "TRACE") == 1)) {
+        store64(q + _SANDHI_COOKIE_Q_READS, 1);
+    }
+    store64(q + _SANDHI_COOKIE_Q_OWN, 1);
+    var page = _sandhi_http_opt_cookie_site(opts);
+    if (page != 0 && _sandhi_cookie_own(h, https, site, page, check, ctx) == 0) {
+        store64(q + _SANDHI_COOKIE_Q_OWN, 0);
+    }
+    return true;
+}
+
+# What the jar says to cookies of the request `q`, coming or going: a SANDHI_COOKIE_* verdict. Under
+# the lock.
+fn _sandhi_jar_judge(jar, q): i64 {
+    var take = _sandhi_jar_opt(jar, SANDHI_COOKIE_OPT_TAKE);
+    if (take == SANDHI_COOKIES_ALL) { return SANDHI_COOKIE_ALLOW; }
+    if (take == SANDHI_COOKIES_OWN_SITE
+      && (load64(q + _SANDHI_COOKIE_Q_OWN) == 1 || load64(q + _SANDHI_COOKIE_Q_LOAD) == 1)) {
+        return SANDHI_COOKIE_ALLOW;
+    }
+    return SANDHI_COOKIE_BLOCK;
+}
+
+# What a cookie with `flags` is to another site's request: SANDHI_COOKIE_F_CROSS, _LAX or _STRICT.
+fn _sandhi_jar_same_site(jar, flags): i64 {
+    var how = _sandhi_jar_opt(jar, SANDHI_COOKIE_OPT_SAME_SITE);
+    if (how == SANDHI_COOKIE_SAME_SITE_OFF || (flags & SANDHI_COOKIE_F_CROSS) != 0) { return SANDHI_COOKIE_F_CROSS; }
+    if ((flags & SANDHI_COOKIE_F_STRICT) != 0) { return SANDHI_COOKIE_F_STRICT; }
+    if (how == SANDHI_COOKIE_UNSET_IS_NONE && (flags & SANDHI_COOKIE_F_LAX) == 0) { return SANDHI_COOKIE_F_CROSS; }
+    return SANDHI_COOKIE_F_LAX;
+}
+
+# ================================================================
+# Sending (§5.8)
+# ================================================================
+
+# 1 when the cookie `c`, whose domain is the host of `q` (`up` 0) or a name above it within its
+# site, goes with the request `q`.
+fn _sandhi_jar_sends(jar, c, q, up): bool {
+    var fl = load64(c + _SANDHI_COOKIE_OFF_FLAGS);
+    if (up > 0 && (fl & SANDHI_COOKIE_F_HOST_ONLY) != 0) { return false; }
+    if ((fl & SANDHI_COOKIE_F_SECURE) != 0 && load64(q + _SANDHI_COOKIE_Q_SAFE) == 0) { return false; }
+    if (load64(q + _SANDHI_COOKIE_Q_OWN) == 0) {
+        var ss = _sandhi_jar_same_site(jar, fl);
+        if (ss == SANDHI_COOKIE_F_STRICT) { return false; }
+        if (ss == SANDHI_COOKIE_F_LAX
+          && (load64(q + _SANDHI_COOKIE_Q_LOAD) == 0 || load64(q + _SANDHI_COOKIE_Q_READS) == 0)) {
+            return false;
+        }
+    }
+    var path = _sandhi_cookie_text(c, _SANDHI_COOKIE_OFF_PATH);
+    return _sandhi_cookie_path_in(path, strlen(path), load64(q + _SANDHI_COOKIE_Q_PATH),
+      load64(q + _SANDHI_COOKIE_Q_PATH_N));
+}
+
+# Put the cookie `c` among the `n` at `pick`, the longer path first, then the older cookie: how
+# many there are now. Past _SANDHI_COOKIE_SEND_MAX the last one falls off.
+fn _sandhi_cookie_rank(pick, n, c): i64 {
+    var pl = strlen(_sandhi_cookie_text(c, _SANDHI_COOKIE_OFF_PATH));
+    var made = load64(c + _SANDHI_COOKIE_OFF_MADE);
+    var i = n;
+    while (i > 0) {
+        var o = load64(pick + (i - 1) * 8);
+        var ol = strlen(_sandhi_cookie_text(o, _SANDHI_COOKIE_OFF_PATH));
+        if (ol > pl || (ol == pl && load64(o + _SANDHI_COOKIE_OFF_MADE) < made)) { break; }
+        if (i < _SANDHI_COOKIE_SEND_MAX) { store64(pick + i * 8, o); }
+        i = i - 1;
+    }
+    if (i < _SANDHI_COOKIE_SEND_MAX) { store64(pick + i * 8, c); }
+    if (n < _SANDHI_COOKIE_SEND_MAX) { return n + 1; }
+    return n;
+}
+
+# The cookies that go with the request `q`, in their order at `pick`: how many. Every name from the
+# host up to its site is looked for, without a check the host's alone, whatever was stored: a
+# check that is taken away, or a file from a jar that had one, widens nothing.
+fn _sandhi_jar_pick(jar, q, now, pick): i64 {
+    var h = _sandhi_cookie_host(q);
+    var site = load64(q + _SANDHI_COOKIE_Q_SITE);
+    var up = 0;
+    var np = 0;
+    loop {
+        var hash = _sandhi_cookie_hash(h + up);
+        var i = 0;
+        while (i < load64(jar + _SANDHI_JAR_COUNT)) {
+            var s = load64(jar + _SANDHI_JAR_SLOTS) + i * 16;
+            var c = load64(s + 8);
+            if (load64(s) == hash && streq(_sandhi_cookie_text(c, _SANDHI_COOKIE_OFF_DOMAIN), h + up) == 1) {
+                if (_sandhi_cookie_ended(c, now) == 1) {
+                    _sandhi_jar_del(jar, i);
+                    continue;
+                }
+                if (_sandhi_jar_sends(jar, c, q, up) == 1) { np = _sandhi_cookie_rank(pick, np, c); }
+            }
+            i = i + 1;
+        }
+        if (up >= site) { return np; }
+        while (load8(h + up) != 46) { up = up + 1; }
+        up = up + 1;
+    }
+    return np;
+}
+
+# The bytes that the cookie `c` takes in a line: its value alone when it has no name.
+fn _sandhi_cookie_pair_len(c): i64 {
+    var nl = strlen(_sandhi_cookie_text(c, _SANDHI_COOKIE_OFF_NAME));
+    if (nl > 0) { nl = nl + 1; }
+    return nl + strlen(_sandhi_cookie_text(c, _SANDHI_COOKIE_OFF_VALUE));
+}
+
+# The Cookie value for the request `q`, in `a` at the word `out`, 0 for none: 1, or 0 when `a` has no
+# room for it. What would make the line too long is left out, a shorter one behind it still goes.
+# Under the lock.
+fn _sandhi_jar_line_a(a, jar, q, out): bool {
+    store64(out, 0);
+    if (_sandhi_jar_judge(jar, q) == SANDHI_COOKIE_BLOCK) { return true; }
+    var pick[2048];
+    var n = _sandhi_jar_pick(jar, q, _sandhi_jar_now(jar), &pick);
+    var most = _sandhi_jar_opt(jar, SANDHI_COOKIE_OPT_SEND_BYTES);
+    var total = 0;
+    var i = 0;
+    while (i < n) {
+        var need = _sandhi_cookie_pair_len(load64(&pick + i * 8));
+        if (total > 0) { need = need + 2; }
+        if (total + need > most) { store64(&pick + i * 8, 0); }
+        else { total = total + need; }
+        i = i + 1;
+    }
+    if (total == 0) { return true; }
+    var line = alloc_via(a, total + 1);
+    if (line == 0) { return false; }
+    var w = 0;
+    i = 0;
+    while (i < n) {
+        var c = load64(&pick + i * 8);
+        if (c != 0) {
+            if (w > 0) {
+                store8(line + w, 59);
+                store8(line + w + 1, 32);
+                w = w + 2;
+            }
+            var nm = _sandhi_cookie_text(c, _SANDHI_COOKIE_OFF_NAME);
+            var nl = strlen(nm);
+            if (nl > 0) {
+                memcpy(line + w, nm, nl);
+                store8(line + w + nl, 61);
+                w = w + nl + 1;
+            }
+            var va = _sandhi_cookie_text(c, _SANDHI_COOKIE_OFF_VALUE);
+            var vl = strlen(va);
+            memcpy(line + w, va, vl);
+            w = w + vl;
+            store64(c + _SANDHI_COOKIE_OFF_USED, _sandhi_jar_tick(jar));
+        }
+        i = i + 1;
+    }
+    store8(line + w, 0);
+    store64(out, line);
+    return true;
+}
+
+# `_sandhi_jar_line_a` for a request of `method` to `url`.
+fn _sandhi_cookie_line_ok_a(a, jar, method, url, opts, out): bool {
+    store64(out, 0);
+    if (_sandhi_jar_ok(jar) == 0) { return true; }
+    var q[336];
+    if (_sandhi_cookie_req(&q, jar, method, url, opts) == 0) { return true; }
+    _sandhi_jar_lock(jar);
+    var ok = _sandhi_jar_line_a(a, jar, &q, out);
+    _sandhi_jar_unlock(jar);
+    return ok == 1;
+}
+
+# The value of the Cookie header for a request of `method` to `url`, in `a`; 0 when no cookie goes with
+# it, or when `a` has no room. `opts` name the page (`sandhi_http_options_cookie_site`), or 0. For
+# requests that sandhi does not make itself, a WebSocket's handshake among them (with http or
+# https in place of ws or wss); the verbs add the header by themselves. 1.15.0
+fn sandhi_cookie_jar_line_a(a, jar, method, url, opts): i64 {
+    var out[8];
+    _sandhi_cookie_line_ok_a(a, jar, method, url, opts, &out);
+    return load64(&out);
+}
+
+# ================================================================
+# Taking (§5.7)
+# ================================================================
+
+# Whose cookie a field with the domain d[0, dl) is, at the request `q`: where in the host's name its
+# domain begins, -1 for the host alone, or -16 - why it is refused.
+fn _sandhi_cookie_domain(q, d, dl): i64 {
+    if (dl == 0) { return 0 - 1; }
+    var h = _sandhi_cookie_host(q);
+    var off = strlen(h) - dl;
+    if (off < 0 || _sandhi_cookie_word(d, 0, dl, h + off) == 0) { return 0 - 16 - SANDHI_COOKIE_WHY_NOT_ITS_DOMAIN; }
+    var addr = _sandhi_cookie_is_addr(h);
+    if (off > 0 && (load8(h + off - 1) != 46 || addr == 1)) { return 0 - 16 - SANDHI_COOKIE_WHY_NOT_ITS_DOMAIN; }
+    var site = load64(q + _SANDHI_COOKIE_Q_SITE);
+    if (site < 0 || addr == 1) { return 0 - 1; }
+    if (off > site) { return 0 - 16 - SANDHI_COOKIE_WHY_SUFFIX; }
+    if (load64(q + _SANDHI_COOKIE_Q_SUFFIX) == 1) { return 0 - 1; }
+    return off;
+}
+
+# 1 when s[0, n) begins with the lower-case word `w`, in any case.
+fn _sandhi_cookie_begins(s, n, w): bool {
+    var l = strlen(w);
+    return n >= l && _sandhi_cookie_word(s, 0, l, w) == 1;
+}
+
+# 1 when a cookie keeps what the prefix of its name promises (§4.1.3): `__Secure-` that it is Secure,
+# `__Host-` also that it is of the host alone, without a `Domain`, and with `Path=/`. `own_path` and
+# `own_domain` say whether the server gave them. A cookie without a name may not have one in its value.
+fn _sandhi_cookie_prefix_ok(nm, nl, va, vl, flags, own_domain, own_path, path, pl): bool {
+    if (nl == 0) {
+        return _sandhi_cookie_begins(va, vl, "__secure-") == 0 && _sandhi_cookie_begins(va, vl, "__host-") == 0;
+    }
+    if (_sandhi_cookie_begins(nm, nl, "__secure-") == 1) { return (flags & SANDHI_COOKIE_F_SECURE) != 0; }
+    if (_sandhi_cookie_begins(nm, nl, "__host-") == 0) { return true; }
+    return (flags & SANDHI_COOKIE_F_SECURE) != 0 && own_domain == 0 && own_path == 1 && pl == 1 && load8(path) == 47;
+}
+
+# 1 when a cookie of an answer over http would stand in front of a `Secure` one of the same name, in
+# the same domain or one above or below it (§5.7): it could replace or hide it. Under the lock.
+fn _sandhi_jar_hides(jar, nm, nl, dom, path, pl): bool {
+    var n = load64(jar + _SANDHI_JAR_COUNT);
+    var i = 0;
+    while (i < n) {
+        var c = _sandhi_jar_at(jar, i);
+        if ((load64(c + _SANDHI_COOKIE_OFF_FLAGS) & SANDHI_COOKIE_F_SECURE) != 0
+          && _sandhi_cookie_text_is(c, _SANDHI_COOKIE_OFF_NAME, nm, nl) == 1) {
+            var cd = _sandhi_cookie_text(c, _SANDHI_COOKIE_OFF_DOMAIN);
+            var cp = _sandhi_cookie_text(c, _SANDHI_COOKIE_OFF_PATH);
+            if ((_sandhi_cookie_below(cd, dom) == 1 || _sandhi_cookie_below(dom, cd) == 1)
+              && _sandhi_cookie_path_in(cp, strlen(cp), path, pl) == 1) {
+                return true;
+            }
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+# The path of a cookie whose field gives none: the request's up to its last '/', that left out, or
+# "/" (§5.1.4). Its length; it begins where the request's does.
+fn _sandhi_cookie_own_path(q): i64 {
+    var k = load64(q + _SANDHI_COOKIE_Q_PATH_N) - 1;
+    while (k > 0 && load8(load64(q + _SANDHI_COOKIE_Q_PATH) + k) != 47) { k = k - 1; }
+    if (k == 0) { return 1; }
+    return k;
+}
+
+# Take one Set-Cookie field s[0, n) of the answer to the request `q`: 0, or why it is refused. One
+# that is over takes the cookie out that it names. Under the lock.
+fn _sandhi_jar_take_one(jar, q, s, n): i64 {
+    var verdict = _sandhi_jar_judge(jar, q);
+    if (verdict == SANDHI_COOKIE_BLOCK) { return SANDHI_COOKIE_WHY_SETTING; }
+    var p[104];
+    var why = _sandhi_cookie_parse(s, n, _sandhi_jar_opt(jar, SANDHI_COOKIE_OPT_MAX_BYTES), &p);
+    if (why != 0) { return why; }
+    var nm = s + load64(&p + _SANDHI_COOKIE_P_NAME);
+    var nl = s + load64(&p + _SANDHI_COOKIE_P_NAME + 8) - nm;
+    var va = s + load64(&p + _SANDHI_COOKIE_P_VALUE);
+    var vl = s + load64(&p + _SANDHI_COOKIE_P_VALUE + 8) - va;
+    var path = s + load64(&p + _SANDHI_COOKIE_P_PATH);
+    var pl = s + load64(&p + _SANDHI_COOKIE_P_PATH + 8) - path;
+    var dl = load64(&p + _SANDHI_COOKIE_P_DOMAIN + 8) - load64(&p + _SANDHI_COOKIE_P_DOMAIN);
+    var own_path = 1;
+    if (pl == 0) {
+        own_path = 0;
+        path = load64(q + _SANDHI_COOKIE_Q_PATH);
+        pl = _sandhi_cookie_own_path(q);
+        if (pl > _SANDHI_COOKIE_ATTR_MAX) { return SANDHI_COOKIE_WHY_TOO_LONG; }
+    }
+    # No request has a blank in its path, so such a cookie would never go out.
+    var i = 0;
+    while (i < pl) {
+        if (load8(path + i) <= 32) { return SANDHI_COOKIE_WHY_BAD; }
+        i = i + 1;
+    }
+    var flags = load64(&p + _SANDHI_COOKIE_P_FLAGS);
+    var dom = _sandhi_cookie_host(q);
+    var off = _sandhi_cookie_domain(q, s + load64(&p + _SANDHI_COOKIE_P_DOMAIN), dl);
+    if (off < 0 - 16) { return 0 - 16 - off; }
+    if (off < 0) { flags = flags | SANDHI_COOKIE_F_HOST_ONLY; }
+    else { dom = dom + off; }
+    var safe = load64(q + _SANDHI_COOKIE_Q_SAFE);
+    if (safe == 0 && ((flags & SANDHI_COOKIE_F_SECURE) != 0 || _sandhi_jar_hides(jar, nm, nl, dom, path, pl) == 1)) {
+        return SANDHI_COOKIE_WHY_NOT_SECURE;
+    }
+    if (_sandhi_jar_same_site(jar, flags) != SANDHI_COOKIE_F_CROSS) {
+        if (load64(q + _SANDHI_COOKIE_Q_OWN) == 0 && load64(q + _SANDHI_COOKIE_Q_LOAD) == 0) {
+            return SANDHI_COOKIE_WHY_SAME_SITE;
+        }
+    } elif ((flags & SANDHI_COOKIE_F_CROSS) != 0 && (flags & SANDHI_COOKIE_F_SECURE) == 0
+      && _sandhi_jar_opt(jar, SANDHI_COOKIE_OPT_SAME_SITE) != SANDHI_COOKIE_SAME_SITE_OFF) {
+        return SANDHI_COOKIE_WHY_SAME_SITE;
+    }
+    if (_sandhi_cookie_prefix_ok(nm, nl, va, vl, flags, dl > 0, own_path, path, pl) == 0) {
+        return SANDHI_COOKIE_WHY_PREFIX;
+    }
+    var now = _sandhi_jar_now(jar);
+    var end = _sandhi_cookie_end(&p, now, _sandhi_jar_opt(jar, SANDHI_COOKIE_OPT_MAX_AGE));
+    var old = _sandhi_jar_same(jar, nm, nl, dom, path, pl, flags);
+    if (end < 0) {
+        if (old >= 0) { _sandhi_jar_del(jar, old); }
+        return 0;
+    }
+    if (verdict == SANDHI_COOKIE_SESSION_ONLY) { flags = flags | SANDHI_COOKIE_F_SESSION; }
+    var c = _sandhi_cookie_make(nm, nl, va, vl, dom, path, pl, flags, end);
+    if (c == 0) { return SANDHI_COOKIE_WHY_NO_ROOM; }
+    var site = 0;
+    if (load64(q + _SANDHI_COOKIE_Q_SITE) >= 0) { site = _sandhi_cookie_host(q) + load64(q + _SANDHI_COOKIE_Q_SITE); }
+    return _sandhi_jar_put(jar, c, old, site, now, safe);
+}
+
+# Tell the program that the field `s`, a cstr of the host `h`, was not taken. Without the lock.
+fn _sandhi_jar_tell(jar, why, h, s): i64 {
+    _sandhi_jar_lock(jar);
+    var told = load64(jar + _SANDHI_JAR_REFUSED_FN);
+    var ctx = load64(jar + _SANDHI_JAR_REFUSED_CTX);
+    _sandhi_jar_unlock(jar);
+    if (told == 0) { return 0; }
+    var n = strlen(s);
+    var eq = _sandhi_cookie_find(s, 0, n, 61);
+    if (eq > _sandhi_cookie_find(s, 0, n, 59) || eq == n) { eq = 0; }
+    var nm[16];
+    _sandhi_cookie_trim(s, 0, eq, &nm);
+    return fncall5(told, ctx, why, h, s + load64(&nm), load64(&nm + 8) - load64(&nm));
+}
+
+# Take the `Set-Cookie` fields of an answer from `url` with the header block `headers`, in their
+# order: how many were taken, among them those that ended a cookie. `opts` as for
+# `sandhi_cookie_jar_line_a`. The verbs do this by themselves for a request whose options name
+# the jar, for every answer, a redirect or a 404 among them. 1.15.0
+fn sandhi_cookie_jar_take(jar, url, headers, opts): i64 {
+    if (_sandhi_jar_ok(jar) == 0 || headers == 0) { return 0; }
+    var q[336];
+    var seen = 0;
+    var taken = 0;
+    var n = sandhi_headers_count(headers);
+    var i = 0;
+    while (i < n) {
+        if (_sandhi_hdr_ieq(sandhi_headers_name_at(headers, i), "Set-Cookie") == 1) {
+            if (seen == 0 && _sandhi_cookie_req(&q, jar, 0, url, opts) == 0) { return 0; }
+            seen = seen + 1;
+            var s = sandhi_headers_value_at(headers, i);
+            var why = SANDHI_COOKIE_WHY_TOO_MANY;
+            if (seen <= _SANDHI_COOKIE_FIELDS_MAX) {
+                _sandhi_jar_lock(jar);
+                why = _sandhi_jar_take_one(jar, &q, s, strlen(s));
+                _sandhi_jar_unlock(jar);
+            }
+            if (why == 0) { taken = taken + 1; }
+            else { _sandhi_jar_tell(jar, why, _sandhi_cookie_host(&q), s); }
+        }
+        i = i + 1;
+    }
+    return taken;
+}
+
+# ================================================================
+# A request's options
+# ================================================================
+
+# The jar of a request: what it holds for the address goes out in the Cookie header, and what the
+# answer sets is taken, on every hop of a redirect for the hop's own address. Headers that hold a
+# Cookie of the caller's own go out as they are, without the jar's. 0 for none, the default.
+#
+# A jar belongs to who uses it: a private window has one of its own, and a connection pool of
+# its own too. 1.15.0
+fn sandhi_http_options_cookies(opts, jar): i64 {
+    store64(opts + SANDHI_HTTP_OPT_OFF_COOKIES, jar);
+    return 0;
+}
+
+# The page that a request belongs to: the URL in the address bar, or a bare host, a cstr. It is not
+# copied. 0, the default: no page is named, and no request is another site's. "" or a text that is
+# neither: a site of its own, so every host is another site (a frame inside a foreign page). 1.15.0
+fn sandhi_http_options_cookie_site(opts, page): i64 {
+    store64(opts + SANDHI_HTTP_OPT_OFF_COOKIE_SITE, page);
+    return 0;
+}
+
+# 1: the request loads a page, it is no part of one. The site above is then that of the page
+# with the link, and not named when the user typed the address. 1.15.0
+fn sandhi_http_options_cookie_page_load(opts, on): i64 {
+    store64(opts + SANDHI_HTTP_OPT_OFF_COOKIE_LOAD, on);
+    return 0;
 }

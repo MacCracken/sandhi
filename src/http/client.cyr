@@ -1063,9 +1063,12 @@ enum SandhiHttpOptOff {
     SANDHI_HTTP_OPT_OFF_DECODER_CTX  = 104;  # 1.15.0 — its first argument
     SANDHI_HTTP_OPT_OFF_DECODED_MAX  = 112;  # 1.15.0 — the most a body may unpack to
     SANDHI_HTTP_OPT_OFF_POST_GET     = 120;  # 1.15.0 — 1: a POST after 301 / 302 goes on as a GET
+    SANDHI_HTTP_OPT_OFF_COOKIES      = 128;  # 1.15.0 — the cookie jar
+    SANDHI_HTTP_OPT_OFF_COOKIE_SITE  = 136;  # 1.15.0 — the page that the request belongs to, a cstr
+    SANDHI_HTTP_OPT_OFF_COOKIE_LOAD  = 144;  # 1.15.0 — 1: the request loads a page
 }
 
-var SANDHI_HTTP_OPT_STRUCT_SIZE = 128;
+var SANDHI_HTTP_OPT_STRUCT_SIZE = 152;
 var SANDHI_HTTP_DEFAULT_MAX_HOPS = 5;
 var SANDHI_HTTP_DEFAULT_MAX_BYTES = 262144;
 
@@ -1088,6 +1091,9 @@ fn sandhi_http_options_new_a(a): i64 {
     store64(o + SANDHI_HTTP_OPT_OFF_DECODER_CTX, 0);
     store64(o + SANDHI_HTTP_OPT_OFF_DECODED_MAX, 0);
     store64(o + SANDHI_HTTP_OPT_OFF_POST_GET, 0);
+    store64(o + SANDHI_HTTP_OPT_OFF_COOKIES, 0);
+    store64(o + SANDHI_HTTP_OPT_OFF_COOKIE_SITE, 0);
+    store64(o + SANDHI_HTTP_OPT_OFF_COOKIE_LOAD, 0);
     return o;
 }
 
@@ -1329,6 +1335,22 @@ fn sandhi_http_options_get_total_ms(opts): i64 {
 fn sandhi_http_options_get_pool(opts): i64 {
     if (opts == 0) { return 0; }
     return load64(opts + SANDHI_HTTP_OPT_OFF_POOL);
+}
+
+# What `opts` say of cookies; the setters are in cookie.cyr. 1.15.0
+fn _sandhi_http_opt_jar(opts): i64 {
+    if (opts == 0) { return 0; }
+    return load64(opts + SANDHI_HTTP_OPT_OFF_COOKIES);
+}
+
+fn _sandhi_http_opt_cookie_site(opts): i64 {
+    if (opts == 0) { return 0; }
+    return load64(opts + SANDHI_HTTP_OPT_OFF_COOKIE_SITE);
+}
+
+fn _sandhi_http_opt_cookie_load(opts): i64 {
+    if (opts == 0) { return 0; }
+    return load64(opts + SANDHI_HTTP_OPT_OFF_COOKIE_LOAD);
 }
 
 # 1 if the status code indicates a redirect we follow.
