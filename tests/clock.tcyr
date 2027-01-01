@@ -417,4 +417,4 @@ fn main() {
 }
 
 var exit_code = main();
-sys_exit(exit_code);
+sys_exit_group(exit_code);
